@@ -1,0 +1,8 @@
+{
+  "id": "folio",
+  "name": "Folio",
+  "description": "Open a Folio site you run yourself and check whether it is reachable.",
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}
