@@ -356,4 +356,62 @@ describe("probe deadline against a real loopback server", () => {
       await invalid.close();
     }
   });
+
+  it("treats a dropped 200 body as offline and a complete bad body as an error", async () => {
+    const full = JSON.stringify({ ok: true, demo: false, sdk: "0.17.1" });
+    const dropped = createServer((request, response) => {
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": String(Buffer.byteLength(full)),
+      });
+      response.flushHeaders();
+      response.write(full.slice(0, 12));
+      // The peer closes after the client has the 200 and a partial body.
+      setTimeout(() => request.socket.destroy(), 40);
+    });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    dropped.listen(0, "127.0.0.1", () => resolve());
+    await promise;
+    const port = (dropped.address() as AddressInfo).port;
+    try {
+      const status = await probeFolioStatus({
+        savedUrl: `http://127.0.0.1:${port}`,
+        savedHealthUrl: "",
+        env: {},
+        now: NOW,
+        timeoutMs: 2000,
+      });
+      expect(status).toMatchObject({
+        state: "offline",
+        url: `http://127.0.0.1:${port}`,
+        healthUrl: `http://127.0.0.1:${port}`,
+        message: "未检测到运行中的 Folio。请先独立执行 folio start，或用容器启动。",
+      });
+    } finally {
+      const { promise: closed, resolve: done } = Promise.withResolvers<void>();
+      dropped.closeAllConnections();
+      dropped.close(() => done());
+      await closed;
+    }
+
+    const bad = await serve((response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: true, service: "other" }));
+    });
+    try {
+      await expect(probeFolioStatus({
+        savedUrl: `http://127.0.0.1:${bad.port}`,
+        savedHealthUrl: "",
+        env: {},
+        now: NOW,
+        timeoutMs: 1000,
+      })).resolves.toMatchObject({
+        state: "error",
+        url: `http://127.0.0.1:${bad.port}`,
+        message: "健康检查的响应不是 Folio 的 /health。",
+      });
+    } finally {
+      await bad.close();
+    }
+  });
 });

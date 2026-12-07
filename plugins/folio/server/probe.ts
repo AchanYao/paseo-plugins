@@ -110,7 +110,9 @@ async function readJson(response: Response, signal: AbortSignal): Promise<unknow
     return await response.json();
   } catch (error) {
     if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-    return undefined;
+    // SyntaxError is a finished body. Anything else means the body did not arrive intact.
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
   }
 }
 
