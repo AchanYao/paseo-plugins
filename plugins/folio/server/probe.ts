@@ -56,7 +56,7 @@ export async function probeFolioStatus(input: {
       credentials: "omit",
       signal: controller.signal,
     });
-    return classify(response, resolved.url, resolved.healthUrl, checkedAt);
+    return await classify(response, resolved.url, resolved.healthUrl, checkedAt, controller.signal);
   } catch {
     return offline(OFFLINE_MESSAGE, resolved.url, resolved.healthUrl, checkedAt);
   } finally {
@@ -64,7 +64,7 @@ export async function probeFolioStatus(input: {
   }
 }
 
-async function classify(response: Response, url: string, healthUrl: string, checkedAt: string): Promise<FolioStatus> {
+async function classify(response: Response, url: string, healthUrl: string, checkedAt: string, signal: AbortSignal): Promise<FolioStatus> {
   const status = response.status;
   if (status === 403) {
     return errorStatus(
@@ -83,7 +83,7 @@ async function classify(response: Response, url: string, healthUrl: string, chec
   if (status !== 200) {
     return errorStatus(`健康检查返回了 HTTP ${status}，不是 Folio 的 /health。`, url, healthUrl, checkedAt);
   }
-  const health = readHealth(await readJson(response));
+  const health = readHealth(await readJson(response, signal));
   if (!health) {
     return errorStatus("健康检查的响应不是 Folio 的 /health。", url, healthUrl, checkedAt);
   }
@@ -105,10 +105,11 @@ function readHealth(body: unknown): { demo: boolean; sdk: string } | null {
   return { demo: record.demo, sdk: record.sdk };
 }
 
-async function readJson(response: Response): Promise<unknown> {
+async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {
   try {
     return await response.json();
-  } catch {
+  } catch (error) {
+    if (signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
     return undefined;
   }
 }

@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { createServer, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { probeFolioStatus, type FetchLike } from "../server/probe.js";
 
 const NOW = () => new Date("2026-01-02T03:04:05.000Z");
@@ -101,6 +103,14 @@ describe("probeFolioStatus", () => {
       { savedUrl: "http://example.com/folio?x=1", savedHealthUrl: "" },
       { savedUrl: "http://example.com/folio#panel", savedHealthUrl: "" },
       { savedUrl: "http://example.com", savedHealthUrl: "http://127.0.0.1:47321/?x=1" },
+      { savedUrl: "http://127.0.0.1:47824/?", savedHealthUrl: "" },
+      { savedUrl: "http://127.0.0.1:47824/#", savedHealthUrl: "" },
+      { savedUrl: "http://127.0.0.1:47321", savedHealthUrl: "http://127.0.0.1:47824/?" },
+      { savedUrl: "http://127.0.0.1:47321", savedHealthUrl: "http://127.0.0.1:47824/#" },
+      { savedUrl: "http://127.0.0.1:47321", savedHealthUrl: "", env: { FOLIO_PLUGIN_URL: "http://127.0.0.1:47824/?" } },
+      { savedUrl: "http://127.0.0.1:47321", savedHealthUrl: "", env: { FOLIO_PLUGIN_URL: "http://127.0.0.1:47824/#" } },
+      { savedUrl: "http://127.0.0.1:47321", savedHealthUrl: "", env: { FOLIO_PLUGIN_HEALTH_URL: "http://127.0.0.1:47824/?" } },
+      { savedUrl: "http://127.0.0.1:47321", savedHealthUrl: "", env: { FOLIO_PLUGIN_HEALTH_URL: "http://127.0.0.1:47824/#" } },
     ];
     for (const item of cases) {
       const { calls, result } = probe(item);
@@ -207,5 +217,143 @@ describe("probeFolioStatus", () => {
     await probeFolioStatus(input);
     await probeFolioStatus(input);
     expect(captured.calls).toHaveLength(2);
+  });
+});
+
+describe("probe deadline against a real loopback server", () => {
+  // Real sockets: fake timers do not abort Node fetch or a delayed response body.
+  async function serve(respond: (response: ServerResponse) => void): Promise<{ port: number; close: () => Promise<void> }> {
+    const server = createServer((request, response) => {
+      respond(response);
+      request.resume();
+    });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    server.listen(0, "127.0.0.1", () => resolve());
+    await promise;
+    const address = server.address() as AddressInfo;
+    return {
+      port: address.port,
+      close: () => {
+        const { promise: closed, resolve: done } = Promise.withResolvers<void>();
+        server.closeAllConnections();
+        server.close(() => done());
+        return closed;
+      },
+    };
+  }
+
+  it("goes offline when the 200 body arrives after the deadline", async () => {
+    const server = await serve((response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      setTimeout(() => {
+        response.end(JSON.stringify({ ok: true, demo: false, sdk: "0.17.1" }));
+      }, 500);
+    });
+    try {
+      const started = Date.now();
+      const status = await probeFolioStatus({
+        savedUrl: `http://127.0.0.1:${server.port}`,
+        savedHealthUrl: "",
+        env: {},
+        now: NOW,
+        timeoutMs: 150,
+      });
+      expect(status.state).toBe("offline");
+      expect(status.url).toBe(`http://127.0.0.1:${server.port}`);
+      expect(Date.now() - started).toBeLessThan(400);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("goes offline when headers return immediately and the body misses the deadline", async () => {
+    const started = Date.now();
+    const fetchImpl: FetchLike = (_url, init) => {
+      const { promise, resolve } = Promise.withResolvers<Response>();
+      const body = new ReadableStream({
+        start(controller) {
+          const late = setTimeout(() => {
+            controller.enqueue(new TextEncoder().encode(JSON.stringify({ ok: true, demo: false, sdk: "0.17.1" })));
+            controller.close();
+          }, 500);
+          init.signal?.addEventListener("abort", () => {
+            clearTimeout(late);
+            controller.error(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          });
+        },
+      });
+      resolve(new Response(body as unknown as ConstructorParameters<typeof Response>[0], {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }));
+      return promise;
+    };
+    const status = await probeFolioStatus({
+      savedUrl: "http://127.0.0.1:47321",
+      savedHealthUrl: "",
+      env: {},
+      fetchImpl,
+      now: NOW,
+      timeoutMs: 150,
+    });
+    expect(status.state).toBe("offline");
+    expect(status.message).toBe("未检测到运行中的 Folio。请先独立执行 folio start，或用容器启动。");
+    expect(Date.now() - started).toBeLessThan(400);
+  });
+
+  it("goes offline when the response headers arrive after the deadline", async () => {
+    const server = await serve((response) => {
+      setTimeout(() => {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: true, demo: false, sdk: "0.17.1" }));
+      }, 500);
+    });
+    try {
+      const started = Date.now();
+      const status = await probeFolioStatus({
+        savedUrl: `http://127.0.0.1:${server.port}`,
+        savedHealthUrl: "",
+        env: {},
+        now: NOW,
+        timeoutMs: 150,
+      });
+      expect(status.state).toBe("offline");
+      expect(Date.now() - started).toBeLessThan(400);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("keeps a timely valid body online and a timely invalid body an error", async () => {
+    const valid = await serve((response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: true, demo: false, sdk: "0.17.1" }));
+    });
+    try {
+      await expect(probeFolioStatus({
+        savedUrl: `http://127.0.0.1:${valid.port}`,
+        savedHealthUrl: "",
+        env: {},
+        now: NOW,
+        timeoutMs: 1000,
+      })).resolves.toMatchObject({ state: "online", demo: false, sdk: "0.17.1" });
+    } finally {
+      await valid.close();
+    }
+    const invalid = await serve((response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({ ok: true }));
+    });
+    try {
+      await expect(probeFolioStatus({
+        savedUrl: `http://127.0.0.1:${invalid.port}`,
+        savedHealthUrl: "",
+        env: {},
+        now: NOW,
+        timeoutMs: 1000,
+      })).resolves.toMatchObject({ state: "error", message: "健康检查的响应不是 Folio 的 /health。" });
+    } finally {
+      await invalid.close();
+    }
   });
 });

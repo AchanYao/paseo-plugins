@@ -19,10 +19,11 @@ export function normalizeFolioUrl(raw: string, label: string): UrlResult {
   if (url.username || url.password) {
     return { ok: false, message: `${label}不能包含用户名或密码。` };
   }
-  if (url.search) {
+  // An empty "?" still leaves search === "" while href keeps the separator.
+  if (url.search || url.href.includes("?")) {
     return { ok: false, message: `${label}不能包含查询参数。` };
   }
-  if (url.hash) {
+  if (url.hash || url.href.includes("#")) {
     return { ok: false, message: `${label}不能包含片段。` };
   }
   const pathname = url.pathname === "/" ? "" : url.pathname.replace(/\/+$/, "");

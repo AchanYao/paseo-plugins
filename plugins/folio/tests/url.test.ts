@@ -32,6 +32,17 @@ describe("normalizeFolioUrl", () => {
     expect(normalizeFolioUrl("http://127.0.0.1:47321/folio?x=1", "Folio 地址").ok).toBe(false);
     expect(normalizeFolioUrl("http://127.0.0.1:47321/folio#panel", "Folio 地址").ok).toBe(false);
   });
+
+  it("rejects an empty query or fragment separator instead of stripping it", () => {
+    expect(normalizeFolioUrl("http://127.0.0.1:47824/?", "Folio 地址")).toEqual({
+      ok: false,
+      message: "Folio 地址不能包含查询参数。",
+    });
+    expect(normalizeFolioUrl("http://127.0.0.1:47824/#", "健康检查地址")).toEqual({
+      ok: false,
+      message: "健康检查地址不能包含片段。",
+    });
+  });
 });
 
 describe("resolveEndpoints", () => {
@@ -83,6 +94,11 @@ describe("settings draft and open gate", () => {
       healthUrl: "http://127.0.0.1:47321",
     });
     expect(validateSettingsDraft({ url: "http://example.com?x=1", healthUrl: "" }).ok).toBe(false);
+  });
+
+  it("does not accept an empty query or fragment separator for either field", () => {
+    expect(validateSettingsDraft({ url: "http://127.0.0.1:47824/?", healthUrl: "" }).ok).toBe(false);
+    expect(validateSettingsDraft({ url: "http://127.0.0.1:47321", healthUrl: "http://127.0.0.1:47824/#" }).ok).toBe(false);
   });
 
   it("allows opening only a non-empty legal URL", () => {
