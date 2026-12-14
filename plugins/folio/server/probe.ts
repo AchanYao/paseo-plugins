@@ -1,20 +1,22 @@
 import type { FolioStatus } from "../shared/contract.js";
 import {
+  FOLIO_BASE_URL_ENV,
   FOLIO_PLUGIN_HEALTH_URL_ENV,
   FOLIO_PLUGIN_URL_ENV,
   resolveEndpoints,
+  unreachableMessage,
+  type UrlSource,
 } from "../shared/url.js";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
 const DEFAULT_TIMEOUT_MS = 3_000;
-const OFFLINE_MESSAGE = "未检测到运行中的 Folio。请先独立执行 folio start，或用容器启动。";
-
 export function invalidSettingsStatus(error: string, now = new Date()): FolioStatus {
   return {
     state: "error",
     url: "",
     healthUrl: "",
+    urlSource: "settings",
     demo: null,
     sdk: "",
     message: `Folio 插件设置无效：${error}`,
@@ -29,6 +31,7 @@ export async function probeFolioStatus(input: {
   fetchImpl?: FetchLike;
   now?: () => Date;
   timeoutMs?: number;
+  configBaseUrl?: string;
 }): Promise<FolioStatus> {
   const now = input.now ?? (() => new Date());
   const checkedAt = now().toISOString();
@@ -38,9 +41,20 @@ export async function probeFolioStatus(input: {
     savedHealthUrl: input.savedHealthUrl,
     envUrl: env[FOLIO_PLUGIN_URL_ENV],
     envHealthUrl: env[FOLIO_PLUGIN_HEALTH_URL_ENV],
+    folioBaseUrl: env[FOLIO_BASE_URL_ENV],
+    configBaseUrl: input.configBaseUrl,
   });
   if (!resolved.ok) {
-    return { state: "error", url: "", healthUrl: "", demo: null, sdk: "", message: resolved.message, checkedAt };
+    return {
+      state: "error",
+      url: "",
+      healthUrl: "",
+      urlSource: resolved.urlSource,
+      demo: null,
+      sdk: "",
+      message: resolved.message,
+      checkedAt,
+    };
   }
 
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -56,41 +70,50 @@ export async function probeFolioStatus(input: {
       credentials: "omit",
       signal: controller.signal,
     });
-    return await classify(response, resolved.url, resolved.healthUrl, checkedAt, controller.signal);
+    return await classify(response, resolved.url, resolved.healthUrl, resolved.urlSource, checkedAt, controller.signal);
   } catch {
-    return offline(OFFLINE_MESSAGE, resolved.url, resolved.healthUrl, checkedAt);
+    return offline(unreachableMessage(resolved.url, resolved.urlSource), resolved.url, resolved.healthUrl, resolved.urlSource, checkedAt);
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function classify(response: Response, url: string, healthUrl: string, checkedAt: string, signal: AbortSignal): Promise<FolioStatus> {
+async function classify(
+  response: Response,
+  url: string,
+  healthUrl: string,
+  urlSource: UrlSource,
+  checkedAt: string,
+  signal: AbortSignal,
+): Promise<FolioStatus> {
   const status = response.status;
   if (status === 403) {
     return errorStatus(
       "Folio 拒绝了这次健康检查（HTTP 403）。请检查 DESK_ALLOWED_HOSTS 或 Host 白名单。",
       url,
       healthUrl,
+      urlSource,
       checkedAt,
     );
   }
   if (status >= 300 && status < 400) {
-    return errorStatus(`健康检查返回了重定向（HTTP ${status}）。插件不会跟随重定向。`, url, healthUrl, checkedAt);
+    return errorStatus(`健康检查返回了重定向（HTTP ${status}）。插件不会跟随重定向。`, url, healthUrl, urlSource, checkedAt);
   }
   if (status >= 500 && status < 600) {
-    return offline(`未检测到运行中的 Folio（HTTP ${status}）。请先独立执行 folio start，或用容器启动。`, url, healthUrl, checkedAt);
+    return offline(unreachableMessage(url, urlSource, status), url, healthUrl, urlSource, checkedAt);
   }
   if (status !== 200) {
-    return errorStatus(`健康检查返回了 HTTP ${status}，不是 Folio 的 /health。`, url, healthUrl, checkedAt);
+    return errorStatus(`健康检查返回了 HTTP ${status}，不是 Folio 的 /health。`, url, healthUrl, urlSource, checkedAt);
   }
   const health = readHealth(await readJson(response, signal));
   if (!health) {
-    return errorStatus("健康检查的响应不是 Folio 的 /health。", url, healthUrl, checkedAt);
+    return errorStatus("健康检查的响应不是 Folio 的 /health。", url, healthUrl, urlSource, checkedAt);
   }
   return {
     state: "online",
     url,
     healthUrl,
+    urlSource,
     demo: health.demo,
     sdk: health.sdk,
     message: "",
@@ -116,10 +139,10 @@ async function readJson(response: Response, signal: AbortSignal): Promise<unknow
   }
 }
 
-function errorStatus(message: string, url: string, healthUrl: string, checkedAt: string): FolioStatus {
-  return { state: "error", url, healthUrl, demo: null, sdk: "", message, checkedAt };
+function errorStatus(message: string, url: string, healthUrl: string, urlSource: UrlSource, checkedAt: string): FolioStatus {
+  return { state: "error", url, healthUrl, urlSource, demo: null, sdk: "", message, checkedAt };
 }
 
-function offline(message: string, url: string, healthUrl: string, checkedAt: string): FolioStatus {
-  return { state: "offline", url, healthUrl, demo: null, sdk: "", message, checkedAt };
+function offline(message: string, url: string, healthUrl: string, urlSource: UrlSource, checkedAt: string): FolioStatus {
+  return { state: "offline", url, healthUrl, urlSource, demo: null, sdk: "", message, checkedAt };
 }

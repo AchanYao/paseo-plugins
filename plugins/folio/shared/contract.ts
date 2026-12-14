@@ -1,15 +1,16 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
-import { DEFAULT_FOLIO_URL } from "./url.js";
+import { URL_SOURCES } from "./url.js";
 
 export const folioSettings = defineSettings({
   id: "folio",
   scope: "host",
   version: 1,
   schema: z.object({
-    url: z.string().default(DEFAULT_FOLIO_URL),
-    healthUrl: z.string().default(""),
+    // Empty means "no saved site", so host env and personal config can supply one.
     // Stay on version 1 so a saved document from before `token` existed still loads.
+    url: z.string().default(""),
+    healthUrl: z.string().default(""),
     token: z.string().default(""),
   }),
 });
@@ -22,6 +23,7 @@ export const folioStatusSchema = z.object({
   sdk: z.string(),
   message: z.string(),
   checkedAt: z.string(),
+  urlSource: z.enum(URL_SOURCES),
 });
 
 export const folioStatusRpc = defineRpc({

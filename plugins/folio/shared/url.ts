@@ -1,6 +1,10 @@
 export const DEFAULT_FOLIO_URL = "http://127.0.0.1:47321";
 export const FOLIO_PLUGIN_URL_ENV = "FOLIO_PLUGIN_URL";
 export const FOLIO_PLUGIN_HEALTH_URL_ENV = "FOLIO_PLUGIN_HEALTH_URL";
+export const FOLIO_BASE_URL_ENV = "FOLIO_BASE_URL";
+
+export const URL_SOURCES = ["plugin_env", "settings", "folio_env", "config", "default"] as const;
+export type UrlSource = (typeof URL_SOURCES)[number];
 
 export type UrlResult = { ok: true; url: string } | { ok: false; message: string };
 
@@ -45,14 +49,61 @@ export function resolveEndpoints(input: {
   savedHealthUrl: string;
   envUrl?: string;
   envHealthUrl?: string;
-}): { ok: true; url: string; healthUrl: string } | { ok: false; message: string } {
-  const urlRaw = present(input.envUrl) ?? present(input.savedUrl) ?? DEFAULT_FOLIO_URL;
+  folioBaseUrl?: string;
+  configBaseUrl?: string;
+}): { ok: true; url: string; healthUrl: string; urlSource: UrlSource } | { ok: false; message: string; urlSource: UrlSource } {
+  const pluginUrl = present(input.envUrl);
+  const savedUrl = present(input.savedUrl);
+  const folioUrl = present(input.folioBaseUrl);
+  const configUrl = present(input.configBaseUrl);
+  let urlRaw: string;
+  let urlSource: UrlSource;
+  if (pluginUrl) {
+    urlRaw = pluginUrl;
+    urlSource = "plugin_env";
+  } else if (savedUrl) {
+    urlRaw = savedUrl;
+    urlSource = "settings";
+  } else if (folioUrl) {
+    urlRaw = folioUrl;
+    urlSource = "folio_env";
+  } else if (configUrl) {
+    urlRaw = configUrl;
+    urlSource = "config";
+  } else {
+    urlRaw = DEFAULT_FOLIO_URL;
+    urlSource = "default";
+  }
   const url = normalizeFolioUrl(urlRaw, "Folio 地址");
-  if (!url.ok) return url;
+  if (!url.ok) return { ...url, urlSource };
   const healthRaw = present(input.envHealthUrl) ?? present(input.savedHealthUrl) ?? url.url;
   const health = normalizeFolioUrl(healthRaw, "健康检查地址");
-  if (!health.ok) return health;
-  return { ok: true, url: url.url, healthUrl: health.url };
+  if (!health.ok) return { ...health, urlSource };
+  return { ok: true, url: url.url, healthUrl: health.url, urlSource };
+}
+
+export function isLoopbackFolioUrl(url: string): boolean {
+  let hostname: string;
+  try {
+    hostname = new URL(url).hostname;
+  } catch {
+    return false;
+  }
+  const bare = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  const host = bare.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "::1";
+}
+
+export function unreachableMessage(url: string, urlSource: UrlSource, httpStatus?: number): string {
+  const status = httpStatus ? `（HTTP ${httpStatus}）` : "";
+  if (!isLoopbackFolioUrl(url)) {
+    return `无法连接到指定的 Folio 站点（${url}）${status}。请检查站点地址、网络连通性或远端服务状态。`;
+  }
+  if (urlSource === "default") {
+    return `当前指向默认本机地址 ${url}，未检测到 Folio${status}。请点击「指定站点」填写远程或自定义站点地址。`;
+  }
+  const lead = httpStatus ? `未检测到运行中的 Folio（HTTP ${httpStatus}）。` : "未检测到运行中的 Folio。";
+  return `${lead}请先独立执行 folio start，或用容器启动。`;
 }
 
 export function validateSettingsDraft(draft: { url: string; healthUrl: string; token?: string }):

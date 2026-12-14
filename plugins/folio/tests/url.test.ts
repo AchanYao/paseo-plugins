@@ -51,6 +51,7 @@ describe("resolveEndpoints", () => {
       ok: true,
       url: DEFAULT_FOLIO_URL,
       healthUrl: DEFAULT_FOLIO_URL,
+      urlSource: "default",
     });
   });
 
@@ -64,6 +65,7 @@ describe("resolveEndpoints", () => {
       ok: true,
       url: "http://10.1.2.3:47321",
       healthUrl: "http://10.1.2.3:47321",
+      urlSource: "plugin_env",
     });
     expect(resolveEndpoints({
       savedUrl: "http://example.com/app/",
@@ -73,6 +75,7 @@ describe("resolveEndpoints", () => {
       ok: true,
       url: "http://example.com/app",
       healthUrl: "http://127.0.0.1:47321",
+      urlSource: "settings",
     });
   });
 

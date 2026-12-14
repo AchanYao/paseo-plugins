@@ -1,7 +1,7 @@
 import type { FolioBoard } from "../shared/contract.js";
 import { FOLIO_PLUGIN_TOKEN_ENV, FOLIO_TOKEN_ENV, matchingConfigToken, selectToken } from "../shared/token.js";
-import { readPersonalConfig } from "./config.js";
 import { probeFolioStatus, type FetchLike } from "./probe.js";
+import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./site.js";
 import { fetchTaskBoard } from "./tasks.js";
 
 const MISSING_TOKEN =
@@ -23,6 +23,29 @@ export async function loadFolioBoard(input: {
   home?: string;
 }): Promise<FolioBoard> {
   const env = input.env ?? {};
+  const needsUrl = needsConfigForUrl(input.savedUrl, env);
+  const presetToken = selectToken({
+    pluginEnv: env[FOLIO_PLUGIN_TOKEN_ENV],
+    folioEnv: env[FOLIO_TOKEN_ENV],
+    savedToken: input.savedToken,
+  });
+  const config = needsUrl || !presetToken
+    ? await loadHostFolioConfig({ env, home: input.home, readFile: input.readFile })
+    : { baseUrl: undefined, value: null, unreadable: false };
+  if (needsUrl && config.unreadable) {
+    const checkedAt = (input.now ?? (() => new Date()))().toISOString();
+    const site = {
+      state: "error" as const,
+      url: "",
+      healthUrl: "",
+      urlSource: "config" as const,
+      demo: null,
+      sdk: "",
+      message: CONFIG_URL_UNREADABLE,
+      checkedAt,
+    };
+    return { site, tasks: { state: "unavailable", message: CONFIG_URL_UNREADABLE } };
+  }
   const site = await probeFolioStatus({
     savedUrl: input.savedUrl,
     savedHealthUrl: input.savedHealthUrl,
@@ -30,18 +53,14 @@ export async function loadFolioBoard(input: {
     fetchImpl: input.fetchImpl,
     now: input.now,
     timeoutMs: input.timeoutMs,
+    configBaseUrl: config.baseUrl,
   });
   if (site.state !== "online") return { site, tasks: { state: "unavailable", message: site.message } };
 
-  let chosen = selectToken({
-    pluginEnv: env[FOLIO_PLUGIN_TOKEN_ENV],
-    folioEnv: env[FOLIO_TOKEN_ENV],
-    savedToken: input.savedToken,
-  });
+  let chosen = presetToken;
   if (!chosen) {
-    const config = await readPersonalConfig({ env, home: input.home, readFile: input.readFile });
-    if (config.status === "unreadable") return { site, tasks: { state: "missing_token", message: CONFIG_UNREADABLE } };
-    const configToken = config.status === "ok" ? matchingConfigToken(config.value, site.url, site.healthUrl) : null;
+    if (config.unreadable) return { site, tasks: { state: "missing_token", message: CONFIG_UNREADABLE } };
+    const configToken = matchingConfigToken(config.value, site.url, site.healthUrl);
     chosen = selectToken({ configToken });
   }
   if (!chosen) return { site, tasks: { state: "missing_token", message: MISSING_TOKEN } };

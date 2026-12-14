@@ -48,6 +48,7 @@ describe("probeFolioStatus", () => {
       sdk: "0.17.1",
       message: "",
       checkedAt: CHECKED,
+      urlSource: "default",
     });
     expect(calls).toHaveLength(1);
     expect(calls[0]?.url).toBe("http://127.0.0.1:47321/health");
@@ -176,7 +177,7 @@ describe("probeFolioStatus", () => {
       healthUrl: "http://example.com",
       demo: null,
       sdk: "",
-      message: "未检测到运行中的 Folio。请先独立执行 folio start，或用容器启动。",
+      message: "无法连接到指定的 Folio 站点（http://example.com）。请检查站点地址、网络连通性或远端服务状态。",
     });
 
     const hanging: FetchLike = (_url, init) => {
@@ -201,7 +202,7 @@ describe("probeFolioStatus", () => {
     await expect(gateway.result).resolves.toMatchObject({
       state: "offline",
       url: "http://127.0.0.1:47321",
-      message: "未检测到运行中的 Folio（HTTP 502）。请先独立执行 folio start，或用容器启动。",
+      message: "当前指向默认本机地址 http://127.0.0.1:47321，未检测到 Folio（HTTP 502）。请点击「指定站点」填写远程或自定义站点地址。",
     });
   });
 

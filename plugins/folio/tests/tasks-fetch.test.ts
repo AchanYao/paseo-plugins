@@ -95,7 +95,11 @@ function header(init: RequestInit, name: string): string | null {
 
 describe("loadFolioBoard", () => {
   it("probes health without a token, then reads tasks and inbox with the bearer token", async () => {
-    const { calls, result } = board({ env: { FOLIO_PLUGIN_TOKEN: `  ${TOKEN}  ` }, readFile: () => Promise.reject(new Error("should not read config")) });
+    const { calls, result } = board({
+      savedUrl: "http://127.0.0.1:47321",
+      env: { FOLIO_PLUGIN_TOKEN: `  ${TOKEN}  ` },
+      readFile: () => Promise.reject(new Error("should not read config")),
+    });
     const loaded = await result;
     expect(loaded.tasks).toEqual({
       state: "ready",
@@ -140,6 +144,7 @@ describe("loadFolioBoard", () => {
   it("uses the first available token and does not read the config file when one is already set", async () => {
     const saved = Object.freeze({ token: OTHER });
     const { calls, result } = board({
+      savedUrl: "http://127.0.0.1:47321",
       savedToken: saved.token,
       env: { FOLIO_PLUGIN_TOKEN: TOKEN, FOLIO_TOKEN: "env-folio" },
       readFile: () => Promise.reject(new Error("should not read config")),
@@ -163,6 +168,7 @@ describe("loadFolioBoard", () => {
     expect(header(matched.calls[1]!.init, "authorization")).toBe(`Bearer ${TOKEN}`);
 
     const skipped = board({
+      savedUrl: "http://127.0.0.1:47321",
       readFile: async () => JSON.stringify({ baseUrl: "https://elsewhere.example", token: OTHER }),
     });
     const skippedResult = await skipped.result;
@@ -180,7 +186,7 @@ describe("loadFolioBoard", () => {
       expect(missing.tasks.message).toContain("~/.config/folio/config.json");
     }
 
-    const broken = await board({ readFile: async () => "{" }).result;
+    const broken = await board({ savedUrl: "http://127.0.0.1:47321", readFile: async () => "{" }).result;
     expect(broken.tasks.state).toBe("missing_token");
     if (broken.tasks.state === "missing_token") {
       expect(broken.tasks.message).toContain("无法读取");

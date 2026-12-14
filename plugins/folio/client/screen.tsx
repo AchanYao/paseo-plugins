@@ -9,7 +9,8 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { folioBoardRpc } from "../shared/contract.js";
-import { openEnabledForStatus, siteModeLabel, statusColor, statusLabel } from "./presentation.js";
+import { openEnabledForStatus, siteModeLabel, statusColor, statusLabel, urlSourceLabel } from "./presentation.js";
+import { SiteForm } from "./site-form.js";
 import {
   type TaskView,
   attentionText,
@@ -26,9 +27,10 @@ const VIEWS: { id: TaskView; label: string }[] = [
   { id: "all", label: "全部" },
 ];
 
-export function FolioScreen({ theme, layout }: PluginScreenProps) {
+export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps & { openSettings?: () => void }) {
   const loadBoard = useRpc(folioBoardRpc);
   const [view, setView] = useState<TaskView>("active");
+  const [formOpen, setFormOpen] = useState(false);
   const [openError, setOpenError] = useState("");
   const [copyError, setCopyError] = useState("");
   const query = useQuery({
@@ -80,6 +82,7 @@ export function FolioScreen({ theme, layout }: PluginScreenProps) {
 
   const site = presented.site;
   const canOpen = site ? openEnabledForStatus(site) : false;
+  const showForm = formOpen || (site?.urlSource === "default" && (site.state !== "online" || !presented.showTasks));
   const open = () => {
     if (!site || !canOpen) return;
     setOpenError("");
@@ -158,6 +161,10 @@ export function FolioScreen({ theme, layout }: PluginScreenProps) {
               {site.url || "地址无效"}
             </Text>
           </View>
+          <View style={styles.row}>
+            <Text style={styles.label}>站点来源</Text>
+            <Text style={styles.value}>{urlSourceLabel(site.urlSource)}</Text>
+          </View>
           {site.healthUrl && site.healthUrl !== site.url ? (
             <View style={styles.row}>
               <Text style={styles.label}>探测地址</Text>
@@ -205,17 +212,33 @@ export function FolioScreen({ theme, layout }: PluginScreenProps) {
             >
               <Text style={styles.secondaryText}>刷新</Text>
             </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="指定站点"
+              onPress={() => setFormOpen(true)}
+              style={[styles.button, styles.secondary]}
+            >
+              <Text style={styles.secondaryText}>指定站点</Text>
+            </Pressable>
+            {openSettings ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="插件设置"
+                onPress={openSettings}
+                style={[styles.button, styles.secondary]}
+              >
+                <Text style={styles.secondaryText}>插件设置</Text>
+              </Pressable>
+            ) : null}
           </View>
+          {showForm ? <SiteForm theme={theme} layout={layout} onSaved={() => void query.refetch()} /> : null}
           {openError ? <Text style={styles.error}>{openError}</Text> : null}
           {copyError ? <Text style={styles.error}>{copyError}</Text> : null}
           <Text style={styles.hint}>
             任务状态来自 Folio 的任务列表和收件箱。这个页面不新建、不修改、也不审批任务。
           </Text>
           <Text style={styles.hint}>
-            Folio 由你独立启动（folio start 或容器）。这个插件不启动、不停止、也不托管 Folio 进程。
-          </Text>
-          <Text style={styles.hint}>
-            手机或远程客户端访问不了 127.0.0.1。请在插件设置里改成可访问的 HTTPS 地址；如果守护进程访问不了那个地址，再单独填写健康检查地址。
+            未保存站点时，会先用 FOLIO_PLUGIN_URL、FOLIO_BASE_URL 或本机 Folio 配置里的地址。远程站点由你自己的服务提供；这个插件不启动、不停止、也不托管 Folio。
           </Text>
         </>
       ) : null}

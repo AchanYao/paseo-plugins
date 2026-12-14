@@ -18,6 +18,7 @@ const SITE: FolioBoard["site"] = {
   sdk: "0.17.1",
   message: "",
   checkedAt: "2026-01-02T03:04:05.000Z",
+  urlSource: "default",
 };
 
 function task(partial: Partial<FolioBoardTask> & Pick<FolioBoardTask, "id" | "status" | "updatedAt">): FolioBoardTask {
