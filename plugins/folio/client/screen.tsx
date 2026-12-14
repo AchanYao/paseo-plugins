@@ -8,19 +8,36 @@ import { SidebarRow, copyText } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
-import { folioStatusRpc } from "../shared/contract.js";
+import { folioBoardRpc } from "../shared/contract.js";
 import { openEnabledForStatus, siteModeLabel, statusColor, statusLabel } from "./presentation.js";
+import {
+  type TaskView,
+  attentionText,
+  boardView,
+  emptyTasksMessage,
+  formatUpdatedAt,
+  statusText,
+  workflowText,
+} from "./tasks.js";
+
+const VIEWS: { id: TaskView; label: string }[] = [
+  { id: "active", label: "活跃" },
+  { id: "attention", label: "需关注" },
+  { id: "all", label: "全部" },
+];
 
 export function FolioScreen({ theme, layout }: PluginScreenProps) {
-  const status = useRpc(folioStatusRpc);
+  const loadBoard = useRpc(folioBoardRpc);
+  const [view, setView] = useState<TaskView>("active");
   const [openError, setOpenError] = useState("");
   const [copyError, setCopyError] = useState("");
   const query = useQuery({
-    queryKey: ["folio", "status"],
-    queryFn: () => status({}),
+    queryKey: ["folio", "board"],
+    queryFn: () => loadBoard({}),
     retry: false,
     refetchInterval: 8_000,
   });
+  const presented = boardView({ data: query.data, failed: query.isError, view });
   const styles = useMemo(
     () => ({
       screen: { flex: 1, backgroundColor: theme.colors.surface0 },
@@ -29,7 +46,22 @@ export function FolioScreen({ theme, layout }: PluginScreenProps) {
       row: { gap: 2 },
       label: { color: theme.colors.foregroundMuted, fontSize: 12 },
       value: { color: theme.colors.foreground, fontSize: 14 },
-      actions: { flexDirection: "row" as const, gap: 8, marginTop: 8 },
+      counts: { color: theme.colors.foreground, fontSize: 14 },
+      filters: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },
+      filter: {
+        paddingVertical: 6,
+        paddingHorizontal: 12,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface2,
+      },
+      filterOn: { backgroundColor: theme.colors.accent },
+      filterText: { color: theme.colors.foreground, fontSize: 14, fontWeight: "600" as const },
+      filterOnText: { color: theme.colors.accentForeground, fontSize: 14, fontWeight: "600" as const },
+      card: { gap: 4, padding: 12, borderRadius: 8, backgroundColor: theme.colors.surface2 },
+      taskTitle: { color: theme.colors.foreground, fontSize: layout.compact ? 15 : 16, fontWeight: "600" as const },
+      meta: { color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 18 },
+      attention: { color: theme.colors.statusWarning, fontSize: 13, lineHeight: 18 },
+      actions: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8, marginTop: 8 },
       button: {
         alignSelf: "flex-start" as const,
         paddingVertical: 8,
@@ -46,19 +78,19 @@ export function FolioScreen({ theme, layout }: PluginScreenProps) {
     [theme, layout.compact],
   );
 
-  const data = query.data;
-  const canOpen = data ? openEnabledForStatus(data) : false;
+  const site = presented.site;
+  const canOpen = site ? openEnabledForStatus(site) : false;
   const open = () => {
-    if (!data || !canOpen) return;
+    if (!site || !canOpen) return;
     setOpenError("");
-    openExternalUrl(data.url).catch((error: unknown) => {
+    openExternalUrl(site.url).catch((error: unknown) => {
       setOpenError(error instanceof Error ? error.message : "无法打开 Folio。");
     });
   };
   const copy = () => {
-    if (!data || !canOpen) return;
+    if (!site || !canOpen) return;
     setCopyError("");
-    copyText(data.url).catch((error: unknown) => {
+    copyText(site.url).catch((error: unknown) => {
       setCopyError(error instanceof Error ? error.message : "无法复制地址。");
     });
   };
@@ -67,38 +99,83 @@ export function FolioScreen({ theme, layout }: PluginScreenProps) {
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
       <Text style={styles.title}>Folio</Text>
       {query.isError ? <Text style={styles.error}>无法读取 Folio 状态：{String(query.error)}</Text> : null}
-      {!data && !query.isError ? <Text style={styles.hint}>正在读取状态…</Text> : null}
-      {data ? (
+      {!site && !query.isError ? <Text style={styles.hint}>正在读取状态…</Text> : null}
+      {site ? (
         <>
           <View style={styles.row}>
             <Text style={styles.label}>状态</Text>
-            <Text style={[styles.value, { color: theme.colors[statusColor(data.state)] }]}>{statusLabel(data.state)}</Text>
+            <Text style={[styles.value, { color: theme.colors[statusColor(site.state)] }]}>{statusLabel(site.state)}</Text>
           </View>
-          {data.message ? <Text style={styles.error}>{data.message}</Text> : null}
+          {site.message ? <Text style={styles.error}>{site.message}</Text> : null}
+          {presented.tasksMessage && presented.tasksMessage !== site.message ? (
+            <Text style={[styles.error, { color: theme.colors[presented.tasksTone ?? "statusDanger"] }]}>{presented.tasksMessage}</Text>
+          ) : null}
+          {presented.counts ? (
+            <Text style={styles.counts}>
+              活跃 {presented.counts.active} · 需关注 {presented.counts.attention} · 全部 {presented.counts.all}
+            </Text>
+          ) : null}
+          {presented.showTasks ? (
+            <View style={styles.filters}>
+              {VIEWS.map((item) => {
+                const selected = view === item.id;
+                return (
+                  <Pressable
+                    key={item.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={item.label}
+                    accessibilityState={{ selected }}
+                    onPress={() => setView(item.id)}
+                    style={[styles.filter, selected ? styles.filterOn : null]}
+                  >
+                    <Text style={selected ? styles.filterOnText : styles.filterText}>{item.label}</Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+          {query.isFetching && presented.showTasks ? <Text style={styles.hint}>正在刷新…</Text> : null}
+          {presented.showTasks && presented.tasks.length === 0 ? (
+            <Text style={styles.hint}>{emptyTasksMessage(view)}</Text>
+          ) : null}
+          {presented.tasks.map((task) => (
+            <View key={task.id} style={styles.card}>
+              <Text style={styles.taskTitle} selectable>{task.title}</Text>
+              <Text style={styles.meta}>{task.projectName || "未命名项目"}</Text>
+              <Text style={styles.meta}>任务状态 {statusText(task.status)} · 流程 {workflowText(task.workflowState)}</Text>
+              {task.attention ? (
+                <Text style={styles.attention}>
+                  关注 {attentionText(task.attention)} · 当前阶段 {task.attention.stageName || "—"}
+                </Text>
+              ) : null}
+              <Text style={styles.meta} selectable>下一步 {task.nextAction || "—"}</Text>
+              <Text style={styles.meta}>更新 {formatUpdatedAt(task.updatedAt)}</Text>
+            </View>
+          ))}
           <View style={styles.row}>
             <Text style={styles.label}>Folio 地址</Text>
             <Text style={styles.value} selectable>
-              {data.url || "地址无效"}
+              {site.url || "地址无效"}
             </Text>
           </View>
-          {data.healthUrl && data.healthUrl !== data.url ? (
+          {site.healthUrl && site.healthUrl !== site.url ? (
             <View style={styles.row}>
               <Text style={styles.label}>探测地址</Text>
               <Text style={styles.value} selectable>
-                {data.healthUrl}
+                {site.healthUrl}
               </Text>
             </View>
           ) : null}
-          {data.state === "online" && data.demo !== null ? (
+          {site.state === "online" && site.demo !== null ? (
             <View style={styles.row}>
               <Text style={styles.label}>站点模式</Text>
-              <Text style={styles.value}>{siteModeLabel(data.demo)}</Text>
+              <Text style={styles.value}>{siteModeLabel(site.demo)}</Text>
             </View>
           ) : null}
-          {data.state === "online" && data.sdk ? (
+          {site.state === "online" && site.sdk ? (
             <View style={styles.row}>
               <Text style={styles.label}>SDK</Text>
-              <Text style={styles.value}>{data.sdk}</Text>
+              <Text style={styles.value}>{site.sdk}</Text>
             </View>
           ) : null}
           <View style={styles.actions}>
@@ -122,15 +199,18 @@ export function FolioScreen({ theme, layout }: PluginScreenProps) {
             </Pressable>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="刷新状态"
+              accessibilityLabel="刷新"
               onPress={() => void query.refetch()}
               style={[styles.button, styles.secondary]}
             >
-              <Text style={styles.secondaryText}>刷新状态</Text>
+              <Text style={styles.secondaryText}>刷新</Text>
             </Pressable>
           </View>
           {openError ? <Text style={styles.error}>{openError}</Text> : null}
           {copyError ? <Text style={styles.error}>{copyError}</Text> : null}
+          <Text style={styles.hint}>
+            任务状态来自 Folio 的任务列表和收件箱。这个页面不新建、不修改、也不审批任务。
+          </Text>
           <Text style={styles.hint}>
             Folio 由你独立启动（folio start 或容器）。这个插件不启动、不停止、也不托管 Folio 进程。
           </Text>

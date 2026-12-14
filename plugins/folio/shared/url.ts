@@ -55,8 +55,8 @@ export function resolveEndpoints(input: {
   return { ok: true, url: url.url, healthUrl: health.url };
 }
 
-export function validateSettingsDraft(draft: { url: string; healthUrl: string }):
-  | { ok: true; url: string; healthUrl: string }
+export function validateSettingsDraft(draft: { url: string; healthUrl: string; token?: string }):
+  | { ok: true; url: string; healthUrl: string; token: string }
   | { ok: false; message: string } {
   const urlText = draft.url.trim();
   const url = urlText ? normalizeFolioUrl(urlText, "Folio 地址") : { ok: true as const, url: "" };
@@ -64,5 +64,7 @@ export function validateSettingsDraft(draft: { url: string; healthUrl: string })
   const healthText = draft.healthUrl.trim();
   const health = healthText ? normalizeFolioUrl(healthText, "健康检查地址") : { ok: true as const, url: "" };
   if (!health.ok) return health;
-  return { ok: true, url: url.url, healthUrl: health.url };
+  const token = (draft.token ?? "").trim();
+  if (/[\u0000\r\n]/.test(token)) return { ok: false, message: "访问令牌不能包含换行。" };
+  return { ok: true, url: url.url, healthUrl: health.url, token };
 }

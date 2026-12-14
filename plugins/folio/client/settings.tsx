@@ -19,7 +19,7 @@ function SettingsForm({
   saving,
   theme,
 }: {
-  values: { url: string; healthUrl: string };
+  values: { url: string; healthUrl: string; token: string };
   revision: string;
   save: SaveFolioSettings;
   saveError: string | null;
@@ -27,6 +27,7 @@ function SettingsForm({
   theme: PluginSurfaceProps["theme"];
 }) {
   const [draft, setDraft] = useState(values);
+  const [tokenEpoch, setTokenEpoch] = useState(0);
   const [notice, setNotice] = useState("");
   const [localError, setLocalError] = useState("");
 
@@ -38,13 +39,21 @@ function SettingsForm({
       setLocalError(parsed.message);
       return;
     }
-    const saved = await save({ url: parsed.url, healthUrl: parsed.healthUrl }, revision);
-    if (saved) setNotice("已保存。插件不会启动或停止 Folio。");
+    const saved = await save({ url: parsed.url, healthUrl: parsed.healthUrl, token: parsed.token }, revision);
+    if (saved) setNotice("已保存。插件不会启动或停止 Folio，也不会把令牌写进日志。");
+  };
+
+  const clearToken = () => {
+    setDraft((current) => ({ ...current, token: "" }));
+    setTokenEpoch((epoch) => epoch + 1);
   };
 
   return (
     <>
-      <SettingsSection title="Folio" info="只保存打开地址和可选的健康检查地址。插件不启停 Folio。">
+      <SettingsSection
+        title="Folio"
+        info="只保存站点地址、可选的健康检查地址和可选的访问令牌。令牌是 Folio admin 权限。Paseo 0.19.1 没有只写密钥存储，连上这个守护进程的客户端可以经设置读回。插件不启停 Folio，也不读数据目录或口令文件。"
+      >
         <SettingsCard>
           <SettingsInput
             label="Folio 地址"
@@ -60,6 +69,16 @@ function SettingsForm({
             placeholder="留空则与 Folio 地址相同"
             onChangeText={(healthUrl: string) => setDraft((current) => ({ ...current, healthUrl }))}
           />
+          <SettingsInput
+            key={tokenEpoch}
+            label="访问令牌"
+            hint="掩码输入。留空并保存可清空。未保存时依次使用 FOLIO_PLUGIN_TOKEN、FOLIO_TOKEN，以及 baseUrl 与当前站点一致的本机 Folio 配置。"
+            initialValue={tokenEpoch === 0 ? values.token : ""}
+            placeholder={values.token ? "已保存，输入新令牌可替换" : "未保存"}
+            secureTextEntry
+            onChangeText={(token: string) => setDraft((current) => ({ ...current, token }))}
+          />
+          <SettingsAction label="清空访问令牌" actionLabel="清空" disabled={saving} onPress={clearToken} />
           <SettingsAction
             label="保存"
             actionLabel={saving ? "保存中…" : "保存"}
@@ -111,7 +130,7 @@ export function FolioSettingsScreen({ theme }: PluginSurfaceProps) {
   return (
     <SettingsForm
       key={settings.revision}
-      values={{ url: settings.values.url, healthUrl: settings.values.healthUrl }}
+      values={{ url: settings.values.url, healthUrl: settings.values.healthUrl, token: settings.values.token }}
       revision={settings.revision}
       save={settings.save}
       saveError={settings.saveError}

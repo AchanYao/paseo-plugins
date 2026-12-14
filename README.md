@@ -4,7 +4,7 @@ Paseo plugins kept outside the products they connect to.
 
 ## folio
 
-`plugins/folio` connects Paseo to a Folio site that you run yourself with `folio start` or a container. It checks `GET /health` and adds an **打开 Folio** action in the Paseo sidebar. It does not install, build, start, stop, or restart Folio, and it does not read Folio's data directory or passphrase file.
+`plugins/folio` connects Paseo to a Folio site that you run yourself with `folio start` or a container. It checks `GET /health`, lists task status on the Folio page, and adds an **打开 Folio** action in the Paseo sidebar. It does not install, build, start, stop, or restart Folio, and it does not read Folio's data directory or passphrase file.
 
 Install the plugin from this repository's subdirectory:
 
@@ -14,6 +14,8 @@ paseo plugin install git:AchanYao/paseo-plugins:plugins/folio
 
 A local checkout of `plugins/folio` can be installed by directory path. The manifest has no build step. Paseo 0.19.1 or newer is required, with plugins enabled.
 
-The default site address is `http://127.0.0.1:47321`. Settings are the site URL and an optional health-check URL. When the health-check URL is empty, the plugin probes the site URL. `FOLIO_PLUGIN_URL` and `FOLIO_PLUGIN_HEALTH_URL` override saved settings for that process only and are not written back.
+The default site address is `http://127.0.0.1:47321`. Settings are the site URL, an optional health-check URL, and an optional admin bearer token. When the health-check URL is empty, the plugin probes the site URL. `FOLIO_PLUGIN_URL` and `FOLIO_PLUGIN_HEALTH_URL` override saved addresses for that process only and are not written back.
+
+Task reads go to the health-check address and use a bearer token. Resolution order is `FOLIO_PLUGIN_TOKEN`, then `FOLIO_TOKEN`, then the token saved in plugin settings, then `FOLIO_CONFIG_PATH` or `~/.config/folio/config.json`. The personal config token is used only when its `baseUrl` matches the site URL or the health-check URL. The token is not sent to `GET /health`, is not written back when it comes from the environment or the config file, and is not written to plugin logs. Paseo 0.19.1 has no write-only secret store, so a client connected to the daemon can read a token saved in plugin settings. A missing, rejected, or non-admin token, and a site that cannot be read, are shown as errors. Those results do not keep an older task list looking current.
 
 From `plugins/folio`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the probe tests.

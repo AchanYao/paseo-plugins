@@ -87,11 +87,12 @@ describe("resolveEndpoints", () => {
 
 describe("settings draft and open gate", () => {
   it("stores a blank address as empty and normalizes a filled one", () => {
-    expect(validateSettingsDraft({ url: "  ", healthUrl: " " })).toEqual({ ok: true, url: "", healthUrl: "" });
+    expect(validateSettingsDraft({ url: "  ", healthUrl: " " })).toEqual({ ok: true, url: "", healthUrl: "", token: "" });
     expect(validateSettingsDraft({ url: "http://example.com/", healthUrl: "http://127.0.0.1:47321/" })).toEqual({
       ok: true,
       url: "http://example.com",
       healthUrl: "http://127.0.0.1:47321",
+      token: "",
     });
     expect(validateSettingsDraft({ url: "http://example.com?x=1", healthUrl: "" }).ok).toBe(false);
   });

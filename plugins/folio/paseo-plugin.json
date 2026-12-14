@@ -1,7 +1,7 @@
 {
   "id": "folio",
   "name": "Folio",
-  "description": "Open a Folio site you run yourself and check whether it is reachable.",
+  "description": "Show Folio task status in Paseo and check whether the site is reachable.",
   "requirements": {
     "paseo": ">=0.19.1"
   }
