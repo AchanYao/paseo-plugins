@@ -1,0 +1,411 @@
+import type {
+  FolioCreateMetaResult,
+  FolioCreateTaskInput,
+  FolioCreateTaskResult,
+  FolioCreatedTask,
+  FolioProject,
+  FolioStatus,
+  FolioTemplate,
+} from "../shared/contract.js";
+import { defaultProjectForWorkspace } from "../shared/create.js";
+import { resolveFolioAccess } from "./access.js";
+import type { FetchLike } from "./probe.js";
+
+const TIMEOUT_META = "读取 Folio 项目超时。";
+const TIMEOUT_CREATE = "请求 Folio 超时。若是在创建任务，请先到 Folio 确认任务是否已建立，再决定是否重试。";
+const NETWORK_META = "连不上 Folio 的项目接口。";
+const NETWORK_CREATE = "连不上 Folio 的任务接口。请确认站点可达后再重试；如果网络在创建后断开，请先到 Folio 确认是否已建任务。";
+const CANCELED = "操作已取消。";
+const REDIRECT = "接口返回了重定向，插件不会跟随带令牌的跳转。";
+const UNAUTHORIZED = "令牌无效或已吊销。";
+const ADMIN = "这个操作需要 Folio 的 admin 令牌。task_worker 令牌不能创建任务或读取项目。";
+const LOOPBACK = "Folio 拒绝了请求（loopback_only）。请使用环回地址，或把当前主机名加入 Folio 允许的主机。";
+const FORBIDDEN = "没有权限访问 Folio 的项目与任务接口。";
+const UNEXPECTED_META = "Folio 返回了无法识别的项目或模板数据。";
+const UNEXPECTED_CREATE = "Folio 返回了无法识别的创建结果。";
+
+export type AccessInput = {
+  savedUrl: string;
+  savedHealthUrl: string;
+  savedToken: string;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: FetchLike;
+  now?: () => Date;
+  timeoutMs?: number;
+  readFile?: (path: string) => Promise<string>;
+  home?: string;
+  signal?: AbortSignal;
+};
+
+type CallResult =
+  | { kind: "ok"; body: unknown }
+  | { kind: "redirect" }
+  | { kind: "status"; status: number; code: string; message: string }
+  | { kind: "network" }
+  | { kind: "timeout" }
+  | { kind: "aborted" }
+  | { kind: "unexpected" };
+
+function problem(state: "missing_token" | "unauthorized" | "forbidden" | "unavailable" | "unexpected" | "invalid_input", message: string) {
+  return { state, message } as const;
+}
+
+function jsonRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function requiredString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function optionalString(value: unknown): string | null {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") return null;
+  return value.trim();
+}
+
+function errorDetails(body: unknown): { code: string; message: string } {
+  const record = jsonRecord(body);
+  const error = record ? jsonRecord(record.error) : null;
+  const code = typeof error?.code === "string" ? error.code : "";
+  const message = typeof error?.message === "string" ? error.message.trim() : "";
+  return { code, message };
+}
+
+function isAbort(error: unknown, signal: AbortSignal): boolean {
+  return signal.aborted || (error instanceof Error && error.name === "AbortError");
+}
+
+function requestSignal(input: { timeoutMs: number; external?: AbortSignal }): {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  canceled: () => boolean;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, input.timeoutMs);
+  const external = input.external;
+  const onAbort = () => controller.abort();
+  if (external?.aborted) controller.abort();
+  else external?.addEventListener("abort", onAbort, { once: true });
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    canceled: () => !!external?.aborted && !timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", onAbort);
+    },
+  };
+}
+
+async function callJson(input: {
+  fetchImpl: FetchLike;
+  url: string;
+  method: "GET" | "POST";
+  token: string;
+  body?: unknown;
+  okStatuses: readonly number[];
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  canceled: () => boolean;
+}): Promise<CallResult> {
+  let response: Response;
+  try {
+    const headers: Record<string, string> = { accept: "application/json", authorization: `Bearer ${input.token}` };
+    if (input.body !== undefined) headers["content-type"] = "application/json";
+    response = await input.fetchImpl(input.url, {
+      method: input.method,
+      headers,
+      ...(input.body === undefined ? {} : { body: JSON.stringify(input.body) }),
+      redirect: "manual",
+      credentials: "omit",
+      signal: input.signal,
+    });
+  } catch (error) {
+    if (input.timedOut()) return { kind: "timeout" };
+    if (input.canceled()) return { kind: "aborted" };
+    return isAbort(error, input.signal) ? { kind: "timeout" } : { kind: "network" };
+  }
+  if (response.type === "opaqueredirect" || response.status === 0 || (response.status >= 300 && response.status < 400)) {
+    return { kind: "redirect" };
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    if (input.timedOut()) return { kind: "timeout" };
+    if (input.canceled()) return { kind: "aborted" };
+    if (isAbort(error, input.signal)) return { kind: "timeout" };
+    if (error instanceof SyntaxError) {
+      return input.okStatuses.includes(response.status)
+        ? { kind: "unexpected" }
+        : { kind: "status", status: response.status, code: "", message: "" };
+    }
+    return { kind: "network" };
+  }
+  if (input.okStatuses.includes(response.status)) return { kind: "ok", body };
+  const details = errorDetails(body);
+  return { kind: "status", status: response.status, code: details.code, message: details.message };
+}
+
+function classifyFailure(call: Exclude<CallResult, { kind: "ok" }>, context: "meta" | "create"): { state: string; message: string } {
+  if (call.kind === "aborted") return problem("unavailable", CANCELED);
+  if (call.kind === "timeout") return problem("unavailable", context === "meta" ? TIMEOUT_META : TIMEOUT_CREATE);
+  if (call.kind === "network") return problem("unavailable", context === "meta" ? NETWORK_META : NETWORK_CREATE);
+  if (call.kind === "redirect") return problem("unexpected", REDIRECT);
+  if (call.kind === "unexpected") return problem("unexpected", context === "meta" ? UNEXPECTED_META : UNEXPECTED_CREATE);
+  if (call.status === 401) return problem("unauthorized", UNAUTHORIZED);
+  if (call.status === 403) {
+    if (call.code === "admin_required") return problem("forbidden", ADMIN);
+    if (call.code === "loopback_only") return problem("forbidden", LOOPBACK);
+    return problem("forbidden", FORBIDDEN);
+  }
+  if (context === "create" && call.status >= 400 && call.status < 500) {
+    return problem("invalid_input", call.message || `Folio 拒绝了任务参数（HTTP ${call.status}）。`);
+  }
+  if (call.status >= 500 && call.status < 600) {
+    return problem("unavailable", `Folio 接口暂时不可用（HTTP ${call.status}）。`);
+  }
+  const suffix = `（HTTP ${call.status}）`;
+  return problem("unexpected", `${context === "meta" ? UNEXPECTED_META : UNEXPECTED_CREATE}${suffix}`);
+}
+
+export function parseProjects(body: unknown): FolioProject[] | null {
+  const record = jsonRecord(body);
+  const items = record && Array.isArray(record.projects) ? record.projects : null;
+  if (!items) return null;
+  const projects: FolioProject[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const entry = jsonRecord(item);
+    if (!entry) return null;
+    const id = requiredString(entry.id);
+    const name = requiredString(entry.name);
+    const summary = optionalString(entry.summary);
+    const defaultCwd = optionalString(entry.defaultCwd);
+    const defaultTemplateId = entry.defaultTemplateId === undefined || entry.defaultTemplateId === null
+      ? null
+      : typeof entry.defaultTemplateId === "string"
+        ? entry.defaultTemplateId.trim() || null
+        : undefined;
+    const isDefault = entry.isDefault === undefined ? false : entry.isDefault;
+    if (!id || !name || summary === null || defaultCwd === null || defaultTemplateId === undefined || typeof isDefault !== "boolean") {
+      return null;
+    }
+    if (seen.has(id)) return null;
+    seen.add(id);
+    projects.push({ id, name, summary, isDefault, defaultTemplateId, defaultCwd });
+  }
+  return projects;
+}
+
+export function parseTemplates(body: unknown): FolioTemplate[] | null {
+  const record = jsonRecord(body);
+  const items = record && Array.isArray(record.templates) ? record.templates : null;
+  if (!items) return null;
+  const templates: FolioTemplate[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    const entry = jsonRecord(item);
+    if (!entry) return null;
+    const id = requiredString(entry.id);
+    const name = requiredString(entry.name);
+    if (!id || !name || seen.has(id)) return null;
+    seen.add(id);
+    templates.push({ id, name });
+  }
+  return templates;
+}
+
+export function parseCreatedTask(
+  body: unknown,
+  fallback: { title: string; projectId: string; projectName: string },
+): { task: FolioCreatedTask; started: boolean; startError: string } | null {
+  const record = jsonRecord(body);
+  const task = record ? jsonRecord(record.task) : null;
+  if (!record || !task) return null;
+  const id = requiredString(task.id);
+  const started = record.started;
+  const startError = optionalString(record.startError);
+  const title = optionalString(task.title);
+  const projectId = optionalString(task.projectId);
+  const projectName = optionalString(task.projectName);
+  if (!id || typeof started !== "boolean" || startError === null || title === null || projectId === null || projectName === null) {
+    return null;
+  }
+  return {
+    task: {
+      id,
+      title: title || fallback.title,
+      projectId: projectId || fallback.projectId,
+      projectName: projectName || fallback.projectName,
+    },
+    started,
+    startError,
+  };
+}
+
+async function fetchMetaFromSite(input: {
+  healthUrl: string;
+  token: string;
+  fetchImpl: FetchLike;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}): Promise<{ state: "ready"; projects: FolioProject[]; templates: FolioTemplate[] } | Exclude<FolioCreateMetaResult, { state: "ready" }>> {
+  const timing = requestSignal({ timeoutMs: input.timeoutMs, external: input.signal });
+  try {
+    const common = {
+      fetchImpl: input.fetchImpl,
+      method: "GET" as const,
+      token: input.token,
+      okStatuses: [200] as const,
+      signal: timing.signal,
+      timedOut: timing.timedOut,
+      canceled: timing.canceled,
+    };
+    const [projectsCall, templatesCall] = await Promise.all([
+      callJson({ ...common, url: `${input.healthUrl}/api/agent/v1/projects` }),
+      callJson({ ...common, url: `${input.healthUrl}/api/agent/v1/templates` }),
+    ]);
+    const calls = [projectsCall, templatesCall];
+    const failures = calls.filter((call): call is Exclude<CallResult, { kind: "ok" }> => call.kind !== "ok");
+    if (failures.length > 0) {
+      const ranked = failures.slice().sort((left, right) => failureRank(left) - failureRank(right));
+      return classifyFailure(ranked[0]!, "meta") as Exclude<FolioCreateMetaResult, { state: "ready" }>;
+    }
+    if (projectsCall.kind !== "ok" || templatesCall.kind !== "ok") return problem("unexpected", UNEXPECTED_META);
+    const projects = parseProjects(projectsCall.body);
+    const templates = parseTemplates(templatesCall.body);
+    if (!projects || !templates) return problem("unexpected", UNEXPECTED_META);
+    return { state: "ready", projects, templates };
+  } finally {
+    timing.cleanup();
+  }
+}
+
+function failureRank(call: Exclude<CallResult, { kind: "ok" }>): number {
+  if (call.kind === "aborted") return 0;
+  if (call.kind === "timeout") return 1;
+  if (call.kind === "network") return 2;
+  if (call.kind === "redirect") return 3;
+  if (call.kind === "status" && call.status === 401) return 4;
+  if (call.kind === "status" && call.status === 403) return 5;
+  if (call.kind === "status" && call.status >= 500) return 6;
+  return 7;
+}
+
+export async function loadFolioCreateMeta(input: AccessInput): Promise<{ site: FolioStatus; meta: FolioCreateMetaResult }> {
+  const access = await resolveFolioAccess(input);
+  if (!access.ok) return { site: access.site, meta: access.problem };
+  if (access.site.state !== "online") {
+    return { site: access.site, meta: problem("unavailable", access.site.message) };
+  }
+  const meta = await fetchMetaFromSite({
+    healthUrl: access.site.healthUrl,
+    token: access.token,
+    fetchImpl: input.fetchImpl ?? fetch,
+    timeoutMs: input.timeoutMs ?? 8_000,
+    signal: input.signal,
+  });
+  return { site: access.site, meta };
+}
+
+export async function createFolioTask(input: AccessInput & { input: FolioCreateTaskInput }): Promise<{ site: FolioStatus; result: FolioCreateTaskResult }> {
+  const title = input.input.title.trim();
+  if (!title) return failUnavailable(input, problem("invalid_input", "标题不能为空。"));
+  if (title.length > 160) return failUnavailable(input, problem("invalid_input", "标题不能超过 160 字。"));
+  const autoStart = input.input.autoStart ?? true;
+  const access = await resolveFolioAccess(input);
+  if (!access.ok) return { site: access.site, result: access.problem };
+  if (access.site.state !== "online") return { site: access.site, result: problem("unavailable", access.site.message) };
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const timeoutMs = input.timeoutMs ?? 8_000;
+
+  let projectId = input.input.projectId?.trim() ?? "";
+  let projectName = "";
+  if (!projectId) {
+    const meta = await fetchMetaFromSite({
+      healthUrl: access.site.healthUrl,
+      token: access.token,
+      fetchImpl,
+      timeoutMs,
+      signal: input.signal,
+    });
+    if (meta.state !== "ready") return { site: access.site, result: meta };
+    const project = defaultProjectForWorkspace(meta.projects, input.input.workspacePath ?? "");
+    if (!project) {
+      return { site: access.site, result: problem("invalid_input", "Folio 站点还没有项目，请先在 Folio 创建一个项目。") };
+    }
+    projectId = project.id;
+    projectName = project.name;
+  }
+
+  const body: Record<string, unknown> = { projectId, title, autoStart };
+  const description = input.input.description?.trim() ?? "";
+  const acceptanceCriteria = input.input.acceptanceCriteria?.trim() ?? "";
+  const nextAction = input.input.nextAction?.trim() ?? "";
+  const priority = input.input.priority?.trim() ?? "";
+  if (description) body.description = description;
+  if (acceptanceCriteria) body.acceptanceCriteria = acceptanceCriteria;
+  if (nextAction) body.nextAction = nextAction;
+  if (priority) body.priority = priority;
+  if (input.input.templateId !== undefined) body.templateId = input.input.templateId.trim();
+
+  const timing = requestSignal({ timeoutMs, external: input.signal });
+  try {
+    const call = await callJson({
+      fetchImpl,
+      url: `${access.site.healthUrl}/api/agent/v1/tasks`,
+      method: "POST",
+      token: access.token,
+      body,
+      okStatuses: [201],
+      signal: timing.signal,
+      timedOut: timing.timedOut,
+      canceled: timing.canceled,
+    });
+    if (call.kind !== "ok") {
+      return { site: access.site, result: classifyFailure(call, "create") as Exclude<FolioCreateTaskResult, { state: "created" }> };
+    }
+    const parsed = parseCreatedTask(call.body, { title, projectId, projectName });
+    if (!parsed) return { site: access.site, result: problem("unexpected", UNEXPECTED_CREATE) };
+    return {
+      site: access.site,
+      result: {
+        state: "created",
+        task: parsed.task,
+        started: parsed.started,
+        startError: parsed.startError,
+        autoStart,
+        timelineWarning: "",
+      },
+    };
+  } finally {
+    timing.cleanup();
+  }
+}
+
+function failUnavailable(input: AccessInput, result: Exclude<FolioCreateTaskResult, { state: "created" }>): { site: FolioStatus; result: FolioCreateTaskResult } {
+  const checkedAt = (input.now ?? (() => new Date()))().toISOString();
+  return {
+    site: {
+      state: "error",
+      url: "",
+      healthUrl: "",
+      urlSource: "settings",
+      demo: null,
+      sdk: "",
+      message: result.message,
+      checkedAt,
+    },
+    result,
+  };
+}

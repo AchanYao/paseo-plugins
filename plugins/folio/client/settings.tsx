@@ -5,6 +5,7 @@ import {
   SettingsInput,
   SettingsRow,
   SettingsSection,
+  SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text } from "react-native";
@@ -20,7 +21,7 @@ function SettingsForm({
   saving,
   theme,
 }: {
-  values: { url: string; healthUrl: string; token: string };
+  values: { url: string; healthUrl: string; token: string; enableAgentTools: boolean };
   revision: string;
   save: SaveFolioSettings;
   saveError: string | null;
@@ -50,7 +51,15 @@ function SettingsForm({
       typedToken: parsed.token,
       tokenEdited: typedToken !== null,
     });
-    const saved = await save({ url: parsed.url, healthUrl: parsed.healthUrl, token: decision.token }, revision);
+    const saved = await save(
+      {
+        url: parsed.url,
+        healthUrl: parsed.healthUrl,
+        token: decision.token,
+        enableAgentTools: draft.enableAgentTools,
+      },
+      revision,
+    );
     if (!saved) return;
     setTypedToken(null);
     setNotice(decision.cleared ? SITE_TOKEN_CLEARED : "已保存。插件不会启动或停止 Folio，也不会把令牌写进日志。");
@@ -95,6 +104,13 @@ function SettingsForm({
             }}
           />
           <SettingsAction label="清空访问令牌" actionLabel="清空" disabled={saving} onPress={clearToken} />
+          <SettingsSwitch
+            label="允许对话内 Agent 提任务"
+            hint="默认开启。普通交互式对话可查询 Folio 项目并创建任务；Folio 流程阶段 Agent 和后台 Agent 永远不会获得这些工具。保存后对新建或重开的对话生效。"
+            value={draft.enableAgentTools}
+            onValueChange={(enableAgentTools: boolean) => setDraft((current) => ({ ...current, enableAgentTools }))}
+            disabled={saving}
+          />
           <SettingsAction
             label="保存"
             actionLabel={saving ? "保存中…" : "保存"}
@@ -146,7 +162,12 @@ export function FolioSettingsScreen({ theme }: PluginSurfaceProps) {
   return (
     <SettingsForm
       key={settings.revision}
-      values={{ url: settings.values.url, healthUrl: settings.values.healthUrl, token: settings.values.token }}
+      values={{
+        url: settings.values.url,
+        healthUrl: settings.values.healthUrl,
+        token: settings.values.token,
+        enableAgentTools: settings.values.enableAgentTools,
+      }}
       revision={settings.revision}
       save={settings.save}
       saveError={settings.saveError}

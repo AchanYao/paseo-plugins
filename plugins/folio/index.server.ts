@@ -1,8 +1,18 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { invalidSettingsStatus, probeFolioStatus } from "./server/probe.js";
 import { loadFolioBoard } from "./server/board.js";
+import { buildFolioTools, toolsForSession } from "./server/agent-tools.js";
+import { createFolioTask, loadFolioCreateMeta } from "./server/create.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./server/site.js";
-import { folioBoardRpc, folioSettings, folioStatusRpc } from "./shared/contract.js";
+import { appendTaskCard } from "./server/timeline.js";
+import {
+  folioBoardRpc,
+  folioCreateMetaRpc,
+  folioCreateTaskRpc,
+  folioSettings,
+  folioStatusRpc,
+} from "./shared/contract.js";
+import { taskCardData } from "./shared/create.js";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(folioSettings);
@@ -47,5 +57,95 @@ export default function contribute(server: PluginServerContext) {
       env: process.env,
     });
   });
-  return () => {};
+  server.handle(folioCreateMetaRpc, async () => {
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, meta: { state: "unavailable" as const, message: site.message } };
+    }
+    return loadFolioCreateMeta({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+    });
+  });
+  server.handle(folioCreateTaskRpc, async (input, context) => {
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    const outcome = await createFolioTask({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      input,
+    });
+    if (outcome.result.state !== "created" || !input.agentId?.trim()) return outcome;
+    const card = taskCardData({
+      task: outcome.result.task,
+      started: outcome.result.started,
+      autoStart: outcome.result.autoStart,
+      startError: outcome.result.startError,
+      folioUrl: outcome.site.url,
+    });
+    const agentId = input.agentId.trim();
+    const timelineWarning = await appendTaskCard(
+      (item) => context.paseo.agents.ref(agentId).timeline.append(item),
+      card,
+    );
+    return {
+      site: outcome.site,
+      result: { ...outcome.result, timelineWarning },
+    };
+  });
+
+  const tools = buildFolioTools({
+    loadMeta: async (signal) => {
+      const read = await settings.read();
+      if (read.status !== "ready") {
+        const site = invalidSettingsStatus(read.error);
+        return { site, meta: { state: "unavailable" as const, message: site.message } };
+      }
+      return loadFolioCreateMeta({
+        savedUrl: read.values.url,
+        savedHealthUrl: read.values.healthUrl,
+        savedToken: read.values.token,
+        env: process.env,
+        signal,
+      });
+    },
+    createTask: async (input, signal) => {
+      const read = await settings.read();
+      if (read.status !== "ready") {
+        const site = invalidSettingsStatus(read.error);
+        return { site, result: { state: "unavailable" as const, message: site.message } };
+      }
+      return createFolioTask({
+        savedUrl: read.values.url,
+        savedHealthUrl: read.values.healthUrl,
+        savedToken: read.values.token,
+        env: process.env,
+        input,
+        signal,
+      });
+    },
+  });
+  const offHook = server.addHook("agent.open.before", async ({ request }) => {
+    const attached = await toolsForSession({
+      request,
+      readEnabled: async () => {
+        const read = await settings.read();
+        return read.status === "ready" && read.values.enableAgentTools;
+      },
+      tools,
+    });
+    if (!attached) return;
+    return { ...request, tools: [...request.tools, ...attached] };
+  });
+  return () => {
+    offHook();
+  };
 }

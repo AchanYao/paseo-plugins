@@ -1,0 +1,91 @@
+import { type PluginTimelineItemProps, openExternalUrl } from "@getpaseo/plugin/client";
+import { useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { FolioTaskCard } from "../shared/contract.js";
+import { canOpenFolio } from "../shared/url.js";
+import { startOutcome } from "../shared/create.js";
+
+export type CardTheme = {
+  colors: {
+    foreground: string;
+    foregroundMuted: string;
+    surface2: string;
+    accent: string;
+    accentForeground: string;
+    statusSuccess: string;
+    statusWarning: string;
+    statusDanger: string;
+  };
+};
+
+export function FolioTaskCardView({
+  data,
+  theme,
+  layout,
+}: {
+  data: FolioTaskCard;
+  theme: CardTheme;
+  layout: { compact: boolean };
+}) {
+  const [openError, setOpenError] = useState("");
+  const outcome = startOutcome({ started: data.started, startError: data.startError, autoStart: data.autoStart });
+  const toneColor = theme.colors[outcome.tone === "success" ? "statusSuccess" : outcome.tone === "danger" ? "statusDanger" : "statusWarning"];
+  const canOpen = canOpenFolio(data.folioUrl);
+  const open = () => {
+    if (!canOpen) return;
+    setOpenError("");
+    openExternalUrl(data.folioUrl).catch((error: unknown) => {
+      setOpenError(error instanceof Error ? error.message : "无法打开 Folio。");
+    });
+  };
+  return (
+    <View
+      style={{
+        gap: 4,
+        padding: layout.compact ? 10 : 12,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface2,
+      }}
+    >
+      <Text style={{ color: theme.colors.foreground, fontSize: layout.compact ? 14 : 15, fontWeight: "600" }}>
+        Folio 任务已创建
+      </Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }} selectable>
+        任务编号 {data.taskId}
+      </Text>
+      <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }} selectable>
+        {data.title}
+      </Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>项目 {data.projectName || "未命名项目"}</Text>
+      <Text style={{ color: toneColor, fontSize: 13 }}>
+        启动状态：{outcome.label} · {outcome.detail}
+      </Text>
+      {canOpen ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="打开 Folio"
+          onPress={open}
+          style={{
+            alignSelf: "flex-start",
+            marginTop: 6,
+            paddingVertical: 7,
+            paddingHorizontal: 12,
+            borderRadius: 8,
+            backgroundColor: theme.colors.accent,
+          }}
+        >
+          <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>打开 Folio</Text>
+        </Pressable>
+      ) : null}
+      {openError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{openError}</Text> : null}
+    </View>
+  );
+}
+
+export function FolioTaskCardTimeline({ item, theme, layout }: PluginTimelineItemProps<FolioTaskCard>) {
+  return (
+    <View style={{ paddingVertical: 6 }}>
+      <FolioTaskCardView data={item.data} theme={theme} layout={layout} />
+    </View>
+  );
+}

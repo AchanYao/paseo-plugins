@@ -60,7 +60,12 @@ export function SiteForm({
       tokenEdited: typedToken !== null,
     });
     const saved = await settings.save(
-      { url: parsed.url, healthUrl: parsed.healthUrl, token: decision.token },
+      {
+        url: parsed.url,
+        healthUrl: parsed.healthUrl,
+        token: decision.token,
+        enableAgentTools: settings.values.enableAgentTools,
+      },
       settings.revision,
     );
     if (!saved) return;

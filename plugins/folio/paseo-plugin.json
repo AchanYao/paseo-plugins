@@ -1,7 +1,7 @@
 {
   "id": "folio",
   "name": "Folio",
-  "description": "Show Folio task status in Paseo and check whether the site is reachable.",
+  "description": "Show and create Folio tasks from Paseo conversations, with an optional interactive agent tool.",
   "requirements": {
     "paseo": ">=0.19.1"
   }

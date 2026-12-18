@@ -1,6 +1,15 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { FolioCreatePanel } from "./client/create-panel.js";
+import { parseSlashArgs } from "./client/create-logic.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
 import { FolioSettingsScreen } from "./client/settings.js";
+import { FolioTaskCardTimeline } from "./client/task-card.js";
+import {
+  FOLIO_TASK_CARD_KIND,
+  FOLIO_TASK_CARD_VERSION,
+  folioCreateTaskRpc,
+  folioTaskCardSchema,
+} from "./shared/contract.js";
 
 export default function contribute(client: PluginClientContext) {
   const openSettings = () => client.openSettings("folio");
@@ -11,5 +20,57 @@ export default function contribute(client: PluginClientContext) {
   });
   client.addSidebarHeaderItem({ id: "folio", title: "Folio", Component: FolioSidebarItem });
   client.addSettingsScreen({ id: "folio", title: "Folio", icon: "NotebookPen", Component: FolioSettingsScreen });
+  client.addWorkspacePanel({
+    id: "create-task",
+    title: "新建 Folio 任务",
+    icon: "NotebookPen",
+    Component: FolioCreatePanel,
+  });
+  client.addCommandCenterItem({
+    id: "folio-create-task-agent",
+    title: "新建 Folio 任务",
+    icon: "NotebookPen",
+    keywords: ["folio", "任务", "提单", "新建"],
+    context: "agent",
+    onSelect({ workspaceLayout }) {
+      workspaceLayout.open({ panelId: "create-task" }, { placement: { type: "beside" } });
+    },
+  });
+  client.addCommandCenterItem({
+    id: "folio-create-task-workspace",
+    title: "新建 Folio 任务",
+    icon: "NotebookPen",
+    keywords: ["folio", "任务", "提单", "新建"],
+    context: "workspace",
+    onSelect({ workspaceLayout }) {
+      workspaceLayout.open({ panelId: "create-task" }, { placement: { type: "beside" } });
+    },
+  });
+  client.addSlashCommand({
+    name: "folio",
+    description: "创建 Folio 任务；留空打开提单面板",
+    argumentHint: "<标题>",
+    context: "agent",
+    async onSubmit({ args, agent, workspace, workspaceLayout, rpc }) {
+      const parsed = parseSlashArgs(args);
+      if (parsed.kind === "open-panel") {
+        workspaceLayout.open({ panelId: "create-task" }, { placement: { type: "beside" } });
+        return;
+      }
+      const response = await rpc(folioCreateTaskRpc, {
+        title: parsed.title,
+        autoStart: true,
+        workspacePath: workspace.directory,
+        agentId: agent.id,
+      });
+      if (response.result.state !== "created") throw new Error(response.result.message);
+    },
+  });
+  client.addTimelineRenderer({
+    kind: FOLIO_TASK_CARD_KIND,
+    version: FOLIO_TASK_CARD_VERSION,
+    schema: folioTaskCardSchema,
+    Component: FolioTaskCardTimeline,
+  });
   return () => {};
 }

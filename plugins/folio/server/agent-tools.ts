@@ -1,0 +1,143 @@
+import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import type {
+  FolioCreateMetaResult,
+  FolioCreateTaskInput,
+  FolioCreateTaskResult,
+  FolioStatus,
+} from "../shared/contract.js";
+import { startOutcome, taskCardData } from "../shared/create.js";
+
+export const FOLIO_STAGE_LABELS = ["folio.task_id", "folio.run_id", "folio.stage_id", "folio.spawn_nonce"] as const;
+
+export type SessionOpenLike = {
+  purpose: string;
+  background: boolean;
+  labels: Readonly<Record<string, string>>;
+};
+
+/** Folio stage agents, background agents, history sessions and non-interactive opens never get write tools. */
+export function shouldAttachFolioTools(request: SessionOpenLike): boolean {
+  if (request.purpose !== "interactive") return false;
+  if (request.background) return false;
+  for (const label of FOLIO_STAGE_LABELS) {
+    const value = request.labels[label];
+    if (typeof value === "string" && value.trim().length > 0) return false;
+  }
+  return true;
+}
+
+/** Reads the settings switch only after the isolation checks pass. */
+export async function toolsForSession(input: {
+  request: SessionOpenLike;
+  readEnabled: () => Promise<boolean>;
+  tools: readonly AgentToolDefinition[];
+}): Promise<AgentToolDefinition[] | null> {
+  if (!shouldAttachFolioTools(input.request)) return null;
+  if (!(await input.readEnabled())) return null;
+  return [...input.tools];
+}
+
+const createTaskToolInput = z.object({
+  title: z.string().min(1).max(160).describe("任务标题，1 到 160 字，用简洁的结果描述"),
+  projectId: z.string().optional().describe("所属项目 id；不确定时先调用 folio_list_projects。省略则按当前工作区目录匹配，未命中用默认或第一个项目"),
+  description: z.string().optional().describe("写给人类看的简洁说明：背景、目标、范围；不要贴大段代码或日志"),
+  acceptanceCriteria: z.string().optional().describe("可观察的验收标准，简洁分条"),
+  nextAction: z.string().optional().describe("立即下一步"),
+  priority: z.string().optional().describe("优先级文本，可为空"),
+  templateId: z.string().optional().describe("流程模板 id；省略时用项目默认模板，空字符串表示不使用流程模板"),
+  autoStart: z.boolean().optional().describe("是否创建后立即尝试启动流程，默认 true；用户要求仅记待办时传 false"),
+});
+
+export type FolioToolDeps = {
+  loadMeta: (signal?: AbortSignal) => Promise<{ site: FolioStatus; meta: FolioCreateMetaResult }>;
+  createTask: (input: FolioCreateTaskInput, signal?: AbortSignal) => Promise<{ site: FolioStatus; result: FolioCreateTaskResult }>;
+};
+
+export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
+  const listProjects = defineAgentTool({
+    name: "folio_list_projects",
+    title: "列出 Folio 项目",
+    description:
+      "查询已配置 Folio 站点的项目和流程模板，用来决定新建任务所属的项目与模板。只读，不创建任务。",
+    input: z.object({}),
+    async execute(_input, context) {
+      const { site, meta } = await deps.loadMeta(context.signal);
+      if (meta.state !== "ready") {
+        return { text: meta.message, isError: true, structuredContent: { state: meta.state, message: meta.message } };
+      }
+      const payload = {
+        siteUrl: site.url,
+        projects: meta.projects.map((project) => ({
+          id: project.id,
+          name: project.name,
+          summary: project.summary,
+          isDefault: project.isDefault,
+          defaultTemplateId: project.defaultTemplateId,
+          defaultCwd: project.defaultCwd,
+        })),
+        templates: meta.templates,
+      };
+      return { text: JSON.stringify(payload), structuredContent: payload };
+    },
+  });
+
+  const createTask = defineAgentTool({
+    name: "folio_create_task",
+    title: "创建 Folio 任务",
+    description:
+      "在当前已配置的 Folio 站点创建任务。默认 autoStart 为 true，会立即尝试启动流程；用户明确说仅记待办或不要启动时传 autoStart=false。先用自然语言总结讨论，把简洁的说明与验收标准填入 description 和 acceptanceCriteria；不确定项目时先调用 folio_list_projects。",
+    input: createTaskToolInput,
+    async execute(input, context) {
+      const autoStart = input.autoStart ?? true;
+      const { site, result } = await deps.createTask(
+        {
+          title: input.title,
+          projectId: input.projectId,
+          description: input.description,
+          acceptanceCriteria: input.acceptanceCriteria,
+          nextAction: input.nextAction,
+          priority: input.priority,
+          templateId: input.templateId,
+          autoStart,
+          workspacePath: context.agent.cwd,
+        },
+        context.signal,
+      );
+      if (result.state !== "created") {
+        return { text: result.message, isError: true, structuredContent: { state: result.state, message: result.message } };
+      }
+      const card = taskCardData({
+        task: result.task,
+        started: result.started,
+        autoStart: result.autoStart,
+        startError: result.startError,
+        folioUrl: site.url,
+      });
+      const outcome = startOutcome(card);
+      const lines = [
+        `已创建 Folio 任务 ${card.taskId}：${card.title}`,
+        `项目：${card.projectName || "未命名项目"}`,
+        `启动状态：${outcome.label}，${outcome.detail}`,
+        card.folioUrl ? `站点：${card.folioUrl}` : "",
+      ].filter(Boolean);
+      return {
+        text: lines.join("\n"),
+        structuredContent: {
+          state: "created",
+          taskId: card.taskId,
+          title: card.title,
+          projectName: card.projectName,
+          started: card.started,
+          autoStart: card.autoStart,
+          startError: card.startError,
+          startLabel: outcome.label,
+          startDetail: outcome.detail,
+          folioUrl: card.folioUrl,
+        },
+      };
+    },
+  });
+
+  return [listProjects, createTask];
+}

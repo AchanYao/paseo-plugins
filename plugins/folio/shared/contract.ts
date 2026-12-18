@@ -12,6 +12,8 @@ export const folioSettings = defineSettings({
     url: z.string().default(""),
     healthUrl: z.string().default(""),
     token: z.string().default(""),
+    // Default on so interactive conversations can ask the agent to create tasks.
+    enableAgentTools: z.boolean().default(true),
   }),
 });
 
@@ -69,7 +71,114 @@ export const folioBoardRpc = defineRpc({
 
 export type FolioBoard = z.infer<typeof folioBoardRpc.output>;
 
+const folioProblemOptions = [
+  z.object({ state: z.literal("missing_token"), message: z.string() }),
+  z.object({ state: z.literal("unauthorized"), message: z.string() }),
+  z.object({ state: z.literal("forbidden"), message: z.string() }),
+  z.object({ state: z.literal("unavailable"), message: z.string() }),
+  z.object({ state: z.literal("unexpected"), message: z.string() }),
+  z.object({ state: z.literal("invalid_input"), message: z.string() }),
+] as const;
+
+export const folioProblemSchema = z.discriminatedUnion("state", [...folioProblemOptions]);
+export type FolioProblem = z.infer<typeof folioProblemSchema>;
+
+export const folioProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  summary: z.string(),
+  isDefault: z.boolean(),
+  defaultTemplateId: z.string().nullable(),
+  defaultCwd: z.string(),
+});
+export type FolioProject = z.infer<typeof folioProjectSchema>;
+
+export const folioTemplateSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type FolioTemplate = z.infer<typeof folioTemplateSchema>;
+
+export const folioCreateMetaResultSchema = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("ready"),
+    projects: z.array(folioProjectSchema),
+    templates: z.array(folioTemplateSchema),
+  }),
+  ...folioProblemOptions,
+]);
+export type FolioCreateMetaResult = z.infer<typeof folioCreateMetaResultSchema>;
+
+export const folioCreateMetaRpc = defineRpc({
+  name: "folio.create_meta",
+  input: z.object({}),
+  output: z.object({
+    site: folioStatusSchema,
+    meta: folioCreateMetaResultSchema,
+  }),
+});
+export type FolioCreateMeta = z.infer<typeof folioCreateMetaRpc.output>;
+
+export const folioCreatedTaskSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+});
+export type FolioCreatedTask = z.infer<typeof folioCreatedTaskSchema>;
+
+export const folioCreateTaskResultSchema = z.discriminatedUnion("state", [
+  z.object({
+    state: z.literal("created"),
+    task: folioCreatedTaskSchema,
+    started: z.boolean(),
+    startError: z.string(),
+    autoStart: z.boolean(),
+    timelineWarning: z.string(),
+  }),
+  ...folioProblemOptions,
+]);
+export type FolioCreateTaskResult = z.infer<typeof folioCreateTaskResultSchema>;
+
+export const folioCreateTaskInputSchema = z.object({
+  title: z.string(),
+  projectId: z.string().optional(),
+  description: z.string().optional(),
+  acceptanceCriteria: z.string().optional(),
+  nextAction: z.string().optional(),
+  priority: z.string().optional(),
+  templateId: z.string().optional(),
+  autoStart: z.boolean().optional(),
+  workspacePath: z.string().optional(),
+  agentId: z.string().optional(),
+});
+export type FolioCreateTaskInput = z.infer<typeof folioCreateTaskInputSchema>;
+
+export const folioCreateTaskRpc = defineRpc({
+  name: "folio.create_task",
+  input: folioCreateTaskInputSchema,
+  output: z.object({
+    site: folioStatusSchema,
+    result: folioCreateTaskResultSchema,
+  }),
+});
+export type FolioCreateTask = z.infer<typeof folioCreateTaskRpc.output>;
+
+export const FOLIO_TASK_CARD_KIND = "folio-task-created";
+export const FOLIO_TASK_CARD_VERSION = 1;
+
+export const folioTaskCardSchema = z.object({
+  taskId: z.string(),
+  title: z.string(),
+  projectName: z.string(),
+  started: z.boolean(),
+  autoStart: z.boolean(),
+  startError: z.string(),
+  folioUrl: z.string(),
+});
+export type FolioTaskCard = z.infer<typeof folioTaskCardSchema>;
+
 export type SaveFolioSettings = (
-  values: { url: string; healthUrl: string; token: string },
+  values: { url: string; healthUrl: string; token: string; enableAgentTools: boolean },
   revision: string,
 ) => Promise<boolean>;

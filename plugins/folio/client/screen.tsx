@@ -235,7 +235,7 @@ export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps &
           {openError ? <Text style={styles.error}>{openError}</Text> : null}
           {copyError ? <Text style={styles.error}>{copyError}</Text> : null}
           <Text style={styles.hint}>
-            任务状态来自 Folio 的任务列表和收件箱。这个页面不新建、不修改、也不审批任务。
+            任务状态来自 Folio 的任务列表和收件箱。这个页面只读；新建任务可在对话输入栏输入 /folio，或用命令面板打开“新建 Folio 任务”。
           </Text>
           <Text style={styles.hint}>
             未保存站点时，会先用 FOLIO_PLUGIN_URL、FOLIO_BASE_URL 或本机 Folio 配置里的地址。远程站点由你自己的服务提供；这个插件不启动、不停止、也不托管 Folio。
