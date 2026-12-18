@@ -190,6 +190,9 @@ describe("buildFolioTools", () => {
         templateId: undefined,
         autoStart: true,
         workspacePath: "C:\\work\\repo",
+        agentId: "agent-1",
+        agentTitle: "Chat",
+        workspaceId: "wks-1",
       },
     ]);
     expect(seenSignal).toBe(controller.signal);

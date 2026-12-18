@@ -1,6 +1,6 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { FolioCreatePanel } from "./client/create-panel.js";
-import { parseSlashArgs } from "./client/create-logic.js";
+import { parseSlashArgs, slashSourceFields } from "./client/create-logic.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
 import { FolioSettingsScreen } from "./client/settings.js";
 import { FolioTaskCardTimeline } from "./client/task-card.js";
@@ -60,8 +60,7 @@ export default function contribute(client: PluginClientContext) {
       const response = await rpc(folioCreateTaskRpc, {
         title: parsed.title,
         autoStart: true,
-        workspacePath: workspace.directory,
-        agentId: agent.id,
+        ...slashSourceFields({ agent, workspace }),
       });
       if (response.result.state !== "created") throw new Error(response.result.message);
     },

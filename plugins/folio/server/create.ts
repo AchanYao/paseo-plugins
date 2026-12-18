@@ -8,6 +8,7 @@ import type {
   FolioTemplate,
 } from "../shared/contract.js";
 import { defaultProjectForWorkspace } from "../shared/create.js";
+import { composeTaskDescription, sourceFromCreateInput } from "../shared/source.js";
 import { resolveFolioAccess } from "./access.js";
 import type { FetchLike } from "./probe.js";
 
@@ -349,7 +350,7 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
   }
 
   const body: Record<string, unknown> = { projectId, title, autoStart };
-  const description = input.input.description?.trim() ?? "";
+  const description = composeTaskDescription(input.input.description, sourceFromCreateInput(input.input));
   const acceptanceCriteria = input.input.acceptanceCriteria?.trim() ?? "";
   const nextAction = input.input.nextAction?.trim() ?? "";
   const priority = input.input.priority?.trim() ?? "";

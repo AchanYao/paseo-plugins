@@ -7,6 +7,7 @@ import type {
   FolioStatus,
 } from "../shared/contract.js";
 import { startOutcome, taskCardData } from "../shared/create.js";
+import { readHostIdentity } from "./host.js";
 
 export const FOLIO_STAGE_LABELS = ["folio.task_id", "folio.run_id", "folio.stage_id", "folio.spawn_nonce"] as const;
 
@@ -90,6 +91,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
     input: createTaskToolInput,
     async execute(input, context) {
       const autoStart = input.autoStart ?? true;
+      const host = await readHostIdentity(context.paseo);
       const { site, result } = await deps.createTask(
         {
           title: input.title,
@@ -101,6 +103,11 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           templateId: input.templateId,
           autoStart,
           workspacePath: context.agent.cwd,
+          agentId: context.agent.id,
+          agentTitle: context.agent.title ?? undefined,
+          workspaceId: context.agent.workspaceId ?? undefined,
+          ...(host.hostId ? { hostId: host.hostId } : {}),
+          ...(host.hostLabel ? { hostLabel: host.hostLabel } : {}),
         },
         context.signal,
       );

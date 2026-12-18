@@ -3,6 +3,7 @@ import { invalidSettingsStatus, probeFolioStatus } from "./server/probe.js";
 import { loadFolioBoard } from "./server/board.js";
 import { buildFolioTools, toolsForSession } from "./server/agent-tools.js";
 import { createFolioTask, loadFolioCreateMeta } from "./server/create.js";
+import { applyHostIdentity, readHostIdentity } from "./server/host.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./server/site.js";
 import { appendTaskCard } from "./server/timeline.js";
 import {
@@ -76,14 +77,15 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
+    const enrichedInput = applyHostIdentity(input, await readHostIdentity(context.paseo));
     const outcome = await createFolioTask({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
       env: process.env,
-      input,
+      input: enrichedInput,
     });
-    if (outcome.result.state !== "created" || !input.agentId?.trim()) return outcome;
+    if (outcome.result.state !== "created" || !enrichedInput.agentId?.trim()) return outcome;
     const card = taskCardData({
       task: outcome.result.task,
       started: outcome.result.started,
@@ -91,7 +93,7 @@ export default function contribute(server: PluginServerContext) {
       startError: outcome.result.startError,
       folioUrl: outcome.site.url,
     });
-    const agentId = input.agentId.trim();
+    const agentId = enrichedInput.agentId.trim();
     const timelineWarning = await appendTaskCard(
       (item) => context.paseo.agents.ref(agentId).timeline.append(item),
       card,

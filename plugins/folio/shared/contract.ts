@@ -151,6 +151,12 @@ export const folioCreateTaskInputSchema = z.object({
   autoStart: z.boolean().optional(),
   workspacePath: z.string().optional(),
   agentId: z.string().optional(),
+  agentTitle: z.string().optional(),
+  hostId: z.string().optional(),
+  hostLabel: z.string().optional(),
+  workspaceId: z.string().optional(),
+  workspaceName: z.string().optional(),
+  workspaceBranch: z.string().optional(),
 });
 export type FolioCreateTaskInput = z.infer<typeof folioCreateTaskInputSchema>;
 

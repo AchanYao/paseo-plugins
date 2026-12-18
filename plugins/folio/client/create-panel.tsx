@@ -1,5 +1,6 @@
 import {
   type PluginWorkspacePanelProps,
+  useAgent,
   useAgents,
   useRpc,
   useWorkspace,
@@ -15,10 +16,15 @@ import {
   folioCreateTaskRpc,
 } from "../shared/contract.js";
 import { defaultProjectForWorkspace, taskCardData } from "../shared/create.js";
-import { findConversationAgentId, PRIORITY_OPTIONS, validateCreateDraft } from "./create-logic.js";
+import {
+  findConversationAgentId,
+  panelSourceFields,
+  PRIORITY_OPTIONS,
+  validateCreateDraft,
+} from "./create-logic.js";
 import { FolioTaskCardView } from "./task-card.js";
 
-export function FolioCreatePanel({ workspaceId, theme, layout }: PluginWorkspacePanelProps) {
+export function FolioCreatePanel({ workspaceId, theme, layout, host }: PluginWorkspacePanelProps) {
   const loadMeta = useRpc(folioCreateMetaRpc);
   const createTask = useRpc(folioCreateTaskRpc);
   const queryClient = useQueryClient();
@@ -30,6 +36,7 @@ export function FolioCreatePanel({ workspaceId, theme, layout }: PluginWorkspace
     orderBy: ["updatedAt", "desc"] as const,
   });
   const conversationAgentId = layoutAgentId ?? agentRefs[0]?.id ?? null;
+  const conversationAgent = useAgent(conversationAgentId ?? "");
 
   const metaQuery = useQuery({
     queryKey: ["folio", "create-meta"],
@@ -144,8 +151,12 @@ export function FolioCreatePanel({ workspaceId, theme, layout }: PluginWorkspace
         priority: parsed.values.priority || undefined,
         templateId: parsed.values.templateId,
         autoStart: parsed.values.autoStart,
-        workspacePath: workspacePath || undefined,
-        agentId: conversationAgentId ?? undefined,
+        ...panelSourceFields({
+          host,
+          workspace,
+          conversationAgentId,
+          agentTitle: conversationAgent?.title,
+        }),
       });
       if (response.result.state !== "created") {
         setSubmitError(response.result.message);

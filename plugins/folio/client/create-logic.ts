@@ -1,3 +1,60 @@
+export type FolioTaskSourceFields = {
+  workspacePath?: string;
+  agentId?: string;
+  agentTitle?: string;
+  hostId?: string;
+  hostLabel?: string;
+  workspaceId?: string;
+  workspaceName?: string;
+  workspaceBranch?: string;
+};
+
+type AgentLike = { id: string; hostId?: string; title?: string | null };
+type WorkspaceLike = {
+  id: string;
+  hostId?: string;
+  name?: string;
+  title?: string | null;
+  directory: string;
+  branch?: string | null;
+};
+
+function present(value: string | null | undefined): string | undefined {
+  const trimmed = (value ?? "").trim();
+  return trimmed || undefined;
+}
+
+export function slashSourceFields(input: { agent: AgentLike; workspace: WorkspaceLike }): FolioTaskSourceFields {
+  return {
+    workspacePath: present(input.workspace.directory),
+    agentId: present(input.agent.id),
+    agentTitle: present(input.agent.title),
+    hostId: present(input.agent.hostId) ?? present(input.workspace.hostId),
+    workspaceId: present(input.workspace.id),
+    workspaceName: present(input.workspace.name) ?? present(input.workspace.title),
+    workspaceBranch: present(input.workspace.branch),
+  };
+}
+
+export function panelSourceFields(input: {
+  host: { id: string; label: string };
+  workspace: WorkspaceLike | null | undefined;
+  conversationAgentId?: string | null;
+  agentTitle?: string | null;
+}): FolioTaskSourceFields {
+  const agentId = present(input.conversationAgentId);
+  return {
+    workspacePath: present(input.workspace?.directory),
+    agentId,
+    agentTitle: agentId ? present(input.agentTitle) : undefined,
+    hostId: present(input.host.id),
+    hostLabel: present(input.host.label),
+    workspaceId: present(input.workspace?.id),
+    workspaceName: present(input.workspace?.name) ?? present(input.workspace?.title),
+    workspaceBranch: present(input.workspace?.branch),
+  };
+}
+
 export const PRIORITY_OPTIONS = [
   { value: "", label: "不指定" },
   { value: "low", label: "低" },
