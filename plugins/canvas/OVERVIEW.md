@@ -10,6 +10,7 @@ When **启用对话内 Agent 画布工具** is enabled (default), ordinary inter
 - Open annotations can be attached as an editable draft pill in the conversation composer (**加入输入框** via the `canvas-annotations` attachment source) or sent directly to the agent (**直接发送 / 排队发送**) using `activeTurnBehavior: "queue"` so an active agent turn is not interrupted.
 - `canvas_patch` applies structured search-and-replace edits (or an explicit full HTML replacement) atomically to create the next version and marks `resolvedAnnotationIds` as resolved with the new version number. Both the inline card and the review panel refresh live over the `canvas.card.watch` subscription.
 - The workspace review panel (`canvas-review`, also available from the Command Center as **打开画布审阅面板**) provides version switching, desktop (`100%`), tablet (`768px`), and mobile (`390px`) viewport presets, and a filterable annotation queue (`待发`, `已处理`, `全部`).
+- The four canvas tool calls (`canvas_create`, `canvas_read`, `canvas_patch`, `canvas_get_annotations`) are projected client-side via `addTimelineTransformer` / `addTimelineRenderer` (`canvas-tool-call`) into standalone compact expandable rows so they are not folded into Paseo's grouped "other tools" row while ordinary tools keep native grouping. Because Paseo's timeline transformer API does not expose the active Chat display level, these four tool calls render as standalone expandable rows in all display modes (Full and collapsed) with bounded summaries and size placeholders for large HTML payloads.
 
 ## Settings
 

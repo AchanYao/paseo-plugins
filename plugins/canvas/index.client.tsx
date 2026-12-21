@@ -2,14 +2,19 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { CanvasTimelineCard } from "./client/inline-card.js";
 import { CanvasReviewPanel } from "./client/review-panel.js";
 import { CanvasSettingsScreen } from "./client/settings.js";
+import { CanvasToolCallRow } from "./client/tool-call-row.js";
+import { transformCanvasToolCall } from "./client/tool-call-transform.js";
 import {
   CANVAS_CARD_TIMELINE_KIND,
   CANVAS_CARD_TIMELINE_VERSION,
   CANVAS_REVIEW_PANEL_ID,
   CANVAS_SETTINGS_ID,
+  CANVAS_TOOL_CALL_TIMELINE_KIND,
+  CANVAS_TOOL_CALL_TIMELINE_VERSION,
   canvasAttachmentSource,
   canvasReviewPanelParamsSchema,
   canvasTimelineCardDataSchema,
+  canvasToolCallTimelineDataSchema,
 } from "./shared/contract.js";
 
 export default function contribute(client: PluginClientContext) {
@@ -18,6 +23,19 @@ export default function contribute(client: PluginClientContext) {
     version: CANVAS_CARD_TIMELINE_VERSION,
     schema: canvasTimelineCardDataSchema,
     Component: CanvasTimelineCard,
+  });
+
+  const removeToolCallRenderer = client.addTimelineRenderer({
+    kind: CANVAS_TOOL_CALL_TIMELINE_KIND,
+    version: CANVAS_TOOL_CALL_TIMELINE_VERSION,
+    schema: canvasToolCallTimelineDataSchema,
+    Component: CanvasToolCallRow,
+  });
+
+  const removeToolCallTransformer = client.addTimelineTransformer({
+    id: CANVAS_TOOL_CALL_TIMELINE_KIND,
+    query: { itemType: "tool_call" },
+    transform: transformCanvasToolCall,
   });
 
   const removePanel = client.addWorkspacePanel({
@@ -67,6 +85,8 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
+    removeToolCallTransformer();
+    removeToolCallRenderer();
     removeRenderer();
     removePanel();
     removeCmdAgent();

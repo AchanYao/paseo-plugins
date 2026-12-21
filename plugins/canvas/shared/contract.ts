@@ -3,9 +3,49 @@ import { z } from "zod";
 
 export const CANVAS_CARD_TIMELINE_KIND = "canvas-card";
 export const CANVAS_CARD_TIMELINE_VERSION = 1;
+export const CANVAS_TOOL_CALL_TIMELINE_KIND = "canvas-tool-call";
+export const CANVAS_TOOL_CALL_TIMELINE_VERSION = 1;
 export const CANVAS_REVIEW_PANEL_ID = "canvas-review";
 export const CANVAS_ATTACHMENT_SOURCE_ID = "canvas-annotations";
 export const CANVAS_SETTINGS_ID = "canvas";
+
+export const CANVAS_TOOL_NAMES = [
+  "canvas_create",
+  "canvas_read",
+  "canvas_patch",
+  "canvas_get_annotations",
+] as const;
+export type CanvasToolName = (typeof CANVAS_TOOL_NAMES)[number];
+
+export const canvasToolNameSchema = z.enum(CANVAS_TOOL_NAMES);
+
+export const canvasToolCallStatusSchema = z.enum(["running", "completed", "failed", "canceled"]);
+export type CanvasToolCallStatus = z.infer<typeof canvasToolCallStatusSchema>;
+
+export const canvasToolCallPhaseSchema = z.enum(["streaming", "complete"]);
+export type CanvasToolCallPhase = z.infer<typeof canvasToolCallPhaseSchema>;
+
+export const canvasToolCallSummaryFieldSchema = z.object({
+  label: z.string().min(1).max(40),
+  value: z.string().max(160),
+});
+export type CanvasToolCallSummaryField = z.infer<typeof canvasToolCallSummaryFieldSchema>;
+
+export const canvasToolCallTimelineDataSchema = z.object({
+  callId: z.string().min(1).max(200),
+  toolName: canvasToolNameSchema,
+  actionLabel: z.string().min(1).max(40),
+  rawName: z.string().max(240),
+  server: z.string().max(120).optional(),
+  status: canvasToolCallStatusSchema,
+  phase: canvasToolCallPhaseSchema,
+  targetSummary: z.string().max(200).optional(),
+  detailFields: z.array(canvasToolCallSummaryFieldSchema).max(12).optional(),
+  inputPreview: z.string().max(1200).optional(),
+  outputPreview: z.string().max(1200).optional(),
+  errorMessage: z.string().max(1200).optional(),
+});
+export type CanvasToolCallTimelineData = z.infer<typeof canvasToolCallTimelineDataSchema>;
 export const MAX_HTML_BYTES = 2 * 1024 * 1024;
 export const MAX_TIMELINE_DATA_BYTES = 60 * 1024;
 export const MAX_VERSIONS_PER_CARD = 200;
