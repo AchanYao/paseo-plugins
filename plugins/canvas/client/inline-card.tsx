@@ -1,0 +1,442 @@
+import {
+  type PluginTimelineItemProps,
+  useRpc,
+  useSubscription,
+  useWorkspaceLayout,
+} from "@getpaseo/plugin/client";
+import { HtmlFrame } from "@getpaseo/plugin/client/ui";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  CANVAS_REVIEW_PANEL_ID,
+  canvasAddAnnotationRpc,
+  canvasDeleteAnnotationRpc,
+  canvasGetCardRpc,
+  canvasUpdateAnnotationRpc,
+  canvasWatchCardSub,
+  type AnnotationTarget,
+  type CanvasMode,
+  type CanvasTimelineCardData,
+} from "../shared/contract.js";
+import { AnnotationComposer } from "./annotation-composer.js";
+import { InlineAnnotationList } from "./annotation-list.js";
+import { CanvasStage } from "./canvas-stage.js";
+import { FeedbackBar } from "./feedback-bar.js";
+import {
+  countAnnotationsByStatus,
+  isHtmlFrameSupported,
+  nextAnnotationDraftNumber,
+  resolveFollowVersion,
+  shouldRefetchOnSubscriptionStatus,
+  subscriptionStatusNotice,
+  toSandboxBadges,
+} from "./logic.js";
+import { FallbackPreviewBadge, ModeSegmentedControl, VersionSwitcher } from "./mode-controls.js";
+
+export function CanvasTimelineCard({
+  agentId,
+  item,
+  theme,
+  layout,
+}: PluginTimelineItemProps<CanvasTimelineCardData>) {
+  const { cardId, workspaceId, title: initialTitle, initialVersion } = item.data;
+  const queryClient = useQueryClient();
+  const getCard = useRpc(canvasGetCardRpc);
+  const addAnnotation = useRpc(canvasAddAnnotationRpc);
+  const updateAnnotation = useRpc(canvasUpdateAnnotationRpc);
+  const deleteAnnotation = useRpc(canvasDeleteAnnotationRpc);
+  const workspaceLayout = useWorkspaceLayout(workspaceId);
+
+  const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  const previousLatestRef = useRef<number | null>(initialVersion);
+  const [mode, setMode] = useState<CanvasMode>("interact");
+  const [pendingTarget, setPendingTarget] = useState<AnnotationTarget | null>(null);
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
+  const [scrollToSignal, setScrollToSignal] = useState<{ annotationId: string; nonce: number } | null>(null);
+  const [clearDraftNonce, setClearDraftNonce] = useState(0);
+  const [actionError, setActionError] = useState("");
+
+  const queryKey = useMemo(
+    () => ["canvas", "card", workspaceId, cardId, selectedVersion ?? "latest"] as const,
+    [workspaceId, cardId, selectedVersion],
+  );
+
+  const cardQuery = useQuery({
+    queryKey,
+    queryFn: () =>
+      getCard({
+        workspaceId,
+        cardId,
+        ...(selectedVersion !== null ? { version: selectedVersion } : {}),
+      }),
+  });
+
+  const subState = useSubscription(canvasWatchCardSub, { workspaceId, cardId }, (event) => {
+    const nextSelected = resolveFollowVersion({
+      previousLatestVersion: previousLatestRef.current,
+      currentSelectedVersion: selectedVersion,
+      nextLatestVersion: event.latestVersion,
+    });
+    previousLatestRef.current = event.latestVersion;
+    if (selectedVersion !== null && nextSelected === event.latestVersion && selectedVersion !== nextSelected) {
+      setSelectedVersion(nextSelected);
+    }
+    void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, cardId] });
+  });
+
+  const prevSubStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (shouldRefetchOnSubscriptionStatus(prevSubStatusRef.current, subState.status)) {
+      void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, cardId] });
+    }
+    prevSubStatusRef.current = subState.status;
+  }, [subState.status, queryClient, workspaceId, cardId]);
+
+  const subNotice = subscriptionStatusNotice(
+    subState.status,
+    subState.status === "error" ? subState.error.message : null,
+  );
+
+  const card = cardQuery.data?.card ?? null;
+
+  useEffect(() => {
+    if (card) {
+      previousLatestRef.current = card.latestVersion;
+    }
+  }, [card?.latestVersion]);
+
+  const addMutation = useMutation({
+    mutationFn: (comment: string) => {
+      if (!pendingTarget || !card) throw new Error("未选择标注目标。");
+      return addAnnotation({
+        workspaceId,
+        cardId,
+        version: card.activeVersion,
+        comment,
+        target: pendingTarget,
+      });
+    },
+    onSuccess: (res) => {
+      setPendingTarget(null);
+      setClearDraftNonce((n) => n + 1);
+      setSelectedAnnotationId(res.annotation.id);
+      setActionError("");
+      void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, cardId] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "保存批注失败。");
+    },
+  });
+
+  const updateMutation = useMutation({
+    mutationFn: ({ annotationId, comment }: { annotationId: string; comment: string }) =>
+      updateAnnotation({ workspaceId, cardId, annotationId, comment }),
+    onSuccess: () => {
+      setActionError("");
+      void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, cardId] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "更新批注失败。");
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (annotationId: string) => deleteAnnotation({ workspaceId, cardId, annotationId }),
+    onSuccess: (_res, annotationId) => {
+      if (selectedAnnotationId === annotationId) setSelectedAnnotationId(null);
+      setActionError("");
+      void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, cardId] });
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "删除批注失败。");
+    },
+  });
+
+  const handleOpenReview = () => {
+    try {
+      workspaceLayout.open(
+        {
+          panelId: CANVAS_REVIEW_PANEL_ID,
+          params: {
+            cardId,
+            version: card?.activeVersion ?? initialVersion,
+            agentId,
+          },
+        },
+        { placement: { type: "beside" } },
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "无法打开审阅面板。");
+    }
+  };
+
+  const handleSelectAnnotation = useCallback((annotationId: string) => {
+    setSelectedAnnotationId(annotationId);
+    setScrollToSignal((prev) => ({ annotationId, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
+
+  const handleCancelDraft = () => {
+    setPendingTarget(null);
+    setActionError("");
+    setClearDraftNonce((n) => n + 1);
+  };
+
+  const badges = useMemo(
+    () => (card ? toSandboxBadges(card.annotations, card.activeVersion) : []),
+    [card],
+  );
+  const counts = card ? countAnnotationsByStatus(card) : { open: 0, resolved: 0, total: 0 };
+  const busy = addMutation.isPending || updateMutation.isPending || deleteMutation.isPending;
+  const htmlFrameReady = isHtmlFrameSupported(HtmlFrame);
+
+  return (
+    <View style={{ paddingVertical: 6 }}>
+      <View
+        style={{
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          padding: layout.compact ? 10 : 12,
+          gap: 10,
+        }}
+      >
+        {/* Header: single row on desktop, two rows on compact */}
+        <View style={{ gap: 8 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+              <View
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.accent,
+                }}
+              />
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: layout.compact ? 14 : 15,
+                  fontWeight: "700",
+                  flexShrink: 1,
+                }}
+                numberOfLines={1}
+              >
+                {card?.title ?? initialTitle}
+              </Text>
+              {card ? (
+                <VersionSwitcher
+                  versions={card.versions}
+                  activeVersion={card.activeVersion}
+                  latestVersion={card.latestVersion}
+                  theme={theme}
+                  compact={layout.compact}
+                  onChange={(ver) => {
+                    setSelectedVersion(ver);
+                    setPendingTarget(null);
+                  }}
+                />
+              ) : (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  v{initialVersion}
+                </Text>
+              )}
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              {!layout.compact ? (
+                htmlFrameReady ? (
+                  <ModeSegmentedControl
+                    mode={mode}
+                    theme={theme}
+                    compact={false}
+                    onChange={(next) => {
+                      setMode(next);
+                      if (next === "interact") handleCancelDraft();
+                    }}
+                  />
+                ) : (
+                  <FallbackPreviewBadge theme={theme} />
+                )
+              ) : null}
+
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={layout.compact ? "全屏审阅" : "展开审阅"}
+                onPress={handleOpenReview}
+                style={{
+                  minHeight: layout.compact ? 44 : 28,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                  {layout.compact ? "↗ 全屏审阅" : "↗ 展开审阅"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {layout.compact ? (
+            htmlFrameReady ? (
+              <ModeSegmentedControl
+                mode={mode}
+                theme={theme}
+                compact={true}
+                onChange={(next) => {
+                  setMode(next);
+                  if (next === "interact") handleCancelDraft();
+                }}
+              />
+            ) : (
+              <View style={{ alignSelf: "flex-start" }}>
+                <FallbackPreviewBadge theme={theme} />
+              </View>
+            )
+          ) : null}
+        </View>
+
+        {/* Stage */}
+        {cardQuery.isLoading ? (
+          <View
+            style={{
+              padding: 20,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface0,
+              alignItems: "center",
+            }}
+          >
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              正在加载画布内容…
+            </Text>
+          </View>
+        ) : cardQuery.isError ? (
+          <View
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface0,
+              borderWidth: 1,
+              borderColor: theme.colors.statusDanger,
+            }}
+          >
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>
+              加载画布失败：{cardQuery.error instanceof Error ? cardQuery.error.message : String(cardQuery.error)}
+            </Text>
+          </View>
+        ) : !card ? (
+          <View
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              backgroundColor: theme.colors.surface0,
+            }}
+          >
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
+              未找到画布 {cardId} 的本地数据，可能已被清理或切换了存储目录。
+            </Text>
+          </View>
+        ) : (
+          <>
+            <CanvasStage
+              cardId={card.cardId}
+              activeVersion={card.activeVersion}
+              totalVersions={card.versions.length}
+              html={card.html}
+              mode={mode}
+              theme={theme}
+              badges={badges}
+              selectedAnnotationId={selectedAnnotationId}
+              draftRect={pendingTarget?.rect ?? null}
+              viewportWidth={null}
+              openCount={counts.open}
+              resolvedCount={counts.resolved}
+              scrollToSignal={scrollToSignal}
+              clearDraftNonce={clearDraftNonce}
+              minHeight={layout.compact ? 180 : 220}
+              maxHeight={layout.compact ? 420 : 540}
+              onSelectTarget={(target) => {
+                setPendingTarget(target);
+                setActionError("");
+              }}
+              onBadgeClick={handleSelectAnnotation}
+            />
+
+            {/* Confirmed Option A: native RN quick-input bar below canvas */}
+            {pendingTarget ? (
+              <AnnotationComposer
+                target={pendingTarget}
+                nextNumber={nextAnnotationDraftNumber(card.annotations)}
+                theme={theme}
+                compact={layout.compact}
+                submitting={addMutation.isPending}
+                error={actionError}
+                onCancel={handleCancelDraft}
+                onSubmit={async (comment) => {
+                  await addMutation.mutateAsync(comment);
+                }}
+              />
+            ) : null}
+
+            {/* Confirmed Option A: concise inline annotation list (hidden when empty) */}
+            <InlineAnnotationList
+              annotations={card.annotations}
+              selectedAnnotationId={selectedAnnotationId}
+              theme={theme}
+              compact={layout.compact}
+              busy={busy}
+              onSelect={handleSelectAnnotation}
+              onSaveEdit={async (annotationId, comment) => {
+                await updateMutation.mutateAsync({ annotationId, comment });
+              }}
+              onDelete={async (annotationId) => {
+                await deleteMutation.mutateAsync(annotationId);
+              }}
+            />
+
+            {actionError && !pendingTarget ? (
+              <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{actionError}</Text>
+            ) : null}
+
+            {subNotice ? (
+              <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>{subNotice}</Text>
+            ) : null}
+
+            <View
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+                paddingTop: 10,
+              }}
+            >
+              <FeedbackBar
+                cardId={card.cardId}
+                title={card.title}
+                version={card.activeVersion}
+                agentId={agentId || card.agentId}
+                annotations={card.annotations}
+                theme={theme}
+                compact={layout.compact}
+              />
+            </View>
+          </>
+        )}
+      </View>
+    </View>
+  );
+}

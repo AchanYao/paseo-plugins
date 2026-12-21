@@ -1,0 +1,225 @@
+import type {
+  AnnotationTarget,
+  CanvasAnnotation,
+  CanvasAttachmentItem,
+  ViewportPreset,
+} from "./contract.js";
+
+const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
+const WINDOWS_ROOT_ONLY_RE = /^[A-Za-z]:[\\/]+$/;
+const POSIX_ROOT_ONLY_RE = /^\/+$/;
+const UNC_PATH_RE = /^(?:\\\\|\/\/)/;
+const TRAVERSAL_SEGMENT_RE = /(^|[\\/])\.\.([\\/]|$)/;
+
+export type StoragePlatform = "posix" | "win32" | "any";
+
+export type StorageDirValidation =
+  | { ok: true; normalized: string; isCustom: boolean }
+  | { ok: false; message: string };
+
+/**
+ * Validates custom canvas storage directory input.
+ * Empty string means use the default daemon-private directory (`~/.paseo/canvas-data/`).
+ * Rejects UNC paths, filesystem/drive roots (`/` or `C:\`), traversal segments (`..`),
+ * and paths whose format does not match the target host platform.
+ */
+export function validateStorageDir(
+  raw: string,
+  platform: StoragePlatform = "any",
+): StorageDirValidation {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, normalized: "", isCustom: false };
+  }
+  if (trimmed.includes("\0")) {
+    return { ok: false, message: "存储目录不能包含空字符。" };
+  }
+  if (UNC_PATH_RE.test(trimmed)) {
+    return { ok: false, message: "不支持 UNC 网络路径作为画布存储目录，请填写本机专用目录。" };
+  }
+  if (TRAVERSAL_SEGMENT_RE.test(trimmed)) {
+    return { ok: false, message: "存储目录不能包含 `..` 路径穿越段，请填写规范化的绝对路径。" };
+  }
+
+  const isPosixAbs = trimmed.startsWith("/");
+  const isWinAbs = WINDOWS_ABS_RE.test(trimmed);
+
+  if (platform === "posix" && !isPosixAbs) {
+    return {
+      ok: false,
+      message: "当前宿主机为 POSIX 系统，自定义存储目录必须是以 `/` 开头的绝对路径（例如 /Users/you/canvas-data）。",
+    };
+  }
+  if (platform === "win32" && !isWinAbs) {
+    return {
+      ok: false,
+      message: "当前宿主机为 Windows 系统，自定义存储目录必须是带盘符的绝对路径（例如 C:\\Users\\you\\canvas-data）。",
+    };
+  }
+  if (platform === "any" && !isPosixAbs && !isWinAbs) {
+    return {
+      ok: false,
+      message: "自定义存储目录必须是绝对路径（例如 /Users/you/canvas-data 或 C:\\canvas-data），或留空使用默认目录。",
+    };
+  }
+
+  if (POSIX_ROOT_ONLY_RE.test(trimmed) || WINDOWS_ROOT_ONLY_RE.test(trimmed)) {
+    return {
+      ok: false,
+      message: "不能将系统根目录（`/` 或盘符根目录如 `C:\\`）设为画布存储目录，请指定专用子目录。",
+    };
+  }
+
+  const normalized = trimmed.replace(/[\\/]+$/, "");
+  return { ok: true, normalized, isCustom: true };
+}
+
+export function targetKindLabel(kind: AnnotationTarget["kind"]): string {
+  switch (kind) {
+    case "semantic":
+      return "语义";
+    case "dom":
+      return "DOM";
+    case "box":
+      return "框选";
+  }
+}
+
+export function targetKindLongLabel(kind: AnnotationTarget["kind"]): string {
+  switch (kind) {
+    case "semantic":
+      return "语义组件";
+    case "dom":
+      return "DOM 降级";
+    case "box":
+      return "区域框选";
+  }
+}
+
+export function formatTargetChipLabel(target: AnnotationTarget, number?: number): string {
+  const prefix = number !== undefined ? `#${number} ` : "";
+  if (target.kind === "box") {
+    const w = Math.round(target.rect.width);
+    const h = Math.round(target.rect.height);
+    const dims = `${w}×${h}`;
+    return target.label && !target.label.includes(dims)
+      ? `${prefix}框选 · ${target.label} (${dims})`
+      : `${prefix}框选 · ${dims}`;
+  }
+  return `${prefix}${targetKindLabel(target.kind)} · ${target.label}`;
+}
+
+export function viewportPresetWidth(preset: ViewportPreset): number | null {
+  switch (preset) {
+    case "desktop":
+      return null;
+    case "tablet":
+      return 768;
+    case "mobile":
+      return 390;
+  }
+}
+
+export function viewportPresetLabel(preset: ViewportPreset): string {
+  switch (preset) {
+    case "desktop":
+      return "桌面 100%";
+    case "tablet":
+      return "平板 768";
+    case "mobile":
+      return "手机 390";
+  }
+}
+
+export function formatAnnotationsPrompt(input: {
+  cardId: string;
+  title: string;
+  version: number;
+  annotations: readonly CanvasAnnotation[];
+}): string {
+  const openList = input.annotations.filter((item) => item.status === "open");
+  const hasOpen = openList.length > 0;
+  const targetList = hasOpen ? openList : [...input.annotations];
+  const ids = openList.map((item) => item.id);
+
+  const lines: string[] = [
+    hasOpen
+      ? `请根据以下画布批注局部更新可视化卡片「${input.title}」：`
+      : `以下为可视化卡片「${input.title}」的历史批注参考（当前无待处理批注）：`,
+    `- 画布编号：${input.cardId}`,
+    `- 参考版本：v${input.version}`,
+    hasOpen
+      ? `- 待处理批注（共 ${targetList.length} 条）：`
+      : `- 历史已处理批注（共 ${targetList.length} 条）：`,
+    "",
+  ];
+
+  for (const item of targetList) {
+    const { target } = item;
+    const rectStr = `${Math.round(target.rect.x)},${Math.round(target.rect.y)} ${Math.round(target.rect.width)}×${Math.round(target.rect.height)}`;
+    const details: string[] = [];
+    if (target.semanticId) details.push(`data-canvas-id="${target.semanticId}"`);
+    if (target.semanticRole) details.push(`role="${target.semanticRole}"`);
+    if (target.semanticMeta && Object.keys(target.semanticMeta).length > 0) {
+      details.push(`meta=${JSON.stringify(target.semanticMeta)}`);
+    }
+    if (target.selector) details.push(`selector="${target.selector}"`);
+    if (target.textExcerpt) details.push(`文本="${target.textExcerpt}"`);
+    details.push(`区域=(${rectStr})`);
+
+    const statusTag = item.status === "resolved" ? `，已在 v${item.resolvedInVersion ?? item.version} 处理` : "";
+    lines.push(
+      `#${item.number} [${item.id}] (${targetKindLongLabel(target.kind)} · ${target.label}${statusTag})：${item.comment}`,
+    );
+    lines.push(`  定位信息：${details.join(" | ")}`);
+  }
+
+  if (hasOpen) {
+    lines.push("");
+    lines.push(
+      `执行要求：先调用 canvas_read / canvas_get_annotations 确认最新源码与批注细节，尽量通过 canvas_patch 的局部 edits 进行最小化修改并发布新版本，同时在 resolvedAnnotationIds 中传入 [${ids.map((id) => `"${id}"`).join(", ")}] 自动核销对应批注。`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
+export function buildCanvasAttachmentItem(input: {
+  cardId: string;
+  title: string;
+  version: number;
+  annotations: readonly CanvasAnnotation[];
+}): CanvasAttachmentItem {
+  const openList = input.annotations.filter((item) => item.status === "open");
+  const count = openList.length;
+  const first = openList[0];
+  const subtitle = first
+    ? `#${first.number} ${first.target.label}：${first.comment.slice(0, 60)}`
+    : `共 ${input.annotations.length} 条批注`;
+  const idSuffix = openList.map((item) => `${item.id}:${item.updatedAt}`).join("|");
+  const digest = simpleStableHash(`${input.cardId}:v${input.version}:${idSuffix}`);
+
+  return {
+    id: `canvas-${input.cardId}-v${input.version}-${digest}`,
+    identifier: "画布批注",
+    title: `画布批注 · ${input.title} (v${input.version} · 待发 ${count} 条)`,
+    subtitle,
+    url: `paseo://canvas/${encodeURIComponent(input.cardId)}?v=${input.version}`,
+    text: formatAnnotationsPrompt({
+      cardId: input.cardId,
+      title: input.title,
+      version: input.version,
+      annotations: openList.length > 0 ? openList : input.annotations,
+    }),
+    resourceType: "canvas-annotations",
+  };
+}
+
+function simpleStableHash(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}

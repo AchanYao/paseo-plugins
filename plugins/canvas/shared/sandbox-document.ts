@@ -1,0 +1,1187 @@
+import type { SandboxBadgeItem, SandboxThemeTokens } from "./bridge.js";
+import type { CanvasMode } from "./contract.js";
+
+export interface SandboxDocumentInput {
+  html: string;
+  mode: CanvasMode;
+  theme: SandboxThemeTokens;
+  annotations: readonly SandboxBadgeItem[];
+  selectedAnnotationId?: string | null;
+  viewportWidth?: number | null;
+}
+
+const SAFE_CSS_COLOR_RE = /^[#a-zA-Z0-9(),.%\s/+_-]{1,80}$/;
+
+/**
+ * Sanitizes theme color strings before interpolating into CSS custom properties.
+ * Rejects `;`, `{`, `}`, `<`, `>`, and `\` to prevent CSS/HTML injection.
+ */
+export function sanitizeCssColor(value: string, fallback: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || /[;{}<>\\]/.test(trimmed) || !SAFE_CSS_COLOR_RE.test(trimmed)) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+/**
+ * Linear-time host-side pre-pass. Does NOT use backtracking regexes and does NOT require DOMParser
+ * (which does not exist in React Native). Full DOM tree sanitization of dangerous tags, `on*`
+ * handlers, and `javascript:` URLs happens inside the iframe via `DOMParser` in `mountAgentHtml`.
+ */
+export function sanitizeAgentHtml(rawHtml: string): string {
+  if (!rawHtml) return "";
+  return rawHtml.replace(/\0/g, "");
+}
+
+function escapeScriptJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function parseHexLuminance(color: string): number | null {
+  const trimmed = color.trim();
+  const hex = trimmed.startsWith("#") ? trimmed.slice(1) : "";
+  if (hex.length !== 3 && hex.length !== 6) return null;
+  const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+  const r = Number.parseInt(full.slice(0, 2), 16);
+  const g = Number.parseInt(full.slice(2, 4), 16);
+  const b = Number.parseInt(full.slice(4, 6), 16);
+  if ([r, g, b].some((n) => Number.isNaN(n))) return null;
+  const toLinear = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+}
+
+/**
+ * Picks whichever theme candidate (`surface0` or `foreground`) yields higher WCAG contrast
+ * against `bgColor`, without introducing any hardcoded hex colors outside `theme.colors`.
+ */
+export function pickThemeContrastForeground(
+  bgColor: string,
+  candidates: readonly [string, string],
+): string {
+  const bgLum = parseHexLuminance(bgColor);
+  const lumA = parseHexLuminance(candidates[0]);
+  const lumB = parseHexLuminance(candidates[1]);
+  if (bgLum === null || lumA === null || lumB === null) {
+    return candidates[0];
+  }
+  const ratio = (l1: number, l2: number) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  return ratio(bgLum, lumA) >= ratio(bgLum, lumB) ? candidates[0] : candidates[1];
+}
+
+function sanitizeThemeTokens(theme: SandboxThemeTokens): SandboxThemeTokens {
+  return {
+    surface0: sanitizeCssColor(theme.surface0, "Canvas"),
+    surface1: sanitizeCssColor(theme.surface1, "Canvas"),
+    surface2: sanitizeCssColor(theme.surface2, "Canvas"),
+    border: sanitizeCssColor(theme.border, "GrayText"),
+    foreground: sanitizeCssColor(theme.foreground, "CanvasText"),
+    foregroundMuted: sanitizeCssColor(theme.foregroundMuted, "GrayText"),
+    accent: sanitizeCssColor(theme.accent, "Highlight"),
+    accentForeground: sanitizeCssColor(theme.accentForeground, "HighlightText"),
+    statusSuccess: sanitizeCssColor(theme.statusSuccess, "Highlight"),
+    statusWarning: sanitizeCssColor(theme.statusWarning, "Mark"),
+    statusDanger: sanitizeCssColor(theme.statusDanger, "Mark"),
+  };
+}
+
+function themeCssVars(theme: SandboxThemeTokens): string {
+  const safe = sanitizeThemeTokens(theme);
+  const warningFg = pickThemeContrastForeground(safe.statusWarning, [
+    safe.surface0,
+    safe.foreground,
+  ]);
+  const successFg = pickThemeContrastForeground(safe.statusSuccess, [
+    safe.accentForeground,
+    safe.surface0,
+  ]);
+  return [
+    `--paseo-surface-0:${safe.surface0}`,
+    `--paseo-surface-1:${safe.surface1}`,
+    `--paseo-surface-2:${safe.surface2}`,
+    `--paseo-border:${safe.border}`,
+    `--paseo-foreground:${safe.foreground}`,
+    `--paseo-foreground-muted:${safe.foregroundMuted}`,
+    `--paseo-accent:${safe.accent}`,
+    `--paseo-accent-foreground:${safe.accentForeground}`,
+    `--paseo-status-success:${safe.statusSuccess}`,
+    `--paseo-success-foreground:${successFg}`,
+    `--paseo-status-warning:${safe.statusWarning}`,
+    `--paseo-warning-foreground:${warningFg}`,
+    `--paseo-status-danger:${safe.statusDanger}`,
+  ].join(";");
+}
+
+/**
+ * Builds the self-contained HTML shell loaded inside Paseo's sandboxed `HtmlFrame`.
+ * Security boundary: Paseo's `HtmlFrame` iframe sandbox + CSP isolates untrusted agent HTML
+ * from the Paseo host app. Inside the frame, Shadow DOM provides CSS/style isolation between
+ * the agent's markup and the annotation overlay UI.
+ */
+export function buildSandboxDocument(input: SandboxDocumentInput): string {
+  const safeTheme = sanitizeThemeTokens(input.theme);
+  const initialState = {
+    html: sanitizeAgentHtml(input.html),
+    mode: input.mode,
+    theme: safeTheme,
+    annotations: input.annotations,
+    selectedAnnotationId: input.selectedAnnotationId ?? null,
+    draftRect: null,
+    viewportWidth: input.viewportWidth ?? null,
+  };
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    ${themeCssVars(safeTheme)};
+    color-scheme: light dark;
+  }
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--paseo-surface-0);
+    color: var(--paseo-foreground);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    overflow-x: hidden;
+  }
+  #paseo-canvas-outer {
+    width: 100%;
+    min-height: 120px;
+    padding: 12px;
+    display: flex;
+    justify-content: center;
+    background: var(--paseo-surface-0);
+  }
+  #paseo-canvas-viewport {
+    position: relative;
+    contain: layout paint;
+    isolation: isolate;
+    width: 100%;
+    min-width: 0;
+    min-height: 96px;
+    border-radius: 10px;
+    background: var(--paseo-surface-1);
+    border: 1px solid var(--paseo-border);
+    overflow: hidden;
+    transition: max-width 180ms ease;
+  }
+  #paseo-canvas-shadow-host {
+    display: block !important;
+    position: relative !important;
+    z-index: 1 !important;
+    isolation: isolate !important;
+    width: 100%;
+    min-width: 0;
+    min-height: 96px;
+  }
+  #paseo-canvas-box-layer {
+    position: absolute;
+    inset: 0;
+    z-index: 15;
+    display: none;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  #paseo-canvas-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 20;
+    overflow: hidden;
+  }
+  .pc-hover-box, .pc-draft-box, .pc-marquee-box {
+    position: absolute;
+    display: none;
+    border-radius: 6px;
+    pointer-events: none;
+  }
+  .pc-hover-box {
+    border: 1.5px dashed var(--paseo-accent);
+    background: color-mix(in srgb, var(--paseo-accent) 10%, transparent);
+  }
+  .pc-hover-box[data-kind="dom"] {
+    border-color: var(--paseo-status-warning);
+    background: color-mix(in srgb, var(--paseo-status-warning) 10%, transparent);
+  }
+  .pc-draft-box {
+    border: 2px dashed var(--paseo-status-warning);
+    background: color-mix(in srgb, var(--paseo-status-warning) 10%, transparent);
+    box-shadow: 0 0 0 2px var(--paseo-surface-0);
+  }
+  .pc-marquee-box {
+    border: 1.5px dashed var(--paseo-status-warning);
+    background: color-mix(in srgb, var(--paseo-status-warning) 14%, transparent);
+  }
+  .pc-pill {
+    position: absolute;
+    left: 0;
+    top: -22px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 600;
+    white-space: nowrap;
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    background: var(--paseo-accent);
+    color: var(--paseo-accent-foreground);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  }
+  .pc-hover-box[data-kind="dom"] .pc-pill,
+  .pc-marquee-box .pc-pill {
+    background: var(--paseo-status-warning);
+    color: var(--paseo-warning-foreground);
+  }
+  .pc-badge {
+    position: absolute;
+    pointer-events: auto;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 6px;
+    border-radius: 999px;
+    border: 2px solid var(--paseo-surface-0);
+    background: var(--paseo-status-warning);
+    color: var(--paseo-warning-foreground);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 18px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    transform: translate(-50%, -50%);
+    transition: transform 120ms ease, box-shadow 120ms ease;
+    z-index: 30;
+  }
+  .pc-badge:hover {
+    transform: translate(-50%, -50%) scale(1.12);
+  }
+  .pc-badge[data-status="resolved"] {
+    background: var(--paseo-status-success);
+    color: var(--paseo-success-foreground);
+    opacity: 0.9;
+  }
+  .pc-badge[data-selected="true"] {
+    box-shadow: 0 0 0 3px var(--paseo-accent), 0 2px 8px rgba(0, 0, 0, 0.35);
+    transform: translate(-50%, -50%) scale(1.14);
+  }
+  .pc-badge-frame {
+    position: absolute;
+    border: 1.5px dashed color-mix(in srgb, var(--paseo-status-warning) 80%, transparent);
+    border-radius: 6px;
+    pointer-events: none;
+    z-index: 22;
+  }
+  .pc-badge-frame[data-status="resolved"] {
+    border-color: color-mix(in srgb, var(--paseo-status-success) 60%, transparent);
+  }
+  .pc-badge-frame[data-selected="true"] {
+    border-width: 2px;
+    border-color: var(--paseo-status-warning);
+    box-shadow: 0 0 0 2px var(--paseo-surface-0);
+  }
+  .pc-badge-frame[data-status="resolved"][data-selected="true"] {
+    border-color: var(--paseo-status-success);
+  }
+  body[data-mode="annotate"] #paseo-canvas-shadow-host {
+    cursor: crosshair;
+  }
+</style>
+</head>
+<body data-mode="${input.mode}">
+  <div id="paseo-canvas-outer">
+    <div id="paseo-canvas-viewport">
+      <div id="paseo-canvas-shadow-host"></div>
+      <div id="paseo-canvas-box-layer"></div>
+      <div id="paseo-canvas-overlay">
+        <div id="pc-hover" class="pc-hover-box"><span id="pc-hover-pill" class="pc-pill"></span></div>
+        <div id="pc-draft" class="pc-draft-box"></div>
+        <div id="pc-marquee" class="pc-marquee-box"><span id="pc-marquee-pill" class="pc-pill"></span></div>
+        <div id="pc-badges"></div>
+      </div>
+    </div>
+  </div>
+<script>
+(function () {
+  var hostParent = window.parent;
+  var hostPostMessage = (hostParent && typeof hostParent.postMessage === "function")
+    ? hostParent.postMessage.bind(hostParent)
+    : null;
+  var state = ${escapeScriptJson(initialState)};
+  var viewport = document.getElementById("paseo-canvas-viewport");
+  var shadowHost = document.getElementById("paseo-canvas-shadow-host");
+  var hoverEl = document.getElementById("pc-hover");
+  var hoverPill = document.getElementById("pc-hover-pill");
+  var draftEl = document.getElementById("pc-draft");
+  var marqueeEl = document.getElementById("pc-marquee");
+  var marqueePill = document.getElementById("pc-marquee-pill");
+  var badgesRoot = document.getElementById("pc-badges");
+  var boxLayer = document.getElementById("paseo-canvas-box-layer");
+
+  function postToHost(payload) {
+    try {
+      if (hostPostMessage) {
+        hostPostMessage(payload, "*");
+      }
+    } catch (err) {}
+  }
+
+  function safeCssColor(value, fallback) {
+    if (typeof value !== "string") return fallback;
+    var trimmed = value.trim();
+    if (!trimmed || /[;{}<>\\\\]/.test(trimmed) || !/^[#a-zA-Z0-9(),.%\\s/+_-]{1,80}$/.test(trimmed)) {
+      return fallback;
+    }
+    return trimmed;
+  }
+
+  function hexLuminance(color) {
+    if (typeof color !== "string") return null;
+    var trimmed = color.trim();
+    var hex = trimmed.charAt(0) === "#" ? trimmed.slice(1) : "";
+    if (hex.length !== 3 && hex.length !== 6) return null;
+    var full = hex.length === 3 ? hex[0] + hex[0] + hex[1] + hex[1] + hex[2] + hex[2] : hex;
+    var r = parseInt(full.slice(0, 2), 16);
+    var g = parseInt(full.slice(2, 4), 16);
+    var b = parseInt(full.slice(4, 6), 16);
+    if (isNaN(r) || isNaN(g) || isNaN(b)) return null;
+    function lin(c) {
+      var s = c / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  }
+
+  function pickContrastFg(bg, c1, c2) {
+    var bl = hexLuminance(bg);
+    var l1 = hexLuminance(c1);
+    var l2 = hexLuminance(c2);
+    if (bl === null || l1 === null || l2 === null) return c1;
+    var r1 = (Math.max(bl, l1) + 0.05) / (Math.min(bl, l1) + 0.05);
+    var r2 = (Math.max(bl, l2) + 0.05) / (Math.min(bl, l2) + 0.05);
+    return r1 >= r2 ? c1 : c2;
+  }
+
+  function cleanTheme(raw) {
+    var t = raw || {};
+    return {
+      surface0: safeCssColor(t.surface0, "Canvas"),
+      surface1: safeCssColor(t.surface1, "Canvas"),
+      surface2: safeCssColor(t.surface2, "Canvas"),
+      border: safeCssColor(t.border, "GrayText"),
+      foreground: safeCssColor(t.foreground, "CanvasText"),
+      foregroundMuted: safeCssColor(t.foregroundMuted, "GrayText"),
+      accent: safeCssColor(t.accent, "Highlight"),
+      accentForeground: safeCssColor(t.accentForeground, "HighlightText"),
+      statusSuccess: safeCssColor(t.statusSuccess, "Highlight"),
+      statusWarning: safeCssColor(t.statusWarning, "Mark"),
+      statusDanger: safeCssColor(t.statusDanger, "Mark")
+    };
+  }
+
+  function applyTheme(rawTheme) {
+    if (!rawTheme) return;
+    var theme = cleanTheme(rawTheme);
+    var warningFg = pickContrastFg(theme.statusWarning, theme.surface0, theme.foreground);
+    var successFg = pickContrastFg(theme.statusSuccess, theme.accentForeground, theme.surface0);
+    var rootStyle = document.documentElement.style;
+    var map = {
+      "--paseo-surface-0": theme.surface0,
+      "--paseo-surface-1": theme.surface1,
+      "--paseo-surface-2": theme.surface2,
+      "--paseo-border": theme.border,
+      "--paseo-foreground": theme.foreground,
+      "--paseo-foreground-muted": theme.foregroundMuted,
+      "--paseo-accent": theme.accent,
+      "--paseo-accent-foreground": theme.accentForeground,
+      "--paseo-status-success": theme.statusSuccess,
+      "--paseo-success-foreground": successFg,
+      "--paseo-status-warning": theme.statusWarning,
+      "--paseo-warning-foreground": warningFg,
+      "--paseo-status-danger": theme.statusDanger
+    };
+    Object.keys(map).forEach(function (key) {
+      rootStyle.setProperty(key, map[key]);
+    });
+    if (shadowStyleEl) {
+      shadowStyleEl.textContent = buildShadowBaseCss(theme, warningFg, successFg);
+    }
+  }
+
+  function buildShadowBaseCss(theme, warningFg, successFg) {
+    return [
+      ":host {",
+      "  display: block !important;",
+      "  position: relative !important;",
+      "  z-index: 1 !important;",
+      "  box-sizing: border-box;",
+      "  --paseo-surface-0: " + theme.surface0 + ";",
+      "  --paseo-surface-1: " + theme.surface1 + ";",
+      "  --paseo-surface-2: " + theme.surface2 + ";",
+      "  --paseo-border: " + theme.border + ";",
+      "  --paseo-foreground: " + theme.foreground + ";",
+      "  --paseo-foreground-muted: " + theme.foregroundMuted + ";",
+      "  --paseo-accent: " + theme.accent + ";",
+      "  --paseo-accent-foreground: " + theme.accentForeground + ";",
+      "  --paseo-status-success: " + theme.statusSuccess + ";",
+      "  --paseo-success-foreground: " + (successFg || theme.accentForeground) + ";",
+      "  --paseo-status-warning: " + theme.statusWarning + ";",
+      "  --paseo-warning-foreground: " + (warningFg || theme.surface0) + ";",
+      "  --paseo-status-danger: " + theme.statusDanger + ";",
+      "  color: " + theme.foreground + ";",
+      "  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;",
+      "}",
+      "#paseo-canvas-content { position: relative; contain: layout style; width: 100%; box-sizing: border-box; }"
+    ].join("\\n");
+  }
+
+  var shadowRoot = shadowHost.attachShadow({ mode: "open" });
+  var shadowStyleEl = document.createElement("style");
+  var initTheme = cleanTheme(state.theme);
+  shadowStyleEl.textContent = buildShadowBaseCss(
+    initTheme,
+    pickContrastFg(initTheme.statusWarning, initTheme.surface0, initTheme.foreground),
+    pickContrastFg(initTheme.statusSuccess, initTheme.accentForeground, initTheme.surface0)
+  );
+  shadowRoot.appendChild(shadowStyleEl);
+
+  var stageContainer = document.createElement("div");
+  stageContainer.id = "paseo-canvas-content";
+  shadowRoot.appendChild(stageContainer);
+
+  var FORBIDDEN_TAGS = {
+    iframe: 1,
+    frame: 1,
+    frameset: 1,
+    base: 1,
+    meta: 1,
+    object: 1,
+    embed: 1,
+    applet: 1,
+    form: 1,
+    link: 1,
+    portal: 1
+  };
+  var URL_ATTRS = {
+    href: 1,
+    src: 1,
+    "xlink:href": 1,
+    action: 1,
+    formaction: 1,
+    poster: 1,
+    data: 1
+  };
+
+  function isUnsafeUrl(raw) {
+    if (typeof raw !== "string") return false;
+    var normalized = raw.replace(/[\\u0000-\\u0020]+/g, "").toLowerCase();
+    return (
+      normalized.indexOf("javascript:") === 0 ||
+      normalized.indexOf("vbscript:") === 0 ||
+      normalized.indexOf("data:text/html") === 0
+    );
+  }
+
+  function sanitizeSubtree(rootNode) {
+    if (!rootNode) return;
+    var stack = [rootNode];
+    while (stack.length > 0) {
+      var cur = stack.pop();
+      if (!cur || !cur.children) continue;
+      var children = Array.prototype.slice.call(cur.children);
+      for (var i = 0; i < children.length; i += 1) {
+        var child = children[i];
+        var tag = (child.localName || child.tagName || "").toLowerCase();
+        if (FORBIDDEN_TAGS[tag]) {
+          if (child.parentNode) child.parentNode.removeChild(child);
+          continue;
+        }
+        if (child.attributes) {
+          var attrs = Array.prototype.slice.call(child.attributes);
+          for (var a = 0; a < attrs.length; a += 1) {
+            var attrName = (attrs[a].name || "").toLowerCase();
+            if (attrName.indexOf("on") === 0 || attrName === "srcdoc") {
+              child.removeAttribute(attrs[a].name);
+            } else if (URL_ATTRS[attrName] && isUnsafeUrl(attrs[a].value)) {
+              child.removeAttribute(attrs[a].name);
+            }
+          }
+        }
+        stack.push(child);
+      }
+    }
+  }
+
+  function isClassicJsScript(node) {
+    if (node.getAttribute("src")) return false;
+    var rawType = (node.getAttribute("type") || "").trim().toLowerCase();
+    return (
+      rawType === "" ||
+      rawType === "text/javascript" ||
+      rawType === "application/javascript" ||
+      rawType === "text/ecmascript" ||
+      rawType === "application/ecmascript"
+    );
+  }
+
+  function reportScriptError(err) {
+    var msg = err && err.message ? String(err.message) : String(err);
+    postToHost({
+      type: "canvas:error",
+      message: msg.slice(0, 1000)
+    });
+  }
+
+  function randomSlotKey() {
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      var bytes = new Uint8Array(12);
+      crypto.getRandomValues(bytes);
+      var hex = "";
+      for (var i = 0; i < bytes.length; i += 1) {
+        hex += bytes[i].toString(16).padStart(2, "0");
+      }
+      return "__pc_" + hex;
+    }
+    return "__pc_" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  }
+
+  // Note: Do NOT forward any host script nonce to untrusted agent scripts.
+  // Security boundary is Paseo HtmlFrame's iframe sandbox + CSP; Shadow DOM provides style isolation.
+  function runScopedScript(code, scopedDoc) {
+    if (!code || !code.trim()) return;
+    var slot = randomSlotKey();
+    var bridge = Object.freeze({
+      doc: scopedDoc,
+      root: stageContainer,
+      shadowRoot: shadowRoot,
+      reportError: reportScriptError
+    });
+    Object.defineProperty(window, slot, {
+      configurable: true,
+      enumerable: false,
+      writable: false,
+      value: bridge
+    });
+    var scriptEl = document.createElement("script");
+    scriptEl.textContent =
+      "(function(){var __b=window[" + JSON.stringify(slot) + "];if(!__b)return;try{(function(document,root,shadowRoot){\\n" +
+      code +
+      "\\n})(__b.doc,__b.root,__b.shadowRoot);}catch(err){__b.reportError(err);}})();";
+    try {
+      document.body.appendChild(scriptEl);
+    } catch (err) {
+      reportScriptError(err);
+    } finally {
+      if (scriptEl.parentNode) scriptEl.parentNode.removeChild(scriptEl);
+      try { delete window[slot]; } catch (e) {}
+    }
+  }
+
+  function mountAgentHtml(rawHtml) {
+    var parser = new DOMParser();
+    var parsed = parser.parseFromString(rawHtml || "", "text/html");
+    var scripts = [];
+
+    if (parsed.head) {
+      sanitizeSubtree(parsed.head);
+      Array.prototype.slice.call(parsed.head.children).forEach(function (node) {
+        var tag = (node.localName || node.tagName || "").toLowerCase();
+        if (tag === "style") {
+          var st = document.createElement("style");
+          st.textContent = node.textContent || "";
+          shadowRoot.appendChild(st);
+        } else if (tag === "script" && isClassicJsScript(node)) {
+          scripts.push(node.textContent || "");
+        }
+      });
+    }
+
+    if (parsed.body) {
+      sanitizeSubtree(parsed.body);
+      Array.prototype.slice.call(parsed.body.querySelectorAll("script")).forEach(function (scriptNode) {
+        if (scriptNode.getAttribute("src")) {
+          if (scriptNode.parentNode) scriptNode.parentNode.removeChild(scriptNode);
+          return;
+        }
+        if (!isClassicJsScript(scriptNode)) return;
+        scripts.push(scriptNode.textContent || "");
+        if (scriptNode.parentNode) {
+          scriptNode.parentNode.removeChild(scriptNode);
+        }
+      });
+      stageContainer.innerHTML = parsed.body.innerHTML;
+    } else {
+      stageContainer.textContent = "";
+    }
+
+    var scopedDoc = new Proxy(document, {
+      get: function (target, prop) {
+        if (prop === "getElementById") {
+          return function (id) {
+            return shadowRoot.getElementById(id);
+          };
+        }
+        if (prop === "querySelector") {
+          return function (sel) {
+            return stageContainer.querySelector(sel);
+          };
+        }
+        if (prop === "querySelectorAll") {
+          return function (sel) {
+            return stageContainer.querySelectorAll(sel);
+          };
+        }
+        if (prop === "getElementsByClassName") {
+          return function (cls) {
+            return stageContainer.getElementsByClassName(cls);
+          };
+        }
+        if (prop === "getElementsByTagName") {
+          return function (tag) {
+            return stageContainer.getElementsByTagName(tag);
+          };
+        }
+        if (prop === "body") return stageContainer;
+        if (prop === "head") return shadowRoot;
+        if (prop === "documentElement") return stageContainer;
+        if (prop === "addEventListener") {
+          return function (type, listener, options) {
+            if (type === "DOMContentLoaded" && typeof listener === "function") {
+              Promise.resolve().then(function () {
+                try { listener(new Event("DOMContentLoaded")); } catch (err) { reportScriptError(err); }
+              });
+              return;
+            }
+            return stageContainer.addEventListener(type, listener, options);
+          };
+        }
+        var value = target[prop];
+        return typeof value === "function" ? value.bind(target) : value;
+      }
+    });
+
+    scripts.forEach(function (code) {
+      runScopedScript(code, scopedDoc);
+    });
+  }
+
+  function safeTrim(text, maxLen) {
+    if (!text) return "";
+    var normalized = String(text).replace(/\\s+/g, " ").trim();
+    return normalized.length > maxLen ? normalized.slice(0, maxLen) : normalized;
+  }
+
+  function escapeIdent(value) {
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(value);
+    }
+    var str = String(value);
+    var out = "";
+    for (var i = 0; i < str.length; i += 1) {
+      var code = str.charCodeAt(i);
+      var ch = str.charAt(i);
+      if (i === 0 && code >= 48 && code <= 57) {
+        out += "\\\\3" + ch + " ";
+      } else if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || ch === "_" || ch === "-") {
+        out += ch;
+      } else {
+        out += "\\\\" + ch;
+      }
+    }
+    return out;
+  }
+
+  function parseSemanticMeta(raw) {
+    if (!raw || !raw.trim()) return undefined;
+    try {
+      var parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+      var out = {};
+      var count = 0;
+      Object.keys(parsed).forEach(function (k) {
+        if (count >= 24) return;
+        var v = parsed[k];
+        if (typeof v === "string") {
+          out[k.slice(0, 64)] = v.slice(0, 240);
+          count += 1;
+        } else if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v))) {
+          out[k.slice(0, 64)] = v;
+          count += 1;
+        }
+      });
+      return count > 0 ? out : undefined;
+    } catch (e) {
+      return undefined;
+    }
+  }
+
+  function hasSemanticAttrs(el) {
+    return (
+      el.hasAttribute("data-canvas-id") ||
+      el.hasAttribute("data-canvas-label") ||
+      el.hasAttribute("data-canvas-role") ||
+      el.hasAttribute("data-canvas-meta")
+    );
+  }
+
+  function findSemanticAncestor(el) {
+    var cur = el;
+    while (cur && cur !== stageContainer && cur !== shadowRoot) {
+      if (cur.nodeType === 1 && hasSemanticAttrs(cur)) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function buildCssSelector(el) {
+    var parts = [];
+    var cur = el;
+    var depth = 0;
+    while (cur && cur !== stageContainer && cur !== shadowRoot && cur.nodeType === 1 && depth < 5) {
+      var tag = (cur.tagName || "div").toLowerCase();
+      if (cur.id) {
+        parts.unshift(tag + "#" + escapeIdent(cur.id));
+        break;
+      }
+      var part = tag;
+      var cls = typeof cur.className === "string"
+        ? cur.className.trim().split(/\\s+/).filter(Boolean).slice(0, 2)
+        : [];
+      if (cls.length > 0) {
+        part += "." + cls.map(escapeIdent).join(".");
+      }
+      if (cur.parentElement) {
+        var siblings = Array.prototype.filter.call(cur.parentElement.children, function (c) {
+          return c.tagName === cur.tagName;
+        });
+        if (siblings.length > 1) {
+          var idx = siblings.indexOf(cur) + 1;
+          part += ":nth-of-type(" + idx + ")";
+        }
+      }
+      parts.unshift(part);
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return parts.join(" > ").slice(0, 400) || "div";
+  }
+
+  function relativeRect(el) {
+    var vpRect = viewport.getBoundingClientRect();
+    var rect = el.getBoundingClientRect();
+    var rawLeft = rect.left - vpRect.left;
+    var rawTop = rect.top - vpRect.top;
+    var clampedLeft = Math.max(0, rawLeft);
+    var clampedTop = Math.max(0, rawTop);
+    var clippedWidth = Math.max(0, rect.width - (clampedLeft - rawLeft));
+    var clippedHeight = Math.max(0, rect.height - (clampedTop - rawTop));
+    return {
+      x: Math.round(clampedLeft),
+      y: Math.round(clampedTop),
+      width: Math.round(clippedWidth),
+      height: Math.round(clippedHeight)
+    };
+  }
+
+  function buildTargetFromElement(hitEl) {
+    if (!hitEl || hitEl === stageContainer || hitEl.nodeType !== 1) return null;
+    var semEl = findSemanticAncestor(hitEl);
+    var targetEl = semEl || hitEl;
+    var rect = relativeRect(targetEl);
+    var selector = buildCssSelector(targetEl);
+    var tagName = (targetEl.tagName || "div").toLowerCase();
+    var textExcerpt = safeTrim(targetEl.textContent || "", 160);
+
+    if (semEl) {
+      var semanticId = safeTrim(semEl.getAttribute("data-canvas-id") || "", 160) || undefined;
+      var semanticLabel = safeTrim(semEl.getAttribute("data-canvas-label") || "", 160);
+      var semanticRole = safeTrim(semEl.getAttribute("data-canvas-role") || "", 120) || undefined;
+      var semanticMeta = parseSemanticMeta(semEl.getAttribute("data-canvas-meta") || "");
+      var label = semanticLabel || semanticId || textExcerpt || selector;
+      return {
+        kind: "semantic",
+        label: safeTrim(label, 200) || "语义组件",
+        semanticId: semanticId,
+        semanticRole: semanticRole,
+        semanticMeta: semanticMeta,
+        selector: selector,
+        tagName: tagName,
+        textExcerpt: textExcerpt || undefined,
+        rect: rect
+      };
+    }
+
+    var fallbackLabel = textExcerpt ? (tagName + " · " + safeTrim(textExcerpt, 36)) : selector;
+    return {
+      kind: "dom",
+      label: safeTrim(fallbackLabel, 200) || selector,
+      selector: selector,
+      tagName: tagName,
+      textExcerpt: textExcerpt || undefined,
+      rect: rect
+    };
+  }
+
+  function resolveHitElement(event) {
+    if (typeof event.clientX === "number" && typeof event.clientY === "number" && (event.clientX !== 0 || event.clientY !== 0)) {
+      if (typeof shadowRoot.elementsFromPoint === "function") {
+        var list = shadowRoot.elementsFromPoint(event.clientX, event.clientY);
+        for (var i = 0; i < list.length; i += 1) {
+          var cand = list[i];
+          if (cand && cand !== stageContainer && stageContainer.contains(cand)) return cand;
+        }
+      } else if (typeof shadowRoot.elementFromPoint === "function") {
+        var one = shadowRoot.elementFromPoint(event.clientX, event.clientY);
+        if (one && one !== stageContainer && stageContainer.contains(one)) return one;
+      }
+    }
+    if (typeof event.composedPath === "function") {
+      var path = event.composedPath();
+      for (var j = 0; j < path.length; j += 1) {
+        var node = path[j];
+        if (node && node.nodeType === 1 && node !== stageContainer && stageContainer.contains(node)) {
+          return node;
+        }
+      }
+    }
+    var t = event.target;
+    if (t && t.nodeType === 1 && t !== stageContainer && stageContainer.contains(t)) return t;
+    return null;
+  }
+
+  function setBoxPosition(el, rect) {
+    el.style.left = rect.x + "px";
+    el.style.top = rect.y + "px";
+    el.style.width = Math.max(4, rect.width) + "px";
+    el.style.height = Math.max(4, rect.height) + "px";
+  }
+
+  function positionPill(pillEl, rect) {
+    var vpWidth = Math.max(120, viewport.clientWidth || viewport.getBoundingClientRect().width || 360);
+    var insideTop = rect.y < 26;
+    pillEl.style.top = insideTop ? "4px" : "-22px";
+    if (rect.x + 200 > vpWidth) {
+      pillEl.style.left = "auto";
+      pillEl.style.right = insideTop ? "4px" : "0";
+    } else {
+      pillEl.style.right = "auto";
+      pillEl.style.left = insideTop ? "4px" : "0";
+    }
+  }
+
+  function hideHover() {
+    hoverEl.style.display = "none";
+  }
+
+  function showDraft(rect) {
+    if (!rect) {
+      draftEl.style.display = "none";
+      return;
+    }
+    setBoxPosition(draftEl, rect);
+    draftEl.style.display = "block";
+  }
+
+  function findSemanticElement(semanticId) {
+    var nodes = stageContainer.querySelectorAll("[data-canvas-id]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getAttribute("data-canvas-id") === semanticId) return nodes[i];
+    }
+    return null;
+  }
+
+  function resolveBadgeRect(item) {
+    if (item.kind !== "box") {
+      var liveEl = null;
+      if (item.semanticId) {
+        liveEl = findSemanticElement(String(item.semanticId));
+      }
+      if (!liveEl && item.selector) {
+        try { liveEl = stageContainer.querySelector(item.selector); } catch (e) {}
+      }
+      if (liveEl) {
+        var liveRect = relativeRect(liveEl);
+        if (liveRect.width > 0 || liveRect.height > 0) {
+          return liveRect;
+        }
+      }
+    }
+    return item.rect || { x: 0, y: 0, width: 0, height: 0 };
+  }
+
+  function renderBadges() {
+    badgesRoot.innerHTML = "";
+    var vpWidth = Math.max(48, viewport.clientWidth || viewport.getBoundingClientRect().width || 360);
+    var vpHeight = Math.max(48, viewport.clientHeight || viewport.getBoundingClientRect().height || 200);
+    var clamp = 18;
+    var list = Array.isArray(state.annotations) ? state.annotations : [];
+    list.forEach(function (item) {
+      var rect = resolveBadgeRect(item);
+      if (rect.width > 4 && rect.height > 4) {
+        var frame = document.createElement("div");
+        frame.className = "pc-badge-frame";
+        frame.setAttribute("data-status", item.status);
+        if (state.selectedAnnotationId === item.id) {
+          frame.setAttribute("data-selected", "true");
+        }
+        setBoxPosition(frame, rect);
+        badgesRoot.appendChild(frame);
+      }
+
+      var badge = document.createElement("button");
+      badge.type = "button";
+      badge.className = "pc-badge";
+      badge.setAttribute("data-badge-id", item.id);
+      badge.setAttribute("data-status", item.status);
+      if (state.selectedAnnotationId === item.id) {
+        badge.setAttribute("data-selected", "true");
+      }
+      badge.title = "#" + item.number + " " + (item.label || "");
+      badge.textContent = item.status === "resolved" ? "✓" + item.number : String(item.number);
+      var rawX = rect.x + (rect.width > 0 ? rect.width : 0);
+      var bx = Math.min(Math.max(clamp, rawX), Math.max(clamp, vpWidth - clamp));
+      var by = Math.min(Math.max(clamp, rect.y), Math.max(clamp, vpHeight - clamp));
+      badge.style.left = bx + "px";
+      badge.style.top = by + "px";
+      badge.addEventListener("click", function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        postToHost({ type: "canvas:badge-click", annotationId: item.id });
+      });
+      badgesRoot.appendChild(badge);
+    });
+  }
+
+  function findBadgeNode(annotationId) {
+    var nodes = badgesRoot.querySelectorAll("[data-badge-id]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      if (nodes[i].getAttribute("data-badge-id") === annotationId) return nodes[i];
+    }
+    return null;
+  }
+
+  function syncUi() {
+    document.body.setAttribute("data-mode", state.mode);
+    boxLayer.style.display = state.mode === "box" ? "block" : "none";
+    if (state.mode !== "annotate") hideHover();
+    if (state.viewportWidth && state.viewportWidth > 0) {
+      viewport.style.maxWidth = state.viewportWidth + "px";
+    } else {
+      viewport.style.maxWidth = "100%";
+    }
+    applyTheme(state.theme);
+    showDraft(state.draftRect);
+    renderBadges();
+  }
+
+  shadowRoot.addEventListener("mousemove", function (ev) {
+    if (state.mode !== "annotate") return;
+    var hit = resolveHitElement(ev);
+    var target = buildTargetFromElement(hit);
+    if (!target) {
+      hideHover();
+      return;
+    }
+    setBoxPosition(hoverEl, target.rect);
+    hoverEl.setAttribute("data-kind", target.kind);
+    positionPill(hoverPill, target.rect);
+    hoverPill.textContent = (target.kind === "semantic" ? "语义组件 · " : "DOM 降级 · ") + target.label;
+    hoverEl.style.display = "block";
+  }, true);
+
+  shadowHost.addEventListener("mouseleave", function () {
+    hideHover();
+  });
+
+  shadowRoot.addEventListener("click", function (ev) {
+    if (state.mode !== "annotate") return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    var hit = resolveHitElement(ev);
+    var target = buildTargetFromElement(hit);
+    if (!target) return;
+    state.draftRect = target.rect;
+    showDraft(target.rect);
+    hideHover();
+    postToHost({ type: "canvas:select", target: target });
+  }, true);
+
+  var dragStart = null;
+  var dragRect = null;
+  var activeTouchId = null;
+
+  function findTrackedTouch(touchList, id) {
+    if (!touchList) return null;
+    for (var i = 0; i < touchList.length; i += 1) {
+      if (touchList[i].identifier === id) return touchList[i];
+    }
+    return null;
+  }
+
+  function pointFromEvent(ev, isStart) {
+    if (ev.touches || ev.changedTouches) {
+      if (isStart && ev.changedTouches && ev.changedTouches.length > 0) {
+        activeTouchId = ev.changedTouches[0].identifier;
+        return { x: ev.changedTouches[0].clientX, y: ev.changedTouches[0].clientY };
+      }
+      var tracked = findTrackedTouch(ev.touches, activeTouchId) || findTrackedTouch(ev.changedTouches, activeTouchId);
+      if (!tracked) return null;
+      return { x: tracked.clientX, y: tracked.clientY };
+    }
+    return { x: ev.clientX || 0, y: ev.clientY || 0 };
+  }
+
+  function clampToViewport(pt, vpRect) {
+    var maxW = vpRect.width > 0 ? vpRect.width : Infinity;
+    var maxH = vpRect.height > 0 ? vpRect.height : Infinity;
+    return {
+      x: Math.min(maxW, Math.max(0, pt.x - vpRect.left)),
+      y: Math.min(maxH, Math.max(0, pt.y - vpRect.top))
+    };
+  }
+
+  function startBox(ev) {
+    if (state.mode !== "box") return;
+    if (dragStart) return;
+    ev.preventDefault();
+    var pt = pointFromEvent(ev, true);
+    if (!pt) return;
+    var vpRect = viewport.getBoundingClientRect();
+    dragStart = clampToViewport(pt, vpRect);
+    dragRect = { x: Math.round(dragStart.x), y: Math.round(dragStart.y), width: 0, height: 0 };
+    marqueeEl.style.display = "block";
+    setBoxPosition(marqueeEl, dragRect);
+    positionPill(marqueePill, dragRect);
+    marqueePill.textContent = "框选 0×0";
+  }
+
+  function moveBox(ev) {
+    if (!dragStart || state.mode !== "box") return;
+    var pt = pointFromEvent(ev, false);
+    if (!pt) return;
+    if (typeof ev.preventDefault === "function") ev.preventDefault();
+    var vpRect = viewport.getBoundingClientRect();
+    var clamped = clampToViewport(pt, vpRect);
+    var x = Math.min(dragStart.x, clamped.x);
+    var y = Math.min(dragStart.y, clamped.y);
+    var w = Math.abs(clamped.x - dragStart.x);
+    var h = Math.abs(clamped.y - dragStart.y);
+    dragRect = { x: Math.round(x), y: Math.round(y), width: Math.round(w), height: Math.round(h) };
+    setBoxPosition(marqueeEl, dragRect);
+    positionPill(marqueePill, dragRect);
+    marqueePill.textContent = "框选 " + dragRect.width + "×" + dragRect.height;
+  }
+
+  function cancelBox() {
+    dragStart = null;
+    dragRect = null;
+    activeTouchId = null;
+    marqueeEl.style.display = "none";
+  }
+
+  function findBoxLabel(rect) {
+    var vpRect = viewport.getBoundingClientRect();
+    var candidates = stageContainer.querySelectorAll("[data-canvas-label],[data-canvas-id],h1,h2,h3,button");
+    for (var i = 0; i < candidates.length; i += 1) {
+      var el = candidates[i];
+      var r = el.getBoundingClientRect();
+      var ex = r.left - vpRect.left;
+      var ey = r.top - vpRect.top;
+      var overlaps = ex < rect.x + rect.width && ex + r.width > rect.x && ey < rect.y + rect.height && ey + r.height > rect.y;
+      if (overlaps) {
+        var lbl = safeTrim(el.getAttribute("data-canvas-label") || el.getAttribute("data-canvas-id") || el.textContent || "", 40);
+        if (lbl) return lbl;
+      }
+    }
+    return "框选区域 " + rect.width + "×" + rect.height;
+  }
+
+  function endBox(ev) {
+    if (!dragStart) return;
+    if (ev && ev.changedTouches && activeTouchId !== null && !findTrackedTouch(ev.changedTouches, activeTouchId)) {
+      return;
+    }
+    var finalRect = dragRect;
+    cancelBox();
+    if (!finalRect || finalRect.width < 8 || finalRect.height < 8) return;
+    state.draftRect = finalRect;
+    showDraft(finalRect);
+    postToHost({
+      type: "canvas:select",
+      target: {
+        kind: "box",
+        label: findBoxLabel(finalRect),
+        rect: finalRect
+      }
+    });
+  }
+
+  boxLayer.addEventListener("mousedown", startBox);
+  window.addEventListener("mousemove", moveBox);
+  window.addEventListener("mouseup", endBox);
+  boxLayer.addEventListener("touchstart", startBox, { passive: false });
+  window.addEventListener("touchmove", moveBox, { passive: false });
+  window.addEventListener("touchend", endBox);
+  window.addEventListener("touchcancel", cancelBox);
+
+  window.addEventListener("message", function (ev) {
+    if (ev.source !== hostParent) return;
+    var msg = ev.data;
+    if (!msg || typeof msg !== "object") return;
+    if (msg.type === "canvas:sync") {
+      if (msg.mode) state.mode = msg.mode;
+      if (msg.theme) state.theme = msg.theme;
+      if (Array.isArray(msg.annotations)) state.annotations = msg.annotations;
+      if ("selectedAnnotationId" in msg) state.selectedAnnotationId = msg.selectedAnnotationId;
+      if ("draftRect" in msg) state.draftRect = msg.draftRect;
+      if ("viewportWidth" in msg) state.viewportWidth = msg.viewportWidth;
+      syncUi();
+    } else if (msg.type === "canvas:scroll-to" && typeof msg.annotationId === "string") {
+      state.selectedAnnotationId = msg.annotationId;
+      renderBadges();
+      var badge = findBadgeNode(msg.annotationId);
+      if (badge && typeof badge.scrollIntoView === "function") {
+        badge.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    } else if (msg.type === "canvas:clear-draft") {
+      state.draftRect = null;
+      showDraft(null);
+    }
+  });
+
+  window.addEventListener("resize", function () {
+    renderBadges();
+  });
+  if (typeof ResizeObserver === "function") {
+    try {
+      var ro = new ResizeObserver(function () { renderBadges(); });
+      ro.observe(viewport);
+      ro.observe(stageContainer);
+    } catch (e) {}
+  }
+
+  mountAgentHtml(state.html);
+  syncUi();
+  postToHost({ type: "canvas:ready" });
+})();
+</script>
+</body>
+</html>`;
+}

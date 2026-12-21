@@ -1,0 +1,131 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { buildCanvasTools, toolsAndPromptForSession } from "./server/agent-tools.js";
+import { CanvasEventBus } from "./server/events.js";
+import { CanvasStore, resolveCanvasBaseDir } from "./server/storage.js";
+import {
+  canvasAddAnnotationRpc,
+  canvasDeleteAnnotationRpc,
+  canvasGetCardRpc,
+  canvasListCardsRpc,
+  canvasSearchAttachmentsRpc,
+  canvasSettings,
+  canvasStorageInfoRpc,
+  canvasUpdateAnnotationRpc,
+  canvasWatchCardSub,
+} from "./shared/contract.js";
+
+export default function contribute(server: PluginServerContext) {
+  const settings = server.registerSettings(canvasSettings);
+  const events = new CanvasEventBus();
+  const store = new CanvasStore(async () => {
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      return {
+        ...resolveCanvasBaseDir({ savedStorageDir: "" }),
+        error: `插件设置读取失败：${read.error}`,
+      };
+    }
+    return resolveCanvasBaseDir({ savedStorageDir: read.values.storageDir });
+  });
+
+  server.handle(canvasGetCardRpc, async (input) => {
+    const card = await store.getCard(input.workspaceId, input.cardId, input.version);
+    return { found: card !== null, card };
+  });
+
+  server.handle(canvasListCardsRpc, async (input) => {
+    const cards = await store.listCards(input.workspaceId);
+    return { cards };
+  });
+
+  server.handle(canvasAddAnnotationRpc, async (input) => {
+    const result = await store.addAnnotation(input);
+    events.emit({
+      type: "annotations-updated",
+      workspaceId: result.card.workspaceId,
+      cardId: result.card.cardId,
+      latestVersion: result.card.latestVersion,
+      updatedAt: result.card.updatedAt,
+    });
+    return result;
+  });
+
+  server.handle(canvasUpdateAnnotationRpc, async (input) => {
+    const result = await store.updateAnnotation(input);
+    events.emit({
+      type: "annotations-updated",
+      workspaceId: result.card.workspaceId,
+      cardId: result.card.cardId,
+      latestVersion: result.card.latestVersion,
+      updatedAt: result.card.updatedAt,
+    });
+    return result;
+  });
+
+  server.handle(canvasDeleteAnnotationRpc, async (input) => {
+    const card = await store.deleteAnnotation(input);
+    events.emit({
+      type: "annotations-updated",
+      workspaceId: card.workspaceId,
+      cardId: card.cardId,
+      latestVersion: card.latestVersion,
+      updatedAt: card.updatedAt,
+    });
+    return { card };
+  });
+
+  server.handle(canvasSearchAttachmentsRpc, async (input) => {
+    const items = await store.searchAttachmentItems(input.query);
+    return { items };
+  });
+
+  server.handle(canvasStorageInfoRpc, async (input) => {
+    return store.getStorageInfo(input.workspaceId);
+  });
+
+  server.handle(canvasWatchCardSub, (input, { push, signal }) => {
+    return events.subscribe(input.workspaceId, input.cardId, (event) => {
+      if (signal.aborted) return;
+      void push(event).catch((err) => {
+        if (!signal.aborted) {
+          console.error("[canvas] subscription push failed:", err instanceof Error ? err.message : String(err));
+        }
+      });
+    });
+  });
+
+  const tools = buildCanvasTools({ store, events });
+  const offHook = server.addHook("agent.open.before", async ({ request }, context) => {
+    const attached = await toolsAndPromptForSession({
+      request,
+      readEnabled: async () => {
+        if (context?.signal?.aborted) return false;
+        try {
+          const read = await settings.read();
+          // Fail closed when settings are invalid/unreadable so a user who disabled tools is never overridden.
+          return read.status === "ready" ? read.values.enableAgentTools : false;
+        } catch (err) {
+          console.error(
+            "[canvas] failed to read settings in agent.open.before; skipping tool injection:",
+            err instanceof Error ? err.message : String(err),
+          );
+          return false;
+        }
+      },
+      tools,
+    });
+    if (!attached) return;
+    return {
+      ...request,
+      tools: [...request.tools, ...attached.tools],
+      ...(attached.systemPrompt
+        ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), attached.systemPrompt] }
+        : {}),
+    };
+  });
+
+  return () => {
+    offHook();
+    events.clear();
+  };
+}

@@ -39,3 +39,19 @@ paseo plugin install git:AchanYao/paseo-plugins:plugins/dsh
 A host without DSH shows the provider as unavailable and keeps the other providers working. Configure the per-host command and `DSH_HOME` through `agents.providers.dsh.command` and `agents.providers.dsh.env`; `plugins/dsh/OVERVIEW.md` has an example for a source checkout. DSH needs a build with `session/load`, the three presets, `_meta.appendSystemPrompt`, and prompt usage. The plugin has no build step and requires Paseo 0.19.1 or newer.
 
 From `plugins/dsh`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the ACP protocol tests against a scripted DSH agent.
+
+## canvas
+
+`plugins/canvas` adds inline interactive UI cards (`canvas-card`), semantic point-and-click and box visual annotations, versioned local patching, and a side-by-side workspace review panel (`canvas-review`) for Paseo conversations.
+
+Install the plugin from this repository's subdirectory:
+
+```bash
+paseo plugin install git:AchanYao/paseo-plugins:plugins/canvas
+```
+
+A local checkout of `plugins/canvas` can be installed by directory path. The manifest has no build step. Paseo 0.21.3 or newer is required (for sandboxed `HtmlFrame`, parameterized workspace panels, and subscriptions), with plugins enabled.
+
+When **启用对话内 Agent 画布工具** is enabled (default), ordinary interactive conversations receive `canvas_create`, `canvas_read`, `canvas_patch`, and `canvas_get_annotations` together with a concise usage prompt. Background sessions, non-interactive opens, and Folio workflow-stage sessions (`folio.task_id`, `folio.run_id`, `folio.stage_id`, `folio.spawn_nonce`) never receive these tools. Canvas versions and annotations are stored per workspace inside `${PASEO_HOME:-~/.paseo}/canvas-data/<workspaceKey>/` (or a validated custom absolute path in plugin settings) and never write into project Git worktrees.
+
+From `plugins/canvas`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the storage, patch, agent-tool, server-subscription, client-logic, and Shadow DOM runtime tests.

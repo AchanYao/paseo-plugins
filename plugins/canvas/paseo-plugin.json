@@ -1,0 +1,8 @@
+{
+  "id": "canvas",
+  "name": "Canvas",
+  "description": "Inline interactive UI cards, semantic/box visual annotations, versioned patching, and a workspace review panel.",
+  "requirements": {
+    "paseo": ">=0.21.3"
+  }
+}

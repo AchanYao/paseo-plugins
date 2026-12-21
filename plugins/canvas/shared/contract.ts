@@ -1,0 +1,267 @@
+import { defineAttachmentSource, defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const CANVAS_CARD_TIMELINE_KIND = "canvas-card";
+export const CANVAS_CARD_TIMELINE_VERSION = 1;
+export const CANVAS_REVIEW_PANEL_ID = "canvas-review";
+export const CANVAS_ATTACHMENT_SOURCE_ID = "canvas-annotations";
+export const CANVAS_SETTINGS_ID = "canvas";
+export const MAX_HTML_BYTES = 2 * 1024 * 1024;
+export const MAX_TIMELINE_DATA_BYTES = 60 * 1024;
+export const MAX_VERSIONS_PER_CARD = 200;
+export const MAX_ANNOTATIONS_PER_CARD = 500;
+export const MAX_EDITS_PER_PATCH = 50;
+export const MAX_RESOLVED_IDS_PER_PATCH = 100;
+export const CARD_ID_REGEX = /^crd_[a-zA-Z0-9_-]{4,48}$/;
+
+export const cardIdSchema = z.string().regex(CARD_ID_REGEX, "无效的画布编号");
+export const workspaceIdSchema = z.string().trim().min(1).max(200);
+
+export const canvasSettings = defineSettings({
+  id: CANVAS_SETTINGS_ID,
+  scope: "host",
+  version: 1,
+  schema: z.object({
+    enableAgentTools: z.boolean().default(true),
+    storageDir: z.string().default(""),
+  }),
+});
+
+export type CanvasSettingsValues = z.output<typeof canvasSettings.schema>;
+
+export type SaveCanvasSettings = (values: CanvasSettingsValues, revision: string) => Promise<boolean>;
+
+export const canvasModeSchema = z.enum(["interact", "annotate", "box"]);
+export type CanvasMode = z.infer<typeof canvasModeSchema>;
+
+export const viewportPresetSchema = z.enum(["desktop", "tablet", "mobile"]);
+export type ViewportPreset = z.infer<typeof viewportPresetSchema>;
+
+export const canvasSourceTypeSchema = z.enum(["html"]);
+export type CanvasSourceType = z.infer<typeof canvasSourceTypeSchema>;
+
+export const annotationRectSchema = z.object({
+  x: z.number().finite(),
+  y: z.number().finite(),
+  width: z.number().finite().min(0),
+  height: z.number().finite().min(0),
+});
+export type AnnotationRect = z.infer<typeof annotationRectSchema>;
+
+export const semanticMetaValueSchema = z.union([z.string().max(240), z.number().finite(), z.boolean()]);
+export type SemanticMetaValue = z.infer<typeof semanticMetaValueSchema>;
+
+export const semanticMetaSchema = z
+  .record(z.string().max(64), semanticMetaValueSchema)
+  .refine((obj) => Object.keys(obj).length <= 24, "semanticMeta 最多包含 24 个字段");
+
+export const annotationTargetSchema = z.object({
+  kind: z.enum(["semantic", "dom", "box"]),
+  label: z.string().min(1).max(200),
+  semanticId: z.string().max(160).optional(),
+  semanticRole: z.string().max(120).optional(),
+  semanticMeta: semanticMetaSchema.optional(),
+  selector: z.string().max(400).optional(),
+  tagName: z.string().max(64).optional(),
+  textExcerpt: z.string().max(240).optional(),
+  rect: annotationRectSchema,
+});
+export type AnnotationTarget = z.infer<typeof annotationTargetSchema>;
+
+export const annotationStatusSchema = z.enum(["open", "resolved"]);
+export type AnnotationStatus = z.infer<typeof annotationStatusSchema>;
+
+export const canvasAnnotationSchema = z.object({
+  id: z.string().min(1),
+  number: z.number().int().positive(),
+  version: z.number().int().positive(),
+  status: annotationStatusSchema,
+  resolvedInVersion: z.number().int().positive().optional(),
+  comment: z.string().min(1).max(4000),
+  target: annotationTargetSchema,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type CanvasAnnotation = z.infer<typeof canvasAnnotationSchema>;
+
+export const canvasVersionSummarySchema = z.object({
+  version: z.number().int().positive(),
+  summary: z.string(),
+  createdAt: z.string(),
+  byteLength: z.number().int().nonnegative(),
+});
+export type CanvasVersionSummary = z.infer<typeof canvasVersionSummarySchema>;
+
+export const canvasCardSummarySchema = z.object({
+  cardId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  agentId: z.string(),
+  title: z.string().min(1),
+  sourceType: canvasSourceTypeSchema.default("html"),
+  boardId: z.string().optional(),
+  latestVersion: z.number().int().positive(),
+  openAnnotationCount: z.number().int().nonnegative(),
+  resolvedAnnotationCount: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type CanvasCardSummary = z.infer<typeof canvasCardSummarySchema>;
+
+export const canvasCardDetailSchema = z.object({
+  cardId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  agentId: z.string(),
+  title: z.string().min(1),
+  sourceType: canvasSourceTypeSchema.default("html"),
+  boardId: z.string().optional(),
+  latestVersion: z.number().int().positive(),
+  activeVersion: z.number().int().positive(),
+  html: z.string(),
+  versions: z.array(canvasVersionSummarySchema),
+  annotations: z.array(canvasAnnotationSchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type CanvasCardDetail = z.infer<typeof canvasCardDetailSchema>;
+
+export const canvasTimelineCardDataSchema = z.object({
+  cardId: z.string().min(1),
+  workspaceId: z.string().min(1),
+  title: z.string().min(1),
+  initialVersion: z.number().int().positive(),
+  createdAt: z.string(),
+});
+export type CanvasTimelineCardData = z.infer<typeof canvasTimelineCardDataSchema>;
+
+export const canvasReviewPanelParamsSchema = z.object({
+  cardId: cardIdSchema.optional(),
+  version: z.number().int().positive().optional(),
+  agentId: z.string().min(1).max(200).optional(),
+});
+export type CanvasReviewPanelParams = z.infer<typeof canvasReviewPanelParamsSchema>;
+
+export const canvasGetCardRpc = defineRpc({
+  name: "canvas.card.get",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    cardId: cardIdSchema,
+    version: z.number().int().positive().optional(),
+  }),
+  output: z.object({
+    found: z.boolean(),
+    card: canvasCardDetailSchema.nullable(),
+  }),
+});
+
+export const canvasListCardsRpc = defineRpc({
+  name: "canvas.card.list",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+  }),
+  output: z.object({
+    cards: z.array(canvasCardSummarySchema),
+  }),
+});
+
+export const canvasAddAnnotationRpc = defineRpc({
+  name: "canvas.annotation.add",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    cardId: cardIdSchema,
+    version: z.number().int().positive(),
+    comment: z.string().trim().min(1).max(4000),
+    target: annotationTargetSchema,
+  }),
+  output: z.object({
+    card: canvasCardDetailSchema,
+    annotation: canvasAnnotationSchema,
+  }),
+});
+
+export const canvasUpdateAnnotationRpc = defineRpc({
+  name: "canvas.annotation.update",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    cardId: cardIdSchema,
+    annotationId: z.string().min(1).max(100),
+    comment: z.string().trim().min(1).max(4000).optional(),
+    status: annotationStatusSchema.optional(),
+  }),
+  output: z.object({
+    card: canvasCardDetailSchema,
+    annotation: canvasAnnotationSchema,
+  }),
+});
+
+export const canvasDeleteAnnotationRpc = defineRpc({
+  name: "canvas.annotation.delete",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    cardId: cardIdSchema,
+    annotationId: z.string().min(1).max(100),
+  }),
+  output: z.object({
+    card: canvasCardDetailSchema,
+  }),
+});
+
+export const canvasAttachmentItemSchema = z.object({
+  id: z.string(),
+  identifier: z.string(),
+  title: z.string(),
+  subtitle: z.string().optional(),
+  url: z.url(),
+  text: z.string(),
+  resourceType: z.string(),
+});
+export type CanvasAttachmentItem = z.infer<typeof canvasAttachmentItemSchema>;
+
+export const canvasSearchAttachmentsRpc = defineRpc({
+  name: "canvas.attachments.search",
+  input: z.object({
+    query: z.string().max(200),
+  }),
+  output: z.object({
+    items: z.array(canvasAttachmentItemSchema),
+  }),
+});
+
+export const canvasAttachmentSource = defineAttachmentSource({
+  id: CANVAS_ATTACHMENT_SOURCE_ID,
+  title: "画布批注",
+  icon: "MessageSquarePlus",
+  pickerTitle: "附加画布批注",
+  searchPlaceholder: "按画布标题或编号搜索",
+  search: canvasSearchAttachmentsRpc,
+});
+
+export const canvasStorageInfoRpc = defineRpc({
+  name: "canvas.storage.info",
+  input: z.object({
+    workspaceId: workspaceIdSchema.optional(),
+  }),
+  output: z.object({
+    baseDir: z.string(),
+    resolvedWorkspaceDir: z.string(),
+    isCustom: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const canvasWatchCardEventSchema = z.object({
+  type: z.enum(["card-updated", "annotations-updated"]),
+  workspaceId: workspaceIdSchema,
+  cardId: cardIdSchema,
+  latestVersion: z.number().int().positive(),
+  updatedAt: z.string(),
+});
+export type CanvasWatchCardEvent = z.infer<typeof canvasWatchCardEventSchema>;
+
+export const canvasWatchCardSub = defineSubscription({
+  name: "canvas.card.watch",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    cardId: cardIdSchema.optional(),
+  }),
+  event: canvasWatchCardEventSchema,
+});
