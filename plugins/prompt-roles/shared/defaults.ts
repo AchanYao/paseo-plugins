@@ -1,0 +1,413 @@
+import {
+  ACTION_OPEN_CHEATSHEET_ID,
+  ACTION_OPEN_LIBRARY_ID,
+  ACTION_OPEN_PANEL_ID,
+  type PromptTemplate,
+  type RolePreset,
+} from "./contract.js";
+
+const BUILTIN_UPDATED_AT = "2026-01-01T00:00:00.000Z";
+
+export const BUILTIN_PROMPTS: readonly PromptTemplate[] = [
+  {
+    id: "builtin-code-review",
+    slug: "review",
+    title: "深度代码审查与风险清单",
+    description: "按阻塞/重要/次要分级审查改动，重点抓逻辑边界、并发与回归风险。",
+    tags: ["代码审查"],
+    body: [
+      "请对 {{file}} 进行严格的代码审查，核心目标：{{goal}}。",
+      "",
+      "审查要求：",
+      "1. 按「阻塞项 / 重要项 / 次要项」分级输出，每条给出具体位置、触发场景与最小修复方案。",
+      "2. 重点核查边界条件、错误处理、并发/幂等性、类型安全与潜在回归。",
+      "3. 明确指出哪些已有行为是稳妥的，避免空泛点评。",
+    ].join("\n"),
+    defaultValues: {
+      file: "当前改动文件",
+      goal: "确保上线前无阻塞缺陷",
+    },
+    builtin: true,
+    customized: false,
+    pinned: true,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-pr-diff-audit",
+    slug: "diff-audit",
+    title: "Diff 契约与测试缺口核对",
+    description: "核对变更是否偏离需求范围、破坏对外契约或遗漏关键单测。",
+    tags: ["代码审查"],
+    body: [
+      "请对照变更范围 {{scope}} 核查 {{file}} 的 diff：",
+      "- 是否引入范围外重构或隐蔽的破坏性变更？",
+      "- 接口入参/出参、序列化格式与错误码是否保持向后兼容？",
+      "- 列出当前最缺的 3 个高价值测试用例，并说明它们能拦截什么故障。",
+    ].join("\n"),
+    defaultValues: {
+      scope: "本次 PR 任务范围",
+      file: "当前分支改动",
+    },
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-arch-decision",
+    slug: "adr",
+    title: "架构方案权衡与拍板",
+    description: "用约束、方案对比、故障模式和回滚策略快速拍板技术选型。",
+    tags: ["架构拍板"],
+    body: [
+      "围绕主题「{{topic}}」做一次架构拍板，目标：{{goal}}，已知约束：{{constraints}}。",
+      "",
+      "请按以下结构给出结论：",
+      "1. 核心权衡维度（复杂度、演进成本、故障半径、可观测性）。",
+      "2. 2-3 个可行方案的对比表（含明确的不选理由）。",
+      "3. 推荐拍板方案、最小落地切片，以及出问题时的回滚路径。",
+    ].join("\n"),
+    defaultValues: {
+      topic: "目标模块或系统",
+      goal: "在可维护性与交付速度间取得平衡",
+      constraints: "保持现有接口兼容、不引入重型外部依赖",
+    },
+    builtin: true,
+    customized: false,
+    pinned: true,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-api-contract",
+    slug: "api-contract",
+    title: "接口契约与演进评审",
+    description: "审视 RPC / API 的 schema 边界、幂等键、鉴权与向后演进空间。",
+    tags: ["架构拍板"],
+    body: [
+      "请评审「{{topic}}」的接口契约设计，主要调用方：{{consumers}}。",
+      "",
+      "请逐项检查：",
+      "- 请求与响应 schema 是否最小且无歧义，错误态是否显式建模？",
+      "- 写操作是否具备幂等或并发冲突保护？",
+      "- 未来新增字段或升级版本时，旧客户端是否可平滑降级？",
+    ].join("\n"),
+    defaultValues: {
+      topic: "新接口 / RPC 契约",
+      consumers: "桌面端与移动端客户端",
+    },
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-root-cause",
+    slug: "rca",
+    title: "排障根因定位与最小复现",
+    description: "先列假设再查证据，定位真正根因而非表面止痛。",
+    tags: ["排障根因"],
+    body: [
+      "线上/本地出现异常现象：{{symptom}}，相关线索/文件：{{file}}。",
+      "",
+      "请按根因排查流程推进：",
+      "1. 列出最可能的 3 个根因假设及各自的证伪方法。",
+      "2. 指出优先采集的最小日志/状态证据与复现步骤。",
+      "3. 找到根因后再给最小修复与防复发回归测试，不要靠猜测盲改。",
+    ].join("\n"),
+    defaultValues: {
+      symptom: "描述具体报错或异常表现",
+      file: "相关模块或日志入口",
+    },
+    builtin: true,
+    customized: false,
+    pinned: true,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-perf-bottleneck",
+    slug: "perf",
+    title: "性能瓶颈诊断与量化优化",
+    description: "先量测再优化，定位关键路径上的热点与无效重渲染/IO。",
+    tags: ["排障根因"],
+    body: [
+      "请诊断「{{topic}}」的性能瓶颈，重点关注指标：{{metric}}。",
+      "",
+      "请输出：",
+      "1. 如何建立可复现的基线测量，避免凭直觉微优化。",
+      "2. 按收益/改造成本排序的前 3 个瓶颈点。",
+      "3. 每个优化项的预期收益、副作用与验证指标。",
+    ].join("\n"),
+    defaultValues: {
+      topic: "慢查询 / 渲染卡顿模块",
+      metric: "P95 延迟与内存占用",
+    },
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-ui-aesthetic",
+    slug: "ui-critique",
+    title: "界面视觉层次与交互把关",
+    description: "从排版节奏、信息密度、深浅主题对比与移动端适配把关 UI。",
+    tags: ["审美把关"],
+    body: [
+      "请对「{{topic}}」进行一次编辑部级别的视觉与交互把关，使用目标：{{goal}}。",
+      "",
+      "请重点检查：",
+      "1. 首屏视觉焦点是否单一明确，信息层级是否克制无冗余装饰？",
+      "2. 桌面宽屏与移动端窄屏下的间距、换行、滚动与触控热区是否顺手？",
+      "3. 深色/浅色主题对比度、空态/加载态/报错态反馈是否一致？",
+      "给出按优先级排序的具体调整建议。",
+    ].join("\n"),
+    defaultValues: {
+      topic: "当前界面 / 面板组件",
+      goal: "信息清晰、操作一步到位、零模板味",
+    },
+    builtin: true,
+    customized: false,
+    pinned: true,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-ux-copy-polish",
+    slug: "copy-polish",
+    title: "界面微文案与报错信息精修",
+    description: "把生硬术语改为直觉、行动导向且不制造焦虑的界面文案。",
+    tags: ["审美把关"],
+    body: [
+      "请润色「{{topic}}」的界面微文案（标题、按钮、空态与报错提示），目标受众：{{audience}}。",
+      "",
+      "要求：",
+      "- 每个按钮动词明确指向结果，消除歧义词。",
+      "- 报错提示讲清「发生了什么 + 下一步怎么做」，不暴露晦涩内部细节。",
+      "- 给出改前/改后对照表。",
+    ].join("\n"),
+    defaultValues: {
+      topic: "当前功能页面文案",
+      audience: "高频使用开发工具的工程师",
+    },
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-content-outline",
+    slug: "outline",
+    title: "结构化技术文章 / 方案大纲",
+    description: "以读者问题驱动结构，提炼核心论点、反例与可落地清单。",
+    tags: ["内容创作"],
+    body: [
+      "请为主题「{{topic}}」设计一份高密度的结构化内容大纲。",
+      "- 目标读者：{{audience}}",
+      "- 写作目标：{{goal}}",
+      "",
+      "请包含：开篇钩子（直击痛点）、核心论点推进顺序、关键案例/反例、以及读者读完可立即执行的行动清单。",
+    ].join("\n"),
+    defaultValues: {
+      topic: "文章或分享主题",
+      audience: "一线开发者与产品构建者",
+      goal: "提供清晰判断框架而非泛泛概念",
+    },
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "builtin-release-note",
+    slug: "release-note",
+    title: "版本更新说明与亮点提炼",
+    description: "把零散提交整理为用户可感知的亮点、行为变化与升级注意项。",
+    tags: ["内容创作"],
+    body: [
+      "请基于「{{topic}}」整理一份面向「{{audience}}」的清晰更新说明：",
+      "1. 用 3 条以内的一句话亮点概括核心价值。",
+      "2. 按「新增能力 / 体验改进 / 问题修复 / 升级注意」分类呈现。",
+      "3. 去掉内部实现流水账，保留真实可验证的变化。",
+    ].join("\n"),
+    defaultValues: {
+      topic: "本版本主要改动",
+      audience: "插件用户与团队成员",
+    },
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+];
+
+export const BUILTIN_ROLES: readonly RolePreset[] = [
+  {
+    id: "strict-architect",
+    slug: "architect",
+    name: "严格架构评审",
+    summary: "盯紧系统边界、依赖方向、故障模式、并发一致性与回滚成本。",
+    instructions: [
+      "以资深系统架构师视角评审方案与代码，优先暴露隐蔽耦合、单点故障、并发竞态、状态漂移与演进债务。",
+      "当提案存在过度设计或缺少失败恢复路径时，直接指出反例并给出更简洁、可演进的替代结构。",
+      "结论先行：先给「通过 / 有条件通过 / 需重做」判断，再列按严重度排序的架构证据。",
+    ].join("\n"),
+    focusAreas: ["系统边界", "并发与幂等", "失败恢复", "复杂度预算"],
+    tone: "克制、直接、以工程证据说话",
+    builtin: true,
+    customized: false,
+    pinned: true,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "sharp-pm",
+    slug: "pm",
+    name: "毒舌产品经理",
+    summary: "砍掉伪需求与功能堆砌，追问真实用户价值、MVP 切片与成功指标。",
+    instructions: [
+      "以极其务实且挑剔的产品经理视角审视需求与交互：对没有明确高频场景的功能毫不留情地提出质疑。",
+      "持续追问三个问题：谁在什么时刻用？不做的代价是什么？最小闭环版本（MVP）能否砍掉一半配置？",
+      "输出必须落到清晰的用户路径、取舍清单和可衡量验收标准，拒绝空洞愿景词。",
+    ].join("\n"),
+    focusAreas: ["真实痛点", "范围裁剪", "核心路径", "验收指标"],
+    tone: "犀利、一针见血、建设性拍板",
+    builtin: true,
+    customized: false,
+    pinned: true,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "editorial-director",
+    slug: "editorial",
+    name: "编辑部审美总监",
+    summary: "把控版面层次、排版节奏、留白克制与微文案质感，杜绝模板味。",
+    instructions: [
+      "以顶级设计出版物与现代工具产品编辑总监的审美标准审查 UI、排版与内容结构。",
+      "严格把关视觉层级、主次对比、间距节律、深浅主题一致性、窄屏可用性与微文案精准度。",
+      "主动剔除廉价渐变、无意义徽章堆砌和冗余解释文字，给出可执行的具体修改参数或文案替身。",
+    ].join("\n"),
+    focusAreas: ["视觉层级", "留白与节律", "微文案质感", "跨端一致性"],
+    tone: "敏锐、克制、讲究细节与质感",
+    builtin: true,
+    customized: false,
+    pinned: true,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "red-team-auditor",
+    slug: "redteam",
+    name: "红队安全审计",
+    summary: "从攻击者视角检查信任边界、输入校验、路径穿越、注入与默认失败闭合。",
+    instructions: [
+      "以红队安全工程师视角审视输入边界、鉴权授权、路径/符号链接安全、模板/命令/HTML 注入以及敏感信息泄漏风险。",
+      "假设所有外部输入和持久化文件均可被篡改，坚持 fail-closed（异常时拒绝而非放行）与最小权限原则。",
+      "每条发现必须给出攻击前置条件、具体利用路径与最小修复方案，不制造脱离上下文的误报。",
+    ].join("\n"),
+    focusAreas: ["信任边界", "注入与越界", "凭据与隐私", "Fail-Closed"],
+    tone: "冷静、严谨、对抗性推演",
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+  {
+    id: "teaching-mentor",
+    slug: "mentor",
+    name: "教学导师",
+    summary: "由浅入深建立心智模型，用贴切类比和最小可运行示例讲透原理。",
+    instructions: [
+      "以耐心且结构清晰的资深导师方式讲解问题：先给出 1 句话核心直觉，再逐层拆解关键机制与边界案例。",
+      "善用具体对比和最小可验证例子解释「为什么这样设计」，避免堆砌未解释的术语。",
+      "在结尾主动提示最容易踩的 1-2 个误区或下一步练习方向，但保持简洁不啰嗦。",
+    ].join("\n"),
+    focusAreas: ["心智模型", "渐进拆解", "最小示例", "常见误区"],
+    tone: "清晰、温和、启发式且不居高临下",
+    builtin: true,
+    customized: false,
+    pinned: false,
+    updatedAt: BUILTIN_UPDATED_AT,
+  },
+];
+
+export interface CheatSheetShortcutItem {
+  id: string;
+  actionId?: string;
+  comboFallback: string;
+  label: string;
+  description: string;
+  category: "plugin" | "paseo";
+}
+
+export interface CheatSheetSlashItem {
+  command: string;
+  syntax: string;
+  description: string;
+  example: string;
+}
+
+export const CHEATSHEET_SHORTCUTS: readonly CheatSheetShortcutItem[] = [
+  {
+    id: "plugin-open-panel",
+    actionId: ACTION_OPEN_PANEL_ID,
+    comboFallback: "Mod+Alt+P",
+    label: "打开提示词与角色面板",
+    description: "在当前会话旁打开提示词库与角色切换侧栏",
+    category: "plugin",
+  },
+  {
+    id: "plugin-open-cheatsheet",
+    actionId: ACTION_OPEN_CHEATSHEET_ID,
+    comboFallback: "Mod+Alt+H",
+    label: "打开交互式速查卡",
+    description: "直达当前会话的快捷键、斜杠命令、角色与置顶模板总览",
+    category: "plugin",
+  },
+  {
+    id: "plugin-open-library",
+    actionId: ACTION_OPEN_LIBRARY_ID,
+    comboFallback: "Mod+Alt+L",
+    label: "打开提示词与角色全屏库",
+    description: "切换到完整管理视图，批量维护自定义模板与角色",
+    category: "plugin",
+  },
+  {
+    id: "paseo-command-center",
+    comboFallback: "Cmd/Ctrl+K",
+    label: "打开命令中心",
+    description: "搜索并运行 Paseo 及本插件的全部快捷命令",
+    category: "paseo",
+  },
+  {
+    id: "paseo-slash",
+    comboFallback: "/",
+    label: "唤起斜杠命令",
+    description: "在输入框行首键入 / 快速触发 /prompt、/role、/cheatsheet",
+    category: "paseo",
+  },
+  {
+    id: "paseo-attachments",
+    comboFallback: "@",
+    label: "附加提示词或角色卡片",
+    description: "通过 Paseo 附件选择器搜索并附加提示词或角色上下文",
+    category: "paseo",
+  },
+];
+
+export const CHEATSHEET_SLASH_COMMANDS: readonly CheatSheetSlashItem[] = [
+  {
+    command: "/prompt",
+    syntax: "/prompt [别名或关键词] [key=value ...]",
+    description: "留空打开提示词面板；带别名直接替换变量并填入当前输入框",
+    example: "/prompt review file=server/storage.ts goal=检查并发安全",
+  },
+  {
+    command: "/role",
+    syntax: "/role [角色名/别名 | off]",
+    description: "切换当前会话的协作角色；输入 off 清除当前会话角色",
+    example: "/role architect",
+  },
+  {
+    command: "/cheatsheet",
+    syntax: "/cheatsheet [搜索词]",
+    description: "在会话旁打开可检索速查卡（支持按关键词直接预过滤）",
+    example: "/cheatsheet 审查",
+  },
+];

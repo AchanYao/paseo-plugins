@@ -55,3 +55,19 @@ A local checkout of `plugins/canvas` can be installed by directory path. The man
 When **启用对话内 Agent 画布工具** is enabled (default), ordinary interactive conversations receive `canvas_create`, `canvas_read`, `canvas_patch`, and `canvas_get_annotations` together with a concise usage prompt. Background sessions, non-interactive opens, and Folio workflow-stage sessions (`folio.task_id`, `folio.run_id`, `folio.stage_id`, `folio.spawn_nonce`) never receive these tools. Canvas versions and annotations are stored per workspace inside `${PASEO_HOME:-~/.paseo}/canvas-data/<workspaceKey>/` (or a validated custom absolute path in plugin settings) and never write into project Git worktrees.
 
 From `plugins/canvas`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the storage, patch, agent-tool, server-subscription, client-logic, and Shadow DOM runtime tests.
+
+## prompt-roles
+
+`plugins/prompt-roles` combines curated and custom prompt templates with `{{variable}}` placeholders (`代码审查`, `架构拍板`, `排障根因`, `审美把关`, `内容创作`), per-session expert collaboration roles (`严格架构评审`, `毒舌产品经理`, `编辑部审美总监`, `红队安全审计`, `教学导师`), and a searchable interactive cheat-sheet inside a unified cross-platform Paseo plugin.
+
+Install the plugin from this repository's subdirectory:
+
+```bash
+paseo plugin install git:AchanYao/paseo-plugins:plugins/prompt-roles
+```
+
+A local checkout of `plugins/prompt-roles` can be installed by directory path. The manifest has no build step. Paseo 0.22.1 or newer is required, with plugins enabled.
+
+The plugin registers a sidebar screen, agent and workspace panels (`提示词` / `协作角色` / `速查卡`), a reactive composer pill with quick-switch popover, inline composer controls (prompt search combobox and role selector), Command Center items, rebindable keyboard shortcuts (`Mod+Alt+P`, `Mod+Alt+H`, `Mod+Alt+L`), a native attachment source (`prompt-roles-library`), and slash commands (`/prompt`, `/role`, `/cheatsheet`). Custom prompts, custom roles, pinned favorites, and per-session active role bindings are persisted atomically as JSON under `${PASEO_HOME:-~/.paseo}/prompt-roles-data/store.json` (or a validated custom absolute path in plugin settings) and never modify project Git worktrees. Automatic `<active-role>` system prompt injection runs only for eligible interactive sessions when enabled and never overrides core safety rules or Folio workflow-stage sessions.
+
+From `plugins/prompt-roles`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the template interpolation, role injection, atomic storage CRUD, server hook/RPC, and client component tests.
