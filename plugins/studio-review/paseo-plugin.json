@@ -1,0 +1,8 @@
+{
+  "id": "studio-review",
+  "name": "Studio Review",
+  "description": "Browse local staged media drops and content-factory kits, inspect readiness badges and timelines, attach structured feedback to agents, and build Canvas v2 multimodal review cards.",
+  "requirements": {
+    "paseo": ">=0.21.3"
+  }
+}
