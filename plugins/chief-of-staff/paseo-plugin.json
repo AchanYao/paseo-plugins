@@ -1,0 +1,8 @@
+{
+  "id": "chief-of-staff",
+  "name": "Chief of Staff",
+  "description": "Fleet attention triage, multi-level subagent tree tracking, inline Subagent Peek dock, war-room executive briefing, and cos_fleet_brief agent tool.",
+  "requirements": {
+    "paseo": ">=0.22.1"
+  }
+}
