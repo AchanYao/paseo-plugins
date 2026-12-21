@@ -18,6 +18,7 @@ const CANVAS_TOOL_NAME_SET: ReadonlySet<string> = new Set(CANVAS_TOOL_NAMES);
 
 const CANVAS_TOOL_ACTION_LABELS: Readonly<Record<CanvasToolName, string>> = {
   canvas_create: "创建画布",
+  canvas_create_review: "创建审阅卡",
   canvas_read: "读取画布",
   canvas_patch: "更新画布",
   canvas_get_annotations: "读取批注",
@@ -30,10 +31,10 @@ const ANNOTATION_STATUS_LABELS: Readonly<Record<string, string>> = {
 };
 
 const ALLOWED_SERVER_RE = /^(?:paseo(?:[_:-][a-z0-9_-]+)?|canvas|plugin[_:-]canvas)$/;
-const MCP_DOUBLE_UNDERSCORE_RE = /^mcp__([A-Za-z0-9._:-]+)__(canvas_(?:create|read|patch|get_annotations))$/;
-const DOUBLE_UNDERSCORE_RE = /^([A-Za-z0-9._:-]+)__(canvas_(?:create|read|patch|get_annotations))$/;
-const MCP_SINGLE_UNDERSCORE_RE = /^mcp_([A-Za-z0-9._-]+)_(canvas_(?:create|read|patch|get_annotations))$/;
-const SEPARATOR_PREFIX_RE = /^([A-Za-z0-9_-]+)[.:/](canvas_(?:create|read|patch|get_annotations))$/;
+const MCP_DOUBLE_UNDERSCORE_RE = /^mcp__([A-Za-z0-9._:-]+)__(canvas_(?:create_review|create|read|patch|get_annotations))$/;
+const DOUBLE_UNDERSCORE_RE = /^([A-Za-z0-9._:-]+)__(canvas_(?:create_review|create|read|patch|get_annotations))$/;
+const MCP_SINGLE_UNDERSCORE_RE = /^mcp_([A-Za-z0-9._-]+)_(canvas_(?:create_review|create|read|patch|get_annotations))$/;
+const SEPARATOR_PREFIX_RE = /^([A-Za-z0-9_-]+)[.:/](canvas_(?:create_review|create|read|patch|get_annotations))$/;
 const HTML_START_RE = /(?:<!doctype\s+html|<html\b|<head\b|<body\b|<style\b|<script\b|<div\b|<section\b|<svg\b)/i;
 
 const MAX_CALL_ID_CHARS = 200;
@@ -66,7 +67,7 @@ function isAllowedCanvasServer(server: string): boolean {
 }
 
 /**
- * Matches a Paseo timeline tool_call item strictly against the 4 canvas tools.
+ * Matches a Paseo timeline tool_call item strictly against the 5 canvas tools.
  * Prefers `item.mcp` when present and rejects unrelated servers or substring lookalikes.
  */
 export function matchCanvasToolCall(item: ToolCallTimelineItem): MatchedCanvasToolCall | null {
@@ -413,6 +414,26 @@ function buildTargetSummaryAndFields(input: {
           : undefined;
     if (htmlSize) pushField(fields, "HTML 大小", htmlSize);
     pushField(fields, "说明", readString(inputObj, "summary"));
+  } else if (toolName === "canvas_create_review") {
+    const version = readFiniteNumber(outputObj, "version");
+    if (version !== undefined) {
+      summaryParts.push(`v${version}`);
+      pushField(fields, "版本", `v${version}`);
+    }
+    const mediaCount =
+      readFiniteNumber(outputObj, "mediaCount") ?? readArray(inputObj, "media")?.length;
+    if (mediaCount !== undefined && mediaCount > 0) {
+      summaryParts.push(`${mediaCount} 项媒体`);
+      pushField(fields, "媒体项", `${mediaCount} 项`);
+    }
+    const decisionCount =
+      readFiniteNumber(outputObj, "decisionCount") ?? readArray(inputObj, "decisions")?.length;
+    if (decisionCount !== undefined && decisionCount > 0) {
+      summaryParts.push(`${decisionCount} 个方案`);
+      pushField(fields, "决策方案", `${decisionCount} 个`);
+    }
+    if (byteLength !== undefined) pushField(fields, "HTML 大小", `[HTML ${formatByteSize(byteLength)}]`);
+    pushField(fields, "说明", readString(inputObj, "summary"));
   } else if (toolName === "canvas_read") {
     const activeVer = readFiniteNumber(outputObj, "activeVersion") ?? readFiniteNumber(inputObj, "version");
     const latestVer = readFiniteNumber(outputObj, "latestVersion");
@@ -474,7 +495,7 @@ function buildTargetSummaryAndFields(input: {
 }
 
 /**
- * Pure, synchronous, exception-safe timeline transformer that turns the 4 canvas tool calls
+ * Pure, synchronous, exception-safe timeline transformer that turns the 5 canvas tool calls
  * into standalone compact plugin timeline items so they are not folded into Paseo's
  * "other tools" group.
  */

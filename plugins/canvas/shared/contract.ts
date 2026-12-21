@@ -11,6 +11,7 @@ export const CANVAS_SETTINGS_ID = "canvas";
 
 export const CANVAS_TOOL_NAMES = [
   "canvas_create",
+  "canvas_create_review",
   "canvas_read",
   "canvas_patch",
   "canvas_get_annotations",
@@ -108,6 +109,21 @@ export const annotationTargetSchema = z.object({
 });
 export type AnnotationTarget = z.infer<typeof annotationTargetSchema>;
 
+export const ANNOTATION_QUICK_TAGS = [
+  "构图/裁剪",
+  "字号/对比度",
+  "节奏偏慢",
+  "文案调整",
+  "确认通过",
+] as const;
+export type AnnotationQuickTag = (typeof ANNOTATION_QUICK_TAGS)[number];
+
+export const decisionChoiceSchema = z.object({
+  optionId: z.string().trim().min(1).max(120),
+  optionLabel: z.string().trim().min(1).max(200),
+});
+export type DecisionChoice = z.infer<typeof decisionChoiceSchema>;
+
 export const annotationStatusSchema = z.enum(["open", "resolved"]);
 export type AnnotationStatus = z.infer<typeof annotationStatusSchema>;
 
@@ -119,6 +135,10 @@ export const canvasAnnotationSchema = z.object({
   resolvedInVersion: z.number().int().positive().optional(),
   comment: z.string().min(1).max(4000),
   target: annotationTargetSchema,
+  timecodeSec: z.number().finite().min(0).max(86_400 * 7).optional(),
+  timecodeLabel: z.string().trim().min(1).max(32).optional(),
+  tag: z.string().trim().min(1).max(60).optional(),
+  decisionChoice: decisionChoiceSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -211,6 +231,10 @@ export const canvasAddAnnotationRpc = defineRpc({
     version: z.number().int().positive(),
     comment: z.string().trim().min(1).max(4000),
     target: annotationTargetSchema,
+    timecodeSec: z.number().finite().min(0).max(86_400 * 7).optional(),
+    timecodeLabel: z.string().trim().min(1).max(32).optional(),
+    tag: z.string().trim().min(1).max(60).optional(),
+    decisionChoice: decisionChoiceSchema.optional(),
   }),
   output: z.object({
     card: canvasCardDetailSchema,
@@ -226,6 +250,7 @@ export const canvasUpdateAnnotationRpc = defineRpc({
     annotationId: z.string().min(1).max(100),
     comment: z.string().trim().min(1).max(4000).optional(),
     status: annotationStatusSchema.optional(),
+    tag: z.string().trim().max(60).nullable().optional(),
   }),
   output: z.object({
     card: canvasCardDetailSchema,

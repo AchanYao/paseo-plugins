@@ -18,15 +18,17 @@ import {
   type AnnotationTarget,
   type CanvasMode,
   type CanvasReviewPanelParams,
+  type DecisionChoice,
   type ViewportPreset,
 } from "../shared/contract.js";
 import { viewportPresetWidth } from "../shared/format.js";
-import { AnnotationComposer } from "./annotation-composer.js";
+import { AnnotationComposer, type AnnotationDraftSubmission } from "./annotation-composer.js";
 import { ReviewAnnotationQueue } from "./annotation-list.js";
-import { CanvasStage } from "./canvas-stage.js";
+import { CanvasStage, type CanvasSelectionMeta } from "./canvas-stage.js";
 import { FeedbackBar } from "./feedback-bar.js";
 import {
   countAnnotationsByStatus,
+  hasHtmlMediaElements,
   isHtmlFrameSupported,
   nextAnnotationDraftNumber,
   resolveFollowVersion,
@@ -42,6 +44,13 @@ import {
   VersionSwitcher,
   ViewportPresetControl,
 } from "./mode-controls.js";
+
+interface PendingAnnotationDraft {
+  target: AnnotationTarget;
+  timecodeSec?: number;
+  timecodeLabel?: string;
+  decisionChoice?: DecisionChoice;
+}
 
 export function CanvasReviewPanel({
   workspaceId,
@@ -64,10 +73,16 @@ export function CanvasReviewPanel({
   const [mode, setMode] = useState<CanvasMode>("annotate");
   const [viewportPreset, setViewportPreset] = useState<ViewportPreset>("desktop");
   const [compactTab, setCompactTab] = useState<"preview" | "annotations">("preview");
-  const [pendingTarget, setPendingTarget] = useState<AnnotationTarget | null>(null);
+  const [pendingDraft, setPendingDraft] = useState<PendingAnnotationDraft | null>(null);
   const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
-  const [scrollToSignal, setScrollToSignal] = useState<{ annotationId: string; nonce: number } | null>(null);
+  const [scrollToSignal, setScrollToSignal] = useState<{
+    annotationId: string;
+    timecodeSec?: number;
+    nonce: number;
+  } | null>(null);
   const [clearDraftNonce, setClearDraftNonce] = useState(0);
+  const [pinTimecodeNonce, setPinTimecodeNonce] = useState(0);
+  const [frameHasMedia, setFrameHasMedia] = useState(false);
   const [actionError, setActionError] = useState("");
   const previousLatestRef = useRef<number | null>(null);
 
@@ -78,7 +93,9 @@ export function CanvasReviewPanel({
       setSelectedCardId(params.cardId);
       setSelectedVersion(params.version ?? null);
       setSelectedAnnotationId(null);
-      setPendingTarget(null);
+      setPendingDraft(null);
+      setScrollToSignal(null);
+      setPinTimecodeNonce(0);
       setActionError("");
     }
   }, [params.cardId, params.version, revision]);
@@ -151,18 +168,22 @@ export function CanvasReviewPanel({
   }, [card?.cardId, card?.title, card?.latestVersion, setTitle]);
 
   const addMutation = useMutation({
-    mutationFn: (comment: string) => {
-      if (!pendingTarget || !card) throw new Error("未选择标注目标。");
+    mutationFn: (submission: AnnotationDraftSubmission) => {
+      if (!pendingDraft || !card) throw new Error("未选择标注目标。");
       return addAnnotation({
         workspaceId,
         cardId: card.cardId,
         version: card.activeVersion,
-        comment,
-        target: pendingTarget,
+        comment: submission.comment,
+        target: pendingDraft.target,
+        ...(submission.timecodeSec !== undefined ? { timecodeSec: submission.timecodeSec } : {}),
+        ...(submission.timecodeLabel ? { timecodeLabel: submission.timecodeLabel } : {}),
+        ...(submission.tag ? { tag: submission.tag } : {}),
+        ...(submission.decisionChoice ? { decisionChoice: submission.decisionChoice } : {}),
       });
     },
     onSuccess: (res) => {
-      setPendingTarget(null);
+      setPendingDraft(null);
       setClearDraftNonce((n) => n + 1);
       setSelectedAnnotationId(res.annotation.id);
       setActionError("");
@@ -208,13 +229,32 @@ export function CanvasReviewPanel({
     (annotationId: string) => {
       setSelectedAnnotationId(annotationId);
       if (layout.compact) setCompactTab("preview");
-      setScrollToSignal((prev) => ({ annotationId, nonce: (prev?.nonce ?? 0) + 1 }));
+      const matched = card?.annotations.find((ann) => ann.id === annotationId);
+      setScrollToSignal((prev) => ({
+        annotationId,
+        ...(matched?.timecodeSec !== undefined ? { timecodeSec: matched.timecodeSec } : {}),
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
     },
-    [layout.compact],
+    [card?.annotations, layout.compact],
   );
 
+  const handleSelectTarget = useCallback((target: AnnotationTarget, meta?: CanvasSelectionMeta) => {
+    setPendingDraft({
+      target,
+      ...(meta?.timecodeSec !== undefined ? { timecodeSec: meta.timecodeSec } : {}),
+      ...(meta?.timecodeLabel ? { timecodeLabel: meta.timecodeLabel } : {}),
+      ...(meta?.decisionChoice ? { decisionChoice: meta.decisionChoice } : {}),
+    });
+    setActionError("");
+  }, []);
+
+  const handleMediaStateChange = useCallback((state: { hasMedia: boolean; mediaCount: number }) => {
+    setFrameHasMedia(state.hasMedia);
+  }, []);
+
   const handleCancelDraft = () => {
-    setPendingTarget(null);
+    setPendingDraft(null);
     setActionError("");
     setClearDraftNonce((n) => n + 1);
   };
@@ -233,6 +273,7 @@ export function CanvasReviewPanel({
     paramsAgentId: params.agentId,
   });
   const htmlFrameReady = isHtmlFrameSupported(HtmlFrame);
+  const showPinTimecode = htmlFrameReady && Boolean(card) && (frameHasMedia || hasHtmlMediaElements(card!.html));
 
   if (listQuery.isLoading) {
     return (
@@ -332,7 +373,9 @@ export function CanvasReviewPanel({
                       setSelectedCardId(summary.cardId);
                       setSelectedVersion(null);
                       setSelectedAnnotationId(null);
-                      setPendingTarget(null);
+                      setPendingDraft(null);
+                      setScrollToSignal(null);
+                      setPinTimecodeNonce(0);
                       setActionError("");
                     }}
                     style={{
@@ -381,7 +424,9 @@ export function CanvasReviewPanel({
               compact={layout.compact}
               onChange={(ver) => {
                 setSelectedVersion(ver);
-                setPendingTarget(null);
+                setPendingDraft(null);
+                setScrollToSignal(null);
+                setPinTimecodeNonce(0);
               }}
             />
           ) : null}
@@ -407,6 +452,28 @@ export function CanvasReviewPanel({
                   theme={theme}
                   onChange={setViewportPreset}
                 />
+              ) : null}
+              {showPinTimecode ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="打点当前时间码"
+                  onPress={() => setPinTimecodeNonce((n) => n + 1)}
+                  style={{
+                    minHeight: 28,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.surface2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                    ⏱ 打点当前时间码
+                  </Text>
+                </Pressable>
               ) : null}
             </>
           ) : (
@@ -476,15 +543,38 @@ export function CanvasReviewPanel({
 
         {layout.compact && compactTab === "preview" ? (
           htmlFrameReady ? (
-            <ModeSegmentedControl
-              mode={mode}
-              theme={theme}
-              compact={true}
-              onChange={(next) => {
-                setMode(next);
-                if (next === "interact") handleCancelDraft();
-              }}
-            />
+            <View style={{ gap: 6 }}>
+              <ModeSegmentedControl
+                mode={mode}
+                theme={theme}
+                compact={true}
+                onChange={(next) => {
+                  setMode(next);
+                  if (next === "interact") handleCancelDraft();
+                }}
+              />
+              {showPinTimecode ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="打点当前时间码"
+                  onPress={() => setPinTimecodeNonce((n) => n + 1)}
+                  style={{
+                    minHeight: 40,
+                    paddingHorizontal: 12,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.surface2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                    ⏱ 打点当前时间码
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           ) : (
             <View style={{ alignSelf: "flex-start" }}>
               <FallbackPreviewBadge theme={theme} />
@@ -535,38 +625,40 @@ export function CanvasReviewPanel({
                 theme={theme}
                 badges={badges}
                 selectedAnnotationId={selectedAnnotationId}
-                draftRect={pendingTarget?.rect ?? null}
+                draftRect={pendingDraft?.target.rect ?? null}
                 viewportWidth={null}
                 openCount={counts.open}
                 resolvedCount={counts.resolved}
                 scrollToSignal={scrollToSignal}
                 clearDraftNonce={clearDraftNonce}
+                pinTimecodeNonce={pinTimecodeNonce}
                 minHeight={260}
                 maxHeight={760}
-                onSelectTarget={(target) => {
-                  setPendingTarget(target);
-                  setActionError("");
-                }}
+                onSelectTarget={handleSelectTarget}
                 onBadgeClick={handleSelectAnnotation}
+                onMediaStateChange={handleMediaStateChange}
               />
-              {pendingTarget ? (
+              {pendingDraft ? (
                 <AnnotationComposer
-                  target={pendingTarget}
+                  target={pendingDraft.target}
                   nextNumber={nextAnnotationDraftNumber(card.annotations)}
                   theme={theme}
                   compact={true}
                   submitting={addMutation.isPending}
+                  timecodeSec={pendingDraft.timecodeSec}
+                  timecodeLabel={pendingDraft.timecodeLabel}
+                  decisionChoice={pendingDraft.decisionChoice}
                   error={actionError}
                   onCancel={handleCancelDraft}
-                  onSubmit={async (comment) => {
-                    await addMutation.mutateAsync(comment);
+                  onSubmit={async (submission) => {
+                    await addMutation.mutateAsync(submission);
                   }}
                 />
               ) : null}
             </View>
 
             <View style={{ display: compactTab === "annotations" ? "flex" : "none", gap: 8 }}>
-              {actionError && !pendingTarget ? (
+              {actionError && !pendingDraft ? (
                 <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{actionError}</Text>
               ) : null}
               <ReviewAnnotationQueue
@@ -661,32 +753,34 @@ export function CanvasReviewPanel({
               theme={theme}
               badges={badges}
               selectedAnnotationId={selectedAnnotationId}
-              draftRect={pendingTarget?.rect ?? null}
+              draftRect={pendingDraft?.target.rect ?? null}
               viewportWidth={viewportPresetWidth(viewportPreset)}
               openCount={counts.open}
               resolvedCount={counts.resolved}
               scrollToSignal={scrollToSignal}
               clearDraftNonce={clearDraftNonce}
+              pinTimecodeNonce={pinTimecodeNonce}
               minHeight={360}
               maxHeight={1100}
-              onSelectTarget={(target) => {
-                setPendingTarget(target);
-                setActionError("");
-              }}
+              onSelectTarget={handleSelectTarget}
               onBadgeClick={handleSelectAnnotation}
+              onMediaStateChange={handleMediaStateChange}
             />
 
-            {pendingTarget ? (
+            {pendingDraft ? (
               <AnnotationComposer
-                target={pendingTarget}
+                target={pendingDraft.target}
                 nextNumber={nextAnnotationDraftNumber(card.annotations)}
                 theme={theme}
                 compact={false}
                 submitting={addMutation.isPending}
+                timecodeSec={pendingDraft.timecodeSec}
+                timecodeLabel={pendingDraft.timecodeLabel}
+                decisionChoice={pendingDraft.decisionChoice}
                 error={actionError}
                 onCancel={handleCancelDraft}
-                onSubmit={async (comment) => {
-                  await addMutation.mutateAsync(comment);
+                onSubmit={async (submission) => {
+                  await addMutation.mutateAsync(submission);
                 }}
               />
             ) : null}
@@ -709,7 +803,7 @@ export function CanvasReviewPanel({
               contentContainerStyle={{ padding: 12, gap: 10 }}
               keyboardShouldPersistTaps="handled"
             >
-              {actionError && !pendingTarget ? (
+              {actionError && !pendingDraft ? (
                 <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{actionError}</Text>
               ) : null}
               <ReviewAnnotationQueue

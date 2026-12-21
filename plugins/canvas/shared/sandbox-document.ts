@@ -301,6 +301,29 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
   body[data-mode="annotate"] #paseo-canvas-shadow-host {
     cursor: crosshair;
   }
+  .pc-media-pin-float {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    z-index: 32;
+    pointer-events: auto;
+    display: none;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--paseo-border);
+    background: var(--paseo-accent);
+    color: var(--paseo-accent-foreground);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 16px;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  }
+  .pc-media-pin-float:hover {
+    filter: brightness(1.06);
+  }
 </style>
 </head>
 <body data-mode="${input.mode}">
@@ -312,6 +335,7 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
         <div id="pc-hover" class="pc-hover-box"><span id="pc-hover-pill" class="pc-pill"></span></div>
         <div id="pc-draft" class="pc-draft-box"></div>
         <div id="pc-marquee" class="pc-marquee-box"><span id="pc-marquee-pill" class="pc-pill"></span></div>
+        <button id="pc-media-pin" type="button" class="pc-media-pin-float">📌 打点当前时间码</button>
         <div id="pc-badges"></div>
       </div>
     </div>
@@ -332,6 +356,8 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
   var marqueePill = document.getElementById("pc-marquee-pill");
   var badgesRoot = document.getElementById("pc-badges");
   var boxLayer = document.getElementById("paseo-canvas-box-layer");
+  var mediaPinFloat = document.getElementById("pc-media-pin");
+  var activeMediaEl = null;
 
   function postToHost(payload) {
     try {
@@ -899,6 +925,250 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
     draftEl.style.display = "block";
   }
 
+  function formatMediaTimecode(seconds) {
+    var safe = (typeof seconds === "number" && Number.isFinite(seconds) && seconds > 0) ? seconds : 0;
+    var tenthsTotal = Math.round(safe * 10);
+    var tenths = tenthsTotal % 10;
+    var wholeSeconds = Math.floor(tenthsTotal / 10);
+    var secs = wholeSeconds % 60;
+    var totalMinutes = Math.floor(wholeSeconds / 60);
+    var mins = totalMinutes % 60;
+    var hours = Math.floor(totalMinutes / 60);
+    var pad2 = function (n) { return n < 10 ? "0" + n : String(n); };
+    if (hours > 0) {
+      return pad2(hours) + ":" + pad2(mins) + ":" + pad2(secs) + "." + tenths;
+    }
+    return pad2(mins) + ":" + pad2(secs) + "." + tenths;
+  }
+
+  function isMediaElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var tag = (el.tagName || "").toLowerCase();
+    return tag === "video" || tag === "audio";
+  }
+
+  function listMediaElements() {
+    return Array.prototype.slice.call(stageContainer.querySelectorAll("video, audio"));
+  }
+
+  function isElementVisible(el) {
+    var cur = el;
+    while (cur && cur !== stageContainer && cur !== shadowRoot) {
+      if (cur.nodeType === 1) {
+        if (cur.hidden) return false;
+        if (cur.style && cur.style.display === "none") return false;
+        if (typeof window.getComputedStyle === "function") {
+          try {
+            var cs = window.getComputedStyle(cur);
+            if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+          } catch (e) {}
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return true;
+  }
+
+  function findActiveMedia(preferredId) {
+    if (preferredId) {
+      var byId = shadowRoot.getElementById(preferredId);
+      if (byId && stageContainer.contains(byId) && isMediaElement(byId)) return byId;
+    }
+    var list = listMediaElements();
+    var visibleList = list.filter(isElementVisible);
+    var pool = visibleList.length > 0 ? visibleList : list;
+    if (activeMediaEl && stageContainer.contains(activeMediaEl) && isMediaElement(activeMediaEl)) {
+      if (visibleList.length === 0 || isElementVisible(activeMediaEl)) {
+        return activeMediaEl;
+      }
+    }
+    for (var i = 0; i < pool.length; i += 1) {
+      if (!pool[i].paused) return pool[i];
+    }
+    return pool.length > 0 ? pool[0] : null;
+  }
+
+  function syncMediaPinOverlay() {
+    var mediaList = listMediaElements();
+    var hasInlinePinBtn = Boolean(stageContainer.querySelector("[data-canvas-pin-timecode]"));
+    if (mediaPinFloat) {
+      mediaPinFloat.style.display = mediaList.length > 0 && !hasInlinePinBtn ? "inline-flex" : "none";
+    }
+    return mediaList.length;
+  }
+
+  function pinMediaTimecode(explicitMedia) {
+    var media = explicitMedia || findActiveMedia(null);
+    if (!media) {
+      postToHost({
+        type: "canvas:error",
+        message: "当前画布中未检测到可打点的视频或音频元素。"
+      });
+      return;
+    }
+    activeMediaEl = media;
+    var rawTime = (typeof media.currentTime === "number" && Number.isFinite(media.currentTime) && media.currentTime >= 0)
+      ? media.currentTime
+      : 0;
+    var timecodeSec = Math.round(rawTime * 10) / 10;
+    var timecodeLabel = formatMediaTimecode(timecodeSec);
+    if (typeof media.pause === "function") {
+      try { media.pause(); } catch (e) {}
+    }
+    var target = buildTargetFromElement(media);
+    if (!target) return;
+    state.draftRect = target.rect;
+    showDraft(target.rect);
+    hideHover();
+    postToHost({
+      type: "canvas:select",
+      target: target,
+      timecodeSec: timecodeSec,
+      timecodeLabel: timecodeLabel
+    });
+  }
+
+  function findPinButtonAncestor(el) {
+    var cur = el;
+    while (cur && cur !== stageContainer && cur !== shadowRoot) {
+      if (cur.nodeType === 1 && cur.hasAttribute("data-canvas-pin-timecode")) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function resolveMediaForPinButton(pinBtn) {
+    if (!pinBtn) return findActiveMedia(null);
+    var forId = safeTrim(pinBtn.getAttribute("data-canvas-media-for") || "", 120);
+    if (forId) {
+      var found = findActiveMedia(forId);
+      if (found) return found;
+    }
+    var cur = pinBtn.parentElement;
+    while (cur && cur !== stageContainer && cur !== shadowRoot) {
+      var scopedMedia = cur.querySelector("video, audio");
+      if (scopedMedia) return scopedMedia;
+      cur = cur.parentElement;
+    }
+    return findActiveMedia(null);
+  }
+
+  function findDecisionAncestor(el) {
+    var cur = el;
+    var matched = null;
+    var matchedId = "";
+    while (cur && cur !== stageContainer && cur !== shadowRoot) {
+      if (cur.nodeType === 1 && cur.hasAttribute("data-canvas-decision-option")) {
+        var optId = safeTrim(cur.getAttribute("data-canvas-decision-option") || "", 120);
+        if (optId) {
+          if (!matched) {
+            matched = cur;
+            matchedId = optId;
+          } else if (optId === matchedId) {
+            matched = cur;
+          } else {
+            break;
+          }
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return matched;
+  }
+
+  function buildDecisionChoice(decisionEl) {
+    if (!decisionEl) return null;
+    var optionId = safeTrim(decisionEl.getAttribute("data-canvas-decision-option") || "", 120);
+    if (!optionId) return null;
+    var optionLabel = safeTrim(
+      decisionEl.getAttribute("data-canvas-label") ||
+      decisionEl.getAttribute("data-canvas-decision-label") ||
+      decisionEl.textContent ||
+      optionId,
+      200
+    ) || optionId;
+    return {
+      optionId: optionId,
+      optionLabel: optionLabel
+    };
+  }
+
+  function highlightDecisionSelection(optionId) {
+    var nodes = stageContainer.querySelectorAll("[data-canvas-decision-option]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      var node = nodes[i];
+      if (safeTrim(node.getAttribute("data-canvas-decision-option") || "", 120) === optionId) {
+        node.setAttribute("data-canvas-decision-selected", "true");
+      } else {
+        node.removeAttribute("data-canvas-decision-selected");
+      }
+    }
+  }
+
+  function clearDecisionSelection() {
+    var nodes = stageContainer.querySelectorAll("[data-canvas-decision-selected]");
+    for (var i = 0; i < nodes.length; i += 1) {
+      nodes[i].removeAttribute("data-canvas-decision-selected");
+    }
+  }
+
+  function hasInteractiveControlBetween(hit, decisionEl) {
+    var cur = hit;
+    while (cur && cur !== stageContainer && cur !== shadowRoot) {
+      if (cur.nodeType === 1) {
+        var tag = (cur.tagName || "").toLowerCase();
+        if (
+          tag === "video" ||
+          tag === "audio" ||
+          tag === "input" ||
+          tag === "textarea" ||
+          tag === "select"
+        ) {
+          return true;
+        }
+        if (cur === decisionEl) break;
+        if (tag === "a" || tag === "summary" || tag === "label") {
+          return true;
+        }
+        if (tag === "button" && !cur.hasAttribute("data-canvas-decision-option")) {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function seekMediaForAnnotation(annotationId, timecodeSec) {
+    if (typeof timecodeSec !== "number" || !Number.isFinite(timecodeSec) || timecodeSec < 0) return;
+    var media = null;
+    var list = Array.isArray(state.annotations) ? state.annotations : [];
+    for (var i = 0; i < list.length; i += 1) {
+      if (list[i].id !== annotationId) continue;
+      var targetEl = null;
+      if (list[i].semanticId) {
+        targetEl = findSemanticElement(String(list[i].semanticId));
+      }
+      if (!targetEl && list[i].selector) {
+        try { targetEl = stageContainer.querySelector(list[i].selector); } catch (e) {}
+      }
+      if (targetEl) {
+        if (isMediaElement(targetEl)) media = targetEl;
+        else media = targetEl.querySelector("video, audio");
+      }
+      break;
+    }
+    if (!media) media = findActiveMedia(null);
+    if (!media) return;
+    activeMediaEl = media;
+    try {
+      media.currentTime = timecodeSec;
+      if (typeof media.pause === "function") media.pause();
+    } catch (e) {}
+  }
+
   function findSemanticElement(semanticId) {
     var nodes = stageContainer.querySelectorAll("[data-canvas-id]");
     for (var i = 0; i < nodes.length; i += 1) {
@@ -953,7 +1223,11 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
       if (state.selectedAnnotationId === item.id) {
         badge.setAttribute("data-selected", "true");
       }
-      badge.title = "#" + item.number + " " + (item.label || "");
+      var titleParts = ["#" + item.number];
+      if (item.timecodeLabel) titleParts.push("[" + item.timecodeLabel + "]");
+      if (item.tag) titleParts.push("[" + item.tag + "]");
+      if (item.label) titleParts.push(item.label);
+      badge.title = titleParts.join(" ");
       badge.textContent = item.status === "resolved" ? "✓" + item.number : String(item.number);
       var rawX = rect.x + (rect.width > 0 ? rect.width : 0);
       var bx = Math.min(Math.max(clamp, rawX), Math.max(clamp, vpWidth - clamp));
@@ -1010,17 +1284,78 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
     hideHover();
   });
 
+  ["play", "pause", "seeking", "timeupdate", "focusin"].forEach(function (evName) {
+    shadowRoot.addEventListener(evName, function (ev) {
+      var hit = resolveHitElement(ev);
+      if (hit && isMediaElement(hit)) {
+        activeMediaEl = hit;
+      }
+    }, true);
+  });
+
+  if (mediaPinFloat) {
+    mediaPinFloat.addEventListener("click", function (ev) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      pinMediaTimecode(null);
+    });
+  }
+
   shadowRoot.addEventListener("click", function (ev) {
+    var hit = resolveHitElement(ev);
+    if (hit && isMediaElement(hit)) {
+      activeMediaEl = hit;
+    }
+
+    var pinBtn = findPinButtonAncestor(hit);
+    if (pinBtn) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      pinMediaTimecode(resolveMediaForPinButton(pinBtn));
+      return;
+    }
+
+    if (state.mode === "interact") {
+      if (hit) {
+        var decisionEl = findDecisionAncestor(hit);
+        if (decisionEl && !hasInteractiveControlBetween(hit, decisionEl)) {
+          var choice = buildDecisionChoice(decisionEl);
+          var decisionTarget = buildTargetFromElement(decisionEl);
+          if (choice && decisionTarget) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            highlightDecisionSelection(choice.optionId);
+            state.draftRect = decisionTarget.rect;
+            showDraft(decisionTarget.rect);
+            postToHost({
+              type: "canvas:decision-select",
+              target: decisionTarget,
+              decisionChoice: choice
+            });
+          }
+        }
+      }
+      return;
+    }
+
     if (state.mode !== "annotate") return;
     ev.preventDefault();
     ev.stopPropagation();
-    var hit = resolveHitElement(ev);
     var target = buildTargetFromElement(hit);
     if (!target) return;
+    var annotateDecisionEl = findDecisionAncestor(hit);
+    var annotateChoice = buildDecisionChoice(annotateDecisionEl);
+    if (annotateChoice) {
+      highlightDecisionSelection(annotateChoice.optionId);
+    }
     state.draftRect = target.rect;
     showDraft(target.rect);
     hideHover();
-    postToHost({ type: "canvas:select", target: target });
+    var selectPayload = { type: "canvas:select", target: target };
+    if (annotateChoice) {
+      selectPayload.decisionChoice = annotateChoice;
+    }
+    postToHost(selectPayload);
   }, true);
 
   var dragStart = null;
@@ -1156,13 +1491,19 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
     } else if (msg.type === "canvas:scroll-to" && typeof msg.annotationId === "string") {
       state.selectedAnnotationId = msg.annotationId;
       renderBadges();
+      if (typeof msg.timecodeSec === "number") {
+        seekMediaForAnnotation(msg.annotationId, msg.timecodeSec);
+      }
       var badge = findBadgeNode(msg.annotationId);
       if (badge && typeof badge.scrollIntoView === "function") {
         badge.scrollIntoView({ behavior: "smooth", block: "center" });
       }
+    } else if (msg.type === "canvas:pin-timecode") {
+      pinMediaTimecode(null);
     } else if (msg.type === "canvas:clear-draft") {
       state.draftRect = null;
       showDraft(null);
+      clearDecisionSelection();
     }
   });
 
@@ -1178,8 +1519,12 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
   }
 
   mountAgentHtml(state.html);
+  var mountedMediaCount = syncMediaPinOverlay();
   syncUi();
   postToHost({ type: "canvas:ready" });
+  if (mountedMediaCount > 0) {
+    postToHost({ type: "canvas:media-state", hasMedia: true, mediaCount: mountedMediaCount });
+  }
 })();
 </script>
 </body>

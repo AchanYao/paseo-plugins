@@ -86,7 +86,7 @@ function CanvasSettingsForm({
         <SettingsCard>
           <SettingsSwitch
             label="启用对话内 Agent 画布工具"
-            hint="默认开启。普通交互式对话自动获得 canvas_create / read / patch / get_annotations 工具；后台会话与 Folio 流程阶段会话永远不会注入。保存后对新开或重开的会话生效。"
+            hint="默认开启。普通交互式对话自动获得 canvas_create / create_review / read / patch / get_annotations 工具；后台会话与 Folio 流程阶段会话永远不会注入。保存后对新开或重开的会话生效。"
             value={draft.enableAgentTools}
             onValueChange={(enableAgentTools: boolean) =>
               setDraft((current) => ({ ...current, enableAgentTools }))

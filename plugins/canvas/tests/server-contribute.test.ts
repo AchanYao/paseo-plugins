@@ -79,6 +79,7 @@ describe("index.server.ts plugin registration, RPCs, subscriptions, and settings
     const attachedTools = opened!.tools as Array<{ name: string; execute: (i: unknown, c: unknown) => Promise<unknown> }>;
     expect(attachedTools.map((t) => t.name)).toEqual([
       "canvas_create",
+      "canvas_create_review",
       "canvas_read",
       "canvas_patch",
       "canvas_get_annotations",

@@ -131,6 +131,22 @@ export function viewportPresetLabel(preset: ViewportPreset): string {
   }
 }
 
+export function formatTimecode(seconds: number): string {
+  const safe = Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+  const tenthsTotal = Math.round(safe * 10);
+  const tenths = tenthsTotal % 10;
+  const wholeSeconds = Math.floor(tenthsTotal / 10);
+  const secs = wholeSeconds % 60;
+  const totalMinutes = Math.floor(wholeSeconds / 60);
+  const mins = totalMinutes % 60;
+  const hours = Math.floor(totalMinutes / 60);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  if (hours > 0) {
+    return `${pad2(hours)}:${pad2(mins)}:${pad2(secs)}.${tenths}`;
+  }
+  return `${pad2(mins)}:${pad2(secs)}.${tenths}`;
+}
+
 export function formatAnnotationsPrompt(input: {
   cardId: string;
   title: string;
@@ -158,6 +174,19 @@ export function formatAnnotationsPrompt(input: {
     const { target } = item;
     const rectStr = `${Math.round(target.rect.x)},${Math.round(target.rect.y)} ${Math.round(target.rect.width)}×${Math.round(target.rect.height)}`;
     const details: string[] = [];
+    const effectiveTimecode =
+      item.timecodeLabel ?? (item.timecodeSec !== undefined ? formatTimecode(item.timecodeSec) : undefined);
+    if (effectiveTimecode) {
+      details.push(
+        item.timecodeSec !== undefined
+          ? `时间码=${effectiveTimecode} (${item.timecodeSec}s)`
+          : `时间码=${effectiveTimecode}`,
+      );
+    }
+    if (item.tag) details.push(`标签="${item.tag}"`);
+    if (item.decisionChoice) {
+      details.push(`决策选择="${item.decisionChoice.optionLabel}" (${item.decisionChoice.optionId})`);
+    }
     if (target.semanticId) details.push(`data-canvas-id="${target.semanticId}"`);
     if (target.semanticRole) details.push(`role="${target.semanticRole}"`);
     if (target.semanticMeta && Object.keys(target.semanticMeta).length > 0) {
@@ -167,9 +196,14 @@ export function formatAnnotationsPrompt(input: {
     if (target.textExcerpt) details.push(`文本="${target.textExcerpt}"`);
     details.push(`区域=(${rectStr})`);
 
+    const headerExtras: string[] = [];
+    if (effectiveTimecode) headerExtras.push(`时间码 ${effectiveTimecode}`);
+    if (item.tag) headerExtras.push(`标签：${item.tag}`);
+    if (item.decisionChoice) headerExtras.push(`决策：${item.decisionChoice.optionLabel}`);
+    const extraTag = headerExtras.length > 0 ? ` · ${headerExtras.join(" · ")}` : "";
     const statusTag = item.status === "resolved" ? `，已在 v${item.resolvedInVersion ?? item.version} 处理` : "";
     lines.push(
-      `#${item.number} [${item.id}] (${targetKindLongLabel(target.kind)} · ${target.label}${statusTag})：${item.comment}`,
+      `#${item.number} [${item.id}] (${targetKindLongLabel(target.kind)} · ${target.label}${extraTag}${statusTag})：${item.comment}`,
     );
     lines.push(`  定位信息：${details.join(" | ")}`);
   }
@@ -193,10 +227,23 @@ export function buildCanvasAttachmentItem(input: {
   const openList = input.annotations.filter((item) => item.status === "open");
   const count = openList.length;
   const first = openList[0];
-  const subtitle = first
-    ? `#${first.number} ${first.target.label}：${first.comment.slice(0, 60)}`
-    : `共 ${input.annotations.length} 条批注`;
-  const idSuffix = openList.map((item) => `${item.id}:${item.updatedAt}`).join("|");
+  let subtitle = `共 ${input.annotations.length} 条批注`;
+  if (first) {
+    const prefixes: string[] = [];
+    const tc =
+      first.timecodeLabel ?? (first.timecodeSec !== undefined ? formatTimecode(first.timecodeSec) : undefined);
+    if (tc) prefixes.push(`[${tc}]`);
+    if (first.tag) prefixes.push(`[${first.tag}]`);
+    if (first.decisionChoice) prefixes.push(`[决策:${first.decisionChoice.optionLabel}]`);
+    const metaPrefix = prefixes.length > 0 ? `${prefixes.join(" ")} ` : "";
+    subtitle = `#${first.number} ${metaPrefix}${first.target.label}：${first.comment.slice(0, 60)}`;
+  }
+  const idSuffix = openList
+    .map(
+      (item) =>
+        `${item.id}:${item.updatedAt}:${item.tag ?? ""}:${item.timecodeLabel ?? ""}:${item.decisionChoice?.optionId ?? ""}`,
+    )
+    .join("|");
   const digest = simpleStableHash(`${input.cardId}:v${input.version}:${idSuffix}`);
 
   return {

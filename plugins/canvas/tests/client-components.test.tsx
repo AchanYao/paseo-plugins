@@ -184,6 +184,8 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useWorkspaceLayout: () => ({ open: vi.fn() }),
 }));
 
+import { AnnotationComposer } from "../client/annotation-composer.js";
+import { InlineAnnotationList } from "../client/annotation-list.js";
 import { CanvasStage } from "../client/canvas-stage.js";
 import { FeedbackBar } from "../client/feedback-bar.js";
 import { CanvasReviewPanel } from "../client/review-panel.js";
@@ -534,5 +536,290 @@ describe("Client React component regressions", () => {
     await flushMicrotasks();
 
     expect(container.textContent).toContain("已保存。当前有效存储路径：/Users/demo/.paseo/canvas-data");
+  });
+
+  it("AnnotationComposer supports 1-click quick tags, timecode pills, and decision confirmations with zero typing", async () => {
+    const onSubmit = vi.fn();
+    await act(async () => {
+      root.render(
+        <AnnotationComposer
+          target={OPEN_ANN.target}
+          nextNumber={2}
+          theme={THEME}
+          compact={false}
+          submitting={false}
+          timecodeSec={14.2}
+          timecodeLabel="00:14.2"
+          onCancel={vi.fn()}
+          onSubmit={onSubmit}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain("⏱ 00:14.2");
+    expect(container.textContent).toContain("节奏偏慢");
+
+    const addBtn = container.querySelector('button[aria-label="添加批注"]') as unknown as HappyHtmlElement & {
+      disabled: boolean;
+    };
+    expect(addBtn.disabled).toBe(true);
+
+    // Tapping a quick-tag chip enables submit with zero typing
+    const tagBtn = container.querySelector('button[aria-label="快捷标签：节奏偏慢"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      tagBtn.click();
+    });
+    expect(addBtn.disabled).toBe(false);
+
+    await act(async () => {
+      addBtn.click();
+    });
+    expect(onSubmit).toHaveBeenCalledWith({
+      comment: "[00:14.2] 节奏偏慢",
+      tag: "节奏偏慢",
+      timecodeSec: 14.2,
+      timecodeLabel: "00:14.2",
+    });
+
+    // Decision choice mode renders confirmation CTA enabled immediately
+    const onDecisionSubmit = vi.fn();
+    await act(async () => {
+      root.render(
+        <AnnotationComposer
+          target={OPEN_ANN.target}
+          nextNumber={3}
+          theme={THEME}
+          compact={false}
+          submitting={false}
+          decisionChoice={{ optionId: "opt_a", optionLabel: "方案 A：轻量化重构" }}
+          onCancel={vi.fn()}
+          onSubmit={onDecisionSubmit}
+        />,
+      );
+    });
+    expect(container.textContent).toContain("✓ 决策：方案 A：轻量化重构");
+    const confirmBtn = container.querySelector('button[aria-label="确认选择"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      confirmBtn.click();
+    });
+    expect(onDecisionSubmit).toHaveBeenCalledWith({
+      comment: "选择方案：方案 A：轻量化重构",
+      decisionChoice: { optionId: "opt_a", optionLabel: "方案 A：轻量化重构" },
+    });
+  });
+
+  it("InlineAnnotationList renders timecode, tag, and decisionChoice badges cleanly", async () => {
+    const richAnn: CanvasAnnotation = {
+      ...OPEN_ANN,
+      id: "ann_rich",
+      timecodeSec: 22.5,
+      timecodeLabel: "00:22.5",
+      tag: "构图/裁剪",
+      decisionChoice: { optionId: "opt_b", optionLabel: "方案 B" },
+    };
+
+    await act(async () => {
+      root.render(
+        <InlineAnnotationList
+          annotations={[richAnn]}
+          selectedAnnotationId={null}
+          theme={THEME}
+          compact={false}
+          busy={false}
+          onSelect={vi.fn()}
+          onSaveEdit={vi.fn()}
+          onDelete={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain("⏱ 00:22.5");
+    expect(container.textContent).toContain("构图/裁剪");
+    expect(container.textContent).toContain("✓ 选择：方案 B");
+  });
+
+  it("CanvasReviewPanel shows timecode pin button for video cards and submits pinned timecode + quick tag via RPC", async () => {
+    const addRpcSpy = vi.fn(async (input: Record<string, unknown>) => ({
+      card: videoCard,
+      annotation: {
+        id: "ann_new",
+        number: 1,
+        version: 1,
+        status: "open",
+        comment: String(input.comment),
+        target: input.target,
+        timecodeSec: input.timecodeSec,
+        timecodeLabel: input.timecodeLabel,
+        tag: input.tag,
+        createdAt: "2026-12-22T00:00:00.000Z",
+        updatedAt: "2026-12-22T00:00:00.000Z",
+      },
+    }));
+    const videoCard: CanvasCardDetail = {
+      cardId: "crd_vid001",
+      workspaceId: "wks_1",
+      agentId: "agent_v",
+      title: "样片审阅",
+      sourceType: "html",
+      latestVersion: 1,
+      activeVersion: 1,
+      html: `<div data-canvas-id="media-1" data-canvas-label="样片 A"><video src="https://example.com/a.mp4" controls></video></div>`,
+      versions: [{ version: 1, summary: "v1", createdAt: "2026-12-22T00:00:00.000Z", byteLength: 100 }],
+      annotations: [],
+      createdAt: "2026-12-22T00:00:00.000Z",
+      updatedAt: "2026-12-22T00:00:00.000Z",
+    };
+
+    mockState.rpcHandlers.set("canvas.card.list", async () => ({
+      cards: [
+        {
+          cardId: videoCard.cardId,
+          workspaceId: "wks_1",
+          agentId: "agent_v",
+          title: videoCard.title,
+          sourceType: "html",
+          latestVersion: 1,
+          openAnnotationCount: 0,
+          resolvedAnnotationCount: 0,
+          createdAt: videoCard.createdAt,
+          updatedAt: videoCard.updatedAt,
+        },
+      ],
+    }));
+    mockState.rpcHandlers.set("canvas.card.get", async () => ({ found: true, card: videoCard }));
+    mockState.rpcHandlers.set("canvas.storage.info", async () => ({
+      baseDir: "/tmp/canvas-data",
+      resolvedWorkspaceDir: "/tmp/canvas-data/wks_1",
+      isCustom: false,
+    }));
+    mockState.rpcHandlers.set("canvas.annotation.add", addRpcSpy as never);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CanvasReviewPanel
+            context="workspace"
+            workspaceId="wks_1"
+            params={{ cardId: videoCard.cardId }}
+            revision={1}
+            tab={{ id: "tab-v", state: undefined, setState: vi.fn(), setModified: vi.fn(), setTitle: vi.fn() }}
+            theme={THEME}
+            host={{ id: "h1", label: "Mac" }}
+            layout={{ compact: false, platform: "web" }}
+            openScreen={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushMicrotasks();
+
+    await act(async () => {
+      mockState.lastOnMessage?.({ type: "canvas:ready" });
+      mockState.lastOnMessage?.({ type: "canvas:media-state", hasMedia: true, mediaCount: 1 });
+    });
+
+    const pinBtn = container.querySelector('button[aria-label="打点当前时间码"]') as unknown as HappyHtmlElement;
+    expect(pinBtn).not.toBeNull();
+    await act(async () => {
+      pinBtn.click();
+    });
+    expect(mockState.postedMessages.some((m) => (m as { type: string }).type === "canvas:pin-timecode")).toBe(true);
+
+    // Simulate iframe replying with pinned timecode selection
+    await act(async () => {
+      mockState.lastOnMessage?.({
+        type: "canvas:select",
+        target: {
+          kind: "semantic",
+          label: "样片 A",
+          semanticId: "media-1",
+          rect: { x: 0, y: 0, width: 300, height: 180 },
+        },
+        timecodeSec: 18.6,
+        timecodeLabel: "00:18.6",
+      });
+    });
+
+    expect(container.textContent).toContain("⏱ 00:18.6");
+    const tagBtn = container.querySelector('button[aria-label="快捷标签：文案调整"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      tagBtn.click();
+    });
+    const submitBtn = container.querySelector('button[aria-label="添加批注"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      submitBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(addRpcSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        cardId: videoCard.cardId,
+        timecodeSec: 18.6,
+        timecodeLabel: "00:18.6",
+        tag: "文案调整",
+        comment: "[00:18.6] 文案调整",
+      }),
+    );
+  });
+
+  it("CanvasStage does not replay stale pinTimecodeNonce on mount/remount and only fires on subsequent increments", async () => {
+    const emptyBadges: never[] = [];
+    // 1. Direct CanvasStage mount with an already-incremented pinTimecodeNonce must NOT replay canvas:pin-timecode
+    await act(async () => {
+      root.render(
+        <CanvasStage
+          cardId="crd_nomedia"
+          activeVersion={1}
+          totalVersions={1}
+          html="<div>plain v1 card</div>"
+          mode="interact"
+          theme={THEME}
+          badges={emptyBadges}
+          selectedAnnotationId={null}
+          draftRect={null}
+          viewportWidth={null}
+          openCount={0}
+          resolvedCount={0}
+          scrollToSignal={null}
+          clearDraftNonce={0}
+          pinTimecodeNonce={3}
+          onSelectTarget={vi.fn()}
+          onBadgeClick={vi.fn()}
+        />,
+      );
+    });
+    await act(async () => {
+      mockState.lastOnMessage?.({ type: "canvas:ready" });
+    });
+    expect(mockState.postedMessages.map((m) => (m as { type: string }).type)).toEqual(["canvas:sync"]);
+
+    // 2. Subsequent increment after mount DOES send canvas:pin-timecode
+    await act(async () => {
+      root.render(
+        <CanvasStage
+          cardId="crd_nomedia"
+          activeVersion={1}
+          totalVersions={1}
+          html="<div>plain v1 card</div>"
+          mode="interact"
+          theme={THEME}
+          badges={emptyBadges}
+          selectedAnnotationId={null}
+          draftRect={null}
+          viewportWidth={null}
+          openCount={0}
+          resolvedCount={0}
+          scrollToSignal={null}
+          clearDraftNonce={0}
+          pinTimecodeNonce={4}
+          onSelectTarget={vi.fn()}
+          onBadgeClick={vi.fn()}
+        />,
+      );
+    });
+    expect(mockState.postedMessages.map((m) => (m as { type: string }).type)).toEqual([
+      "canvas:sync",
+      "canvas:pin-timecode",
+    ]);
   });
 });
