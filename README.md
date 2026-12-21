@@ -55,3 +55,19 @@ A local checkout of `plugins/canvas` can be installed by directory path. The man
 When **启用对话内 Agent 画布工具** is enabled (default), ordinary interactive conversations receive `canvas_create`, `canvas_read`, `canvas_patch`, and `canvas_get_annotations` together with a concise usage prompt. Background sessions, non-interactive opens, and Folio workflow-stage sessions (`folio.task_id`, `folio.run_id`, `folio.stage_id`, `folio.spawn_nonce`) never receive these tools. Canvas versions and annotations are stored per workspace inside `${PASEO_HOME:-~/.paseo}/canvas-data/<workspaceKey>/` (or a validated custom absolute path in plugin settings) and never write into project Git worktrees.
 
 From `plugins/canvas`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the storage, patch, agent-tool, server-subscription, client-logic, and Shadow DOM runtime tests.
+
+## chat-card
+
+`plugins/chat-card` integrates the vendored `chat-card` engine into Paseo so any Agent conversation can be turned into crisp shareable PNG chat cards (`2×` / `3×`) and copied straight into the macOS system clipboard with 1 click.
+
+Install the plugin from this repository's subdirectory:
+
+```bash
+paseo plugin install git:AchanYao/paseo-plugins:plugins/chat-card
+```
+
+A local checkout of `plugins/chat-card` can be installed by directory path. The manifest has no build step and requires Paseo 0.21.3 or newer with plugins enabled.
+
+Open the **聊天长图** agent panel (or trigger **生成聊天长图** from the Command Center / `/chat-card` slash command) to pick all or recent conversation turns (`全部` / `近 6 轮` / `近 12 轮` or individual checkboxes), choose theme (`微信经典` / `纸感编辑` / `深墨极简`), layout (`手机长图` / `电脑宽屏`), scale (`2×` / `3×`), contact name, preset model avatar, and optional footer, preview rendered pages inline, and click **复制图片** (macOS `osascript` argv PNG clipboard) or **复制图片路径** (cross-platform fallback). Generated PNGs are stored inside a private cache directory (`os.tmpdir()/paseo-chat-card`) and automatically pruned to the latest 30 images.
+
+From `plugins/chat-card`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the vendored engine, timeline extraction, cache/security, clipboard, renderer, and React Native UI tests.

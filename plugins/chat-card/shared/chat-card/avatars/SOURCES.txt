@@ -1,0 +1,13 @@
+Square head crops for the chat avatar. These JPEG files are not under this repository's MIT license.
+
+Artist: ZipZipPipe (Bilibili UID 4168597)
+Index: https://github.com/saya-ch/model-muses
+
+The artist said the pictures may be reused and adapted with attribution, and not for commercial use. There is no formal license identifier. Do not sell these files or strip the credit.
+
+claude.jpg  原画/claude-ref.jpg
+gpt.jpg     原画/gpt-ref.jpg
+grok.jpg    原画/grok-ref.jpg
+gemini.jpg  原画/gemini-ref.jpg
+qwen.jpg    原画/qwen-ref.jpg
+kimi.jpg    原画/kimi-ref.jpg

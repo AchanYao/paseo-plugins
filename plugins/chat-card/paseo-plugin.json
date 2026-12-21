@@ -1,0 +1,8 @@
+{
+  "id": "chat-card",
+  "name": "Chat Card",
+  "description": "Turn any Paseo agent conversation into crisp shareable chat-card PNG images and copy them directly to the clipboard.",
+  "requirements": {
+    "paseo": ">=0.21.3"
+  }
+}
