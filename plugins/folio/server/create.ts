@@ -9,6 +9,7 @@ import type {
 } from "../shared/contract.js";
 import { defaultProjectForWorkspace } from "../shared/create.js";
 import { composeTaskDescription, sourceFromCreateInput } from "../shared/source.js";
+import { missingTemplateMessage } from "../shared/template-shortcuts.js";
 import { resolveFolioAccess } from "./access.js";
 import type { FetchLike } from "./probe.js";
 
@@ -332,7 +333,9 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
 
   let projectId = input.input.projectId?.trim() ?? "";
   let projectName = "";
-  if (!projectId) {
+  const requestedTemplateId = input.input.templateId?.trim() ?? "";
+  const shouldCheckTemplate = Boolean(input.input.verifyTemplateExists && requestedTemplateId);
+  if (!projectId || shouldCheckTemplate) {
     const meta = await fetchMetaFromSite({
       healthUrl: access.site.healthUrl,
       token: access.token,
@@ -341,12 +344,22 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
       signal: input.signal,
     });
     if (meta.state !== "ready") return { site: access.site, result: meta };
-    const project = defaultProjectForWorkspace(meta.projects, input.input.workspacePath ?? "");
-    if (!project) {
-      return { site: access.site, result: problem("invalid_input", "Folio 站点还没有项目，请先在 Folio 创建一个项目。") };
+    if (shouldCheckTemplate && !meta.templates.some((tpl) => tpl.id === requestedTemplateId)) {
+      return {
+        site: access.site,
+        result: problem("invalid_input", missingTemplateMessage(requestedTemplateId, input.input.shortcutLabel)),
+      };
     }
-    projectId = project.id;
-    projectName = project.name;
+    if (!projectId) {
+      const project = defaultProjectForWorkspace(meta.projects, input.input.workspacePath ?? "");
+      if (!project) {
+        return { site: access.site, result: problem("invalid_input", "Folio 站点还没有项目，请先在 Folio 创建一个项目。") };
+      }
+      projectId = project.id;
+      projectName = project.name;
+    } else {
+      projectName = meta.projects.find((project) => project.id === projectId)?.name ?? "";
+    }
   }
 
   const body: Record<string, unknown> = { projectId, title, autoStart };
@@ -374,7 +387,19 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
       canceled: timing.canceled,
     });
     if (call.kind !== "ok") {
-      return { site: access.site, result: classifyFailure(call, "create") as Exclude<FolioCreateTaskResult, { state: "created" }> };
+      const failure = classifyFailure(call, "create") as Exclude<FolioCreateTaskResult, { state: "created" }>;
+      if (
+        failure.state === "invalid_input" &&
+        requestedTemplateId &&
+        call.kind === "status" &&
+        /template|模板/i.test(`${call.code} ${call.message}`)
+      ) {
+        return {
+          site: access.site,
+          result: problem("invalid_input", missingTemplateMessage(requestedTemplateId, input.input.shortcutLabel)),
+        };
+      }
+      return { site: access.site, result: failure };
     }
     const parsed = parseCreatedTask(call.body, { title, projectId, projectName });
     if (!parsed) return { site: access.site, result: problem("unexpected", UNEXPECTED_CREATE) };

@@ -3,7 +3,7 @@ import { TextInput } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { folioSettings } from "../shared/contract.js";
-import { SITE_TOKEN_CLEARED, nextSavedToken } from "../shared/site-change.js";
+import { buildSiteSaveValues, SITE_TOKEN_CLEARED, nextSavedToken } from "../shared/site-change.js";
 import { validateSettingsDraft } from "../shared/url.js";
 
 export function SiteForm({
@@ -60,12 +60,12 @@ export function SiteForm({
       tokenEdited: typedToken !== null,
     });
     const saved = await settings.save(
-      {
+      buildSiteSaveValues({
         url: parsed.url,
         healthUrl: parsed.healthUrl,
         token: decision.token,
-        enableAgentTools: settings.values.enableAgentTools,
-      },
+        previous: settings.values,
+      }),
       settings.revision,
     );
     if (!saved) return;

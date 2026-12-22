@@ -7,14 +7,30 @@ import type {
   FolioStatus,
 } from "../shared/contract.js";
 import { startOutcome, taskCardData } from "../shared/create.js";
+import {
+  buildShortcutsSystemPrompt,
+  filterValidToolShortcuts,
+  missingTemplateMessage,
+  type FolioTemplateShortcut,
+} from "../shared/template-shortcuts.js";
 import { readHostIdentity } from "./host.js";
+import { appendTaskCard } from "./timeline.js";
 
 export const FOLIO_STAGE_LABELS = ["folio.task_id", "folio.run_id", "folio.stage_id", "folio.spawn_nonce"] as const;
+
+export type SessionOpenCapabilitiesLike = {
+  readonly tools?: boolean;
+  readonly disabledTools?: readonly string[];
+  readonly appendSystemPrompt?: boolean;
+  readonly mcpServers?: boolean;
+};
 
 export type SessionOpenLike = {
   purpose: string;
   background: boolean;
   labels: Readonly<Record<string, string>>;
+  capabilities?: SessionOpenCapabilitiesLike;
+  appendSystemPrompt?: readonly string[];
 };
 
 /** Folio stage agents, background agents, history sessions and non-interactive opens never get write tools. */
@@ -39,6 +55,45 @@ export async function toolsForSession(input: {
   return [...input.tools];
 }
 
+export type SessionOpenInjection = {
+  tools: AgentToolDefinition[];
+  systemPrompt: string | null;
+};
+
+export type SessionInjectionSettings = {
+  enabled: boolean;
+  shortcuts: readonly FolioTemplateShortcut[];
+};
+
+/** Prepares tools and a compact trigger prompt for eligible interactive opens with zero network I/O. */
+export async function sessionInjectionForOpen(input: {
+  request: SessionOpenLike;
+  readSettings: () => Promise<SessionInjectionSettings | null>;
+  deps: FolioToolDeps;
+  baseTools?: readonly AgentToolDefinition[];
+}): Promise<SessionOpenInjection | null> {
+  if (!shouldAttachFolioTools(input.request)) return null;
+  if (input.request.capabilities?.tools === false) return null;
+  const settings = await input.readSettings();
+  if (!settings || !settings.enabled) return null;
+
+  const disabled = new Set(input.request.capabilities?.disabledTools ?? []);
+  const baseTools = (input.baseTools ?? buildFolioTools(input.deps)).filter(
+    (tool) => !disabled.has(tool.name),
+  );
+  const validShortcuts = filterValidToolShortcuts(settings.shortcuts);
+  const mountedShortcuts = validShortcuts.filter((shortcut) => !disabled.has(shortcut.toolName));
+  const shortcutTools = mountedShortcuts.map((shortcut) => buildShortcutTool(shortcut, input.deps));
+  const tools = [...baseTools, ...shortcutTools];
+  const systemPrompt =
+    mountedShortcuts.length > 0 && input.request.capabilities?.appendSystemPrompt !== false
+      ? buildShortcutsSystemPrompt(mountedShortcuts)
+      : null;
+
+  if (tools.length === 0 && !systemPrompt) return null;
+  return { tools, systemPrompt };
+}
+
 const createTaskToolInput = z.object({
   title: z.string().min(1).max(160).describe("任务标题，1 到 160 字，用简洁的结果描述"),
   projectId: z.string().optional().describe("所属项目 id；不确定时先调用 folio_list_projects。省略则按当前工作区目录匹配，未命中用默认或第一个项目"),
@@ -53,7 +108,116 @@ const createTaskToolInput = z.object({
 export type FolioToolDeps = {
   loadMeta: (signal?: AbortSignal) => Promise<{ site: FolioStatus; meta: FolioCreateMetaResult }>;
   createTask: (input: FolioCreateTaskInput, signal?: AbortSignal) => Promise<{ site: FolioStatus; result: FolioCreateTaskResult }>;
+  appendTimelineCard?: (
+    context: { paseo: unknown; agentId: string },
+    item: Parameters<Parameters<typeof appendTaskCard>[0]>[0],
+  ) => Promise<unknown>;
 };
+
+const shortcutToolInput = z.object({
+  title: z.string().min(1).max(160).describe("任务标题，1 到 160 字，用简洁的结果描述"),
+  description: z.string().optional().describe("写给人类看的简洁说明：背景、目标、范围；不要贴大段代码或日志"),
+  acceptanceCriteria: z.string().optional().describe("可观察的验收标准，简洁分条"),
+  nextAction: z.string().optional().describe("立即下一步"),
+  priority: z.string().optional().describe("优先级文本，可为空"),
+  projectId: z.string().optional().describe("所属项目 id；省略则使用预设项目、按工作区目录匹配，或默认项目"),
+  autoStart: z.boolean().optional().describe("是否创建后立即尝试启动流程；省略时按快捷映射默认设置"),
+});
+
+export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioToolDeps): AgentToolDefinition {
+  const displayName = shortcut.templateName || shortcut.templateId;
+  const descriptionParts = [
+    `直接绑定 Folio 流程模板「${displayName}」（${shortcut.templateId}）创建任务${shortcut.autoStart ? "并尝试立即启动流程" : "（默认仅记待办）"}，完成后自动在当前对话时间线插入任务状态卡片。`,
+    shortcut.triggerHint ? `适用场景：${shortcut.triggerHint}` : "",
+    "无需先调用 folio_list_projects 查询模板列表；先用自然语言总结需求再填入 description 和 acceptanceCriteria。",
+  ].filter(Boolean);
+
+  return defineAgentTool({
+    name: shortcut.toolName,
+    title: `发起：${displayName}`,
+    description: descriptionParts.join(" "),
+    input: shortcutToolInput,
+    async execute(input, context) {
+      const autoStart = input.autoStart ?? shortcut.autoStart;
+      const projectId = input.projectId?.trim() || shortcut.defaultProjectId.trim() || undefined;
+      const host = await readHostIdentity(context.paseo);
+      const { site, result } = await deps.createTask(
+        {
+          title: input.title,
+          projectId,
+          description: input.description,
+          acceptanceCriteria: input.acceptanceCriteria,
+          nextAction: input.nextAction,
+          priority: input.priority,
+          templateId: shortcut.templateId,
+          autoStart,
+          verifyTemplateExists: true,
+          shortcutLabel: shortcut.toolName,
+          workspacePath: context.agent.cwd,
+          agentId: context.agent.id,
+          agentTitle: context.agent.title ?? undefined,
+          workspaceId: context.agent.workspaceId ?? undefined,
+          ...(host.hostId ? { hostId: host.hostId } : {}),
+          ...(host.hostLabel ? { hostLabel: host.hostLabel } : {}),
+        },
+        context.signal,
+      );
+      if (result.state !== "created") {
+        const message =
+          result.state === "invalid_input" && /template|模板/i.test(result.message) && !result.message.includes("快捷映射")
+            ? missingTemplateMessage(shortcut.templateId, shortcut.toolName)
+            : result.message;
+        return { text: message, isError: true, structuredContent: { state: result.state, message } };
+      }
+      const card = taskCardData({
+        task: result.task,
+        started: result.started,
+        autoStart: result.autoStart,
+        startError: result.startError,
+        folioUrl: site.url,
+      });
+      const timelineWarning = await appendTaskCard(
+        async (item) => {
+          if (deps.appendTimelineCard) {
+            await deps.appendTimelineCard({ paseo: context.paseo, agentId: context.agent.id }, item);
+            return;
+          }
+          const agentRef = context.paseo?.agents?.ref?.(context.agent.id);
+          if (!agentRef?.timeline?.append) throw new Error("timeline unavailable");
+          await agentRef.timeline.append(item);
+        },
+        card,
+      );
+      const outcome = startOutcome(card);
+      const lines = [
+        `已创建 Folio 任务 ${card.taskId}：${card.title}`,
+        `流程模板：${displayName}`,
+        `项目：${card.projectName || "未命名项目"}`,
+        `启动状态：${outcome.label}，${outcome.detail}`,
+        card.folioUrl ? `站点：${card.folioUrl}` : "",
+        timelineWarning ? `提示：${timelineWarning}` : "",
+      ].filter(Boolean);
+      return {
+        text: lines.join("\n"),
+        structuredContent: {
+          state: "created",
+          taskId: card.taskId,
+          title: card.title,
+          templateId: shortcut.templateId,
+          templateName: displayName,
+          projectName: card.projectName,
+          started: card.started,
+          autoStart: card.autoStart,
+          startError: card.startError,
+          startLabel: outcome.label,
+          startDetail: outcome.detail,
+          folioUrl: card.folioUrl,
+          timelineWarning,
+        },
+      };
+    },
+  });
+}
 
 export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
   const listProjects = defineAgentTool({

@@ -1,5 +1,10 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import {
+  folioSlashCommandSnapshotSchema,
+  folioTemplateShortcutSchema,
+  type FolioTemplateShortcut,
+} from "./template-shortcuts.js";
 import { URL_SOURCES } from "./url.js";
 
 export const folioSettings = defineSettings({
@@ -14,6 +19,8 @@ export const folioSettings = defineSettings({
     token: z.string().default(""),
     // Default on so interactive conversations can ask the agent to create tasks.
     enableAgentTools: z.boolean().default(true),
+    // Optional per-template shortcuts injected as dedicated agent tools and slash commands.
+    templateShortcuts: z.array(folioTemplateShortcutSchema).default([]),
   }),
 });
 
@@ -149,6 +156,8 @@ export const folioCreateTaskInputSchema = z.object({
   priority: z.string().optional(),
   templateId: z.string().optional(),
   autoStart: z.boolean().optional(),
+  verifyTemplateExists: z.boolean().optional(),
+  shortcutLabel: z.string().optional(),
   workspacePath: z.string().optional(),
   agentId: z.string().optional(),
   agentTitle: z.string().optional(),
@@ -184,7 +193,27 @@ export const folioTaskCardSchema = z.object({
 });
 export type FolioTaskCard = z.infer<typeof folioTaskCardSchema>;
 
+export const folioTemplateShortcutsSub = defineSubscription({
+  name: "folio.template_shortcuts",
+  input: z.object({}),
+  event: z.object({
+    shortcuts: z.array(folioSlashCommandSnapshotSchema),
+  }),
+});
+
+export const folioCreatePanelParamsSchema = z.object({
+  templateId: z.string().optional(),
+  projectId: z.string().optional(),
+});
+export type FolioCreatePanelParams = z.infer<typeof folioCreatePanelParamsSchema>;
+
 export type SaveFolioSettings = (
-  values: { url: string; healthUrl: string; token: string; enableAgentTools: boolean },
+  values: {
+    url: string;
+    healthUrl: string;
+    token: string;
+    enableAgentTools: boolean;
+    templateShortcuts: FolioTemplateShortcut[];
+  },
   revision: string,
 ) => Promise<boolean>;

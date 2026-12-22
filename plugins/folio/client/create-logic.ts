@@ -119,6 +119,61 @@ type LayoutPaneLike = {
   activeTabId: string | null;
 };
 
+import type { FolioProject, FolioTemplate } from "../shared/contract.js";
+import { defaultProjectForWorkspace } from "../shared/create.js";
+
+/** Resolves selected project and template in the create panel, flagging missing preselected templates. */
+export function resolveCreateSelection(input: {
+  projects: readonly FolioProject[];
+  templates: readonly FolioTemplate[];
+  workspacePath: string;
+  projectIdDraft: string;
+  templateChoiceDraft: string | null;
+}): {
+  selectedProjectId: string;
+  defaultTemplateId: string;
+  selectedTemplateId: string;
+  missingPreselectedTemplateId: string;
+} {
+  const fallbackProject =
+    input.projects.length > 0 ? defaultProjectForWorkspace(input.projects, input.workspacePath) : null;
+  const selectedProjectId = input.projects.some((project) => project.id === input.projectIdDraft)
+    ? input.projectIdDraft
+    : fallbackProject?.id ?? "";
+  const selectedProject = input.projects.find((project) => project.id === selectedProjectId) ?? null;
+  const defaultTemplateId = selectedProject?.defaultTemplateId ?? "";
+  if (input.templateChoiceDraft === null) {
+    return {
+      selectedProjectId,
+      defaultTemplateId,
+      selectedTemplateId: defaultTemplateId,
+      missingPreselectedTemplateId: "",
+    };
+  }
+  if (input.templateChoiceDraft === "") {
+    return {
+      selectedProjectId,
+      defaultTemplateId,
+      selectedTemplateId: "",
+      missingPreselectedTemplateId: "",
+    };
+  }
+  if (input.templates.some((template) => template.id === input.templateChoiceDraft)) {
+    return {
+      selectedProjectId,
+      defaultTemplateId,
+      selectedTemplateId: input.templateChoiceDraft,
+      missingPreselectedTemplateId: "",
+    };
+  }
+  return {
+    selectedProjectId,
+    defaultTemplateId,
+    selectedTemplateId: "",
+    missingPreselectedTemplateId: input.templateChoiceDraft,
+  };
+}
+
 /** Prefer an agent tab active in a pane; fall back to any open agent tab in the workspace. */
 export function findConversationAgentId(input: {
   tabs: readonly LayoutTabLike[];

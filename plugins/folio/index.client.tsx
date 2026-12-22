@@ -5,11 +5,14 @@ import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
 import { FolioSettingsScreen } from "./client/settings.js";
 import { FolioTaskCardTimeline } from "./client/task-card.js";
 import { FolioTaskAgentsPill } from "./client/task-agents-pill.js";
+import { createSlashCommandSync } from "./client/template-shortcuts-logic.js";
 import {
   FOLIO_TASK_CARD_KIND,
   FOLIO_TASK_CARD_VERSION,
+  folioCreatePanelParamsSchema,
   folioCreateTaskRpc,
   folioTaskCardSchema,
+  folioTemplateShortcutsSub,
 } from "./shared/contract.js";
 
 export default function contribute(client: PluginClientContext) {
@@ -25,6 +28,7 @@ export default function contribute(client: PluginClientContext) {
     id: "create-task",
     title: "新建 Folio 任务",
     icon: "NotebookPen",
+    params: folioCreatePanelParamsSchema,
     Component: FolioCreatePanel,
   });
   client.addCommandCenterItem({
@@ -72,6 +76,15 @@ export default function contribute(client: PluginClientContext) {
     schema: folioTaskCardSchema,
     Component: FolioTaskCardTimeline,
   });
+  const slashSync = createSlashCommandSync({
+    addSlashCommand: (command) => client.addSlashCommand(command),
+  });
+  const stopShortcutsSub =
+    typeof (client as Partial<PluginClientContext>).subscribe === "function"
+      ? client.subscribe(folioTemplateShortcutsSub, {}, (event) => {
+          slashSync.apply(event.shortcuts);
+        })
+      : () => {};
   const maybeAddComposerPillItem = (client as Partial<PluginClientContext>).addComposerPillItem;
   const stopPill =
     typeof maybeAddComposerPillItem === "function"
@@ -82,6 +95,8 @@ export default function contribute(client: PluginClientContext) {
         })
       : () => {};
   return () => {
+    stopShortcutsSub();
+    slashSync.dispose();
     stopPill();
   };
 }

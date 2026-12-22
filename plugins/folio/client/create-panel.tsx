@@ -11,20 +11,29 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
+  type FolioCreatePanelParams,
   type FolioTaskCard,
   folioCreateMetaRpc,
   folioCreateTaskRpc,
 } from "../shared/contract.js";
-import { defaultProjectForWorkspace, taskCardData } from "../shared/create.js";
+import { taskCardData } from "../shared/create.js";
 import {
   findConversationAgentId,
   panelSourceFields,
   PRIORITY_OPTIONS,
+  resolveCreateSelection,
   validateCreateDraft,
 } from "./create-logic.js";
 import { FolioTaskCardView } from "./task-card.js";
 
-export function FolioCreatePanel({ workspaceId, theme, layout, host }: PluginWorkspacePanelProps) {
+export function FolioCreatePanel({
+  workspaceId,
+  theme,
+  layout,
+  host,
+  params,
+  revision,
+}: PluginWorkspacePanelProps<FolioCreatePanelParams>) {
   const loadMeta = useRpc(folioCreateMetaRpc);
   const createTask = useRpc(folioCreateTaskRpc);
   const queryClient = useQueryClient();
@@ -44,8 +53,16 @@ export function FolioCreatePanel({ workspaceId, theme, layout, host }: PluginWor
     retry: false,
   });
 
-  const [projectId, setProjectId] = useState("");
-  const [templateChoice, setTemplateChoice] = useState<string | null>(null);
+  const [seenRevision, setSeenRevision] = useState(revision);
+  const [projectId, setProjectId] = useState(params?.projectId ?? "");
+  const [templateChoice, setTemplateChoice] = useState<string | null>(
+    params?.templateId !== undefined ? params.templateId : null,
+  );
+  if (revision !== seenRevision) {
+    setSeenRevision(revision);
+    setProjectId(params?.projectId ?? "");
+    setTemplateChoice(params?.templateId !== undefined ? params.templateId : null);
+  }
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
@@ -114,15 +131,17 @@ export function FolioCreatePanel({ workspaceId, theme, layout, host }: PluginWor
   const readyMeta = meta?.state === "ready" ? meta : null;
   const projects = readyMeta?.projects ?? [];
   const templates = readyMeta?.templates ?? [];
-  const fallbackProject = readyMeta ? defaultProjectForWorkspace(projects, workspacePath) : null;
-  const selectedProjectId = projects.some((project) => project.id === projectId)
-    ? projectId
-    : fallbackProject?.id ?? "";
-  const selectedProject = projects.find((project) => project.id === selectedProjectId) ?? null;
-  const defaultTemplateId = selectedProject?.defaultTemplateId ?? "";
-  const templateId = templateChoice !== null && (templateChoice === "" || templates.some((template) => template.id === templateChoice))
-    ? templateChoice
-    : defaultTemplateId;
+  const selection = resolveCreateSelection({
+    projects,
+    templates,
+    workspacePath,
+    projectIdDraft: projectId,
+    templateChoiceDraft: templateChoice,
+  });
+  const selectedProjectId = selection.selectedProjectId;
+  const defaultTemplateId = selection.defaultTemplateId;
+  const templateId = selection.selectedTemplateId;
+  const missingPreselectedTemplateId = selection.missingPreselectedTemplateId;
 
   const submit = async () => {
     setSubmitError("");
@@ -247,6 +266,11 @@ export function FolioCreatePanel({ workspaceId, theme, layout, host }: PluginWor
           )}
 
           <Text style={styles.label}>流程模板</Text>
+          {missingPreselectedTemplateId ? (
+            <Text style={styles.warning}>
+              预选的流程模板（{missingPreselectedTemplateId}）在当前 Folio 站点不存在，请重新选择或检查插件设置。
+            </Text>
+          ) : null}
           <View style={styles.chips}>
             <Pressable
               accessibilityRole="button"

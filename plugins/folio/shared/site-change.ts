@@ -1,4 +1,24 @@
+import type { FolioTemplateShortcut } from "./template-shortcuts.js";
 import { normalizeFolioUrl } from "./url.js";
+
+/** Preserves agent-tool and template-shortcut settings when saving site fields from the Folio page. */
+export function buildSiteSaveValues(input: {
+  url: string;
+  healthUrl: string;
+  token: string;
+  previous: {
+    enableAgentTools: boolean;
+    templateShortcuts: readonly FolioTemplateShortcut[];
+  };
+}) {
+  return {
+    url: input.url,
+    healthUrl: input.healthUrl,
+    token: input.token,
+    enableAgentTools: input.previous.enableAgentTools,
+    templateShortcuts: [...input.previous.templateShortcuts],
+  };
+}
 
 export const SITE_TOKEN_CLEARED =
   "站点已变更，已清空旧站点令牌；如新站点需要鉴权请填写对应令牌（或使用匹配的个人配置/环境变量）。";

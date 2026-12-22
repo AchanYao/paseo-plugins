@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { invalidSettingsStatus, probeFolioStatus } from "./server/probe.js";
 import { loadFolioBoard } from "./server/board.js";
-import { buildFolioTools, toolsForSession } from "./server/agent-tools.js";
+import { buildFolioTools, sessionInjectionForOpen, type FolioToolDeps } from "./server/agent-tools.js";
 import { createFolioTask, loadFolioCreateMeta } from "./server/create.js";
 import { applyHostIdentity, readHostIdentity } from "./server/host.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./server/site.js";
@@ -13,7 +13,9 @@ import {
   folioCreateTaskRpc,
   folioSettings,
   folioStatusRpc,
+  folioTemplateShortcutsSub,
 } from "./shared/contract.js";
+import { buildSlashCommandSnapshots } from "./shared/template-shortcuts.js";
 import { folioTaskAgentsRpc } from "./shared/task-agents.js";
 import { taskCardData } from "./shared/create.js";
 
@@ -136,7 +138,33 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  const tools = buildFolioTools({
+  server.handle(folioTemplateShortcutsSub, async (_input, { push, signal }) => {
+    let lastSignature = "";
+    const emit = async (state: Awaited<ReturnType<typeof settings.read>>) => {
+      if (signal.aborted) return;
+      const shortcuts =
+        state.status === "ready"
+          ? buildSlashCommandSnapshots(state.values.templateShortcuts)
+          : [];
+      const signature = JSON.stringify(shortcuts);
+      if (signature === lastSignature && lastSignature !== "") return;
+      lastSignature = signature;
+      try {
+        await push({ shortcuts });
+      } catch {
+        // Subscriber may have disconnected concurrently.
+      }
+    };
+    const unsubscribe = settings.subscribe((state) => {
+      void emit(state);
+    });
+    await emit(await settings.read());
+    return () => {
+      unsubscribe();
+    };
+  });
+
+  const toolDeps: FolioToolDeps = {
     loadMeta: async (signal) => {
       const read = await settings.read();
       if (read.status !== "ready") {
@@ -166,18 +194,35 @@ export default function contribute(server: PluginServerContext) {
         signal,
       });
     },
-  });
+  };
+  const baseTools = buildFolioTools(toolDeps);
   const offHook = server.addHook("agent.open.before", async ({ request }) => {
-    const attached = await toolsForSession({
+    const injection = await sessionInjectionForOpen({
       request,
-      readEnabled: async () => {
+      readSettings: async () => {
         const read = await settings.read();
-        return read.status === "ready" && read.values.enableAgentTools;
+        if (read.status !== "ready") return null;
+        return {
+          enabled: read.values.enableAgentTools,
+          shortcuts: read.values.templateShortcuts,
+        };
       },
-      tools,
+      deps: toolDeps,
+      baseTools,
     });
-    if (!attached) return;
-    return { ...request, tools: [...request.tools, ...attached] };
+    if (!injection) return;
+    return {
+      ...request,
+      tools: [...request.tools, ...injection.tools],
+      ...(injection.systemPrompt
+        ? {
+            appendSystemPrompt: [
+              ...(request.appendSystemPrompt ?? []),
+              injection.systemPrompt,
+            ],
+          }
+        : {}),
+    };
   });
   return () => {
     offHook();
