@@ -137,3 +137,19 @@ A local checkout of `plugins/prompt-roles` can be installed by directory path. T
 The plugin registers a sidebar screen, agent and workspace panels (`提示词` / `协作角色` / `速查卡`), a reactive composer pill with quick-switch popover, inline composer controls (prompt search combobox and role selector), Command Center items, rebindable keyboard shortcuts (`Mod+Alt+P`, `Mod+Alt+H`, `Mod+Alt+L`), a native attachment source (`prompt-roles-library`), and slash commands (`/prompt`, `/role`, `/cheatsheet`). Custom prompts, custom roles, pinned favorites, and per-session active role bindings are persisted atomically as JSON under `${PASEO_HOME:-~/.paseo}/prompt-roles-data/store.json` (or a validated custom absolute path in plugin settings) and never modify project Git worktrees. Automatic `<active-role>` system prompt injection runs only for eligible interactive sessions when enabled and never overrides core safety rules or Folio workflow-stage sessions.
 
 From `plugins/prompt-roles`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the template interpolation, role injection, atomic storage CRUD, server hook/RPC, and client component tests.
+
+## search-workbench
+
+`plugins/search-workbench` adds a full-screen **多条件搜索工作台 (Search Workbench)** for active, background, and archived Paseo agents and workspaces with bidirectional structured query syntax, Disjunctive Faceting counts, direct click-to-open navigation, and persistent saved filter views.
+
+Install the plugin from this repository's subdirectory:
+
+```bash
+paseo plugin install git:AchanYao/paseo-plugins:plugins/search-workbench
+```
+
+A local checkout of `plugins/search-workbench` can be installed by directory path. The manifest has no build step. Paseo 0.22.1 or newer is required, with plugins enabled.
+
+Open the workbench from the sidebar entry, Command Center (`search` / `filter` / `搜索` / `筛选` / `归档`), or the global shortcut `Mod+Alt+F` (rebindable in **Settings → Shortcuts**). Filter by `type:`, `state:`, `updated:`, `project:`, `status:`, `provider:`, `model:`, `branch:`, and free keywords with automatic full-width normalization and mixed CJK/Latin splitting (such as `paseo搜索`). Desktop wide layouts show a collapsible `268px` facet sidebar beside a wide direct-jump results list; compact mobile/narrow layouts switch to a horizontal preset strip and a full-height pure React Native facet overlay. Saved custom views and hook-captured archived workspaces are persisted atomically under `${PASEO_HOME:-~/.paseo}/search-workbench-data/` (`views.json` and `archive-workspaces.json`) and never write into project Git worktrees. When archived workspaces are in scope, a clear banner explains that empty workspaces archived before plugin installation with zero agents cannot be enumerated via the public SDK.
+
+From `plugins/search-workbench`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the query parser/tokenizer, disjunctive filter/facet, atomic storage, SDK indexer, server lifecycle, and React Native client component tests.
