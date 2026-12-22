@@ -121,3 +121,19 @@ A local checkout of `plugins/studio-review` can be installed by directory path. 
 All filesystem reads are strictly read-only and confined within configured `dropRoot` and `kitsRoot` using `fs.realpathSync` containment checks, bounded text reads (`<= 64 KiB`), and bounded on-demand SHA256 verification without shell execution. Settings (`dropRoot`, `kitsRoot`, `dropBaseUrl`, `maxBundles`, `enableAgentTools`) support validation and Reset to Defaults, automatically invalidating the scan cache on changes.
 
 From `plugins/studio-review`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the path-confinement, scanner, review-card escaping, settings, agent-tool, server-lifecycle, and client component tests.
+
+## prompt-roles
+
+`plugins/prompt-roles` combines curated and custom prompt templates with `{{variable}}` placeholders (`代码审查`, `架构拍板`, `排障根因`, `审美把关`, `内容创作`), per-session expert collaboration roles (`严格架构评审`, `毒舌产品经理`, `编辑部审美总监`, `红队安全审计`, `教学导师`), and a searchable interactive cheat-sheet inside a unified cross-platform Paseo plugin.
+
+Install the plugin from this repository's subdirectory:
+
+```bash
+paseo plugin install git:AchanYao/paseo-plugins:plugins/prompt-roles
+```
+
+A local checkout of `plugins/prompt-roles` can be installed by directory path. The manifest has no build step. Paseo 0.22.1 or newer is required, with plugins enabled.
+
+The plugin registers a sidebar screen, agent and workspace panels (`提示词` / `协作角色` / `速查卡`), a reactive composer pill with quick-switch popover, inline composer controls (prompt search combobox and role selector), Command Center items, rebindable keyboard shortcuts (`Mod+Alt+P`, `Mod+Alt+H`, `Mod+Alt+L`), a native attachment source (`prompt-roles-library`), and slash commands (`/prompt`, `/role`, `/cheatsheet`). Custom prompts, custom roles, pinned favorites, and per-session active role bindings are persisted atomically as JSON under `${PASEO_HOME:-~/.paseo}/prompt-roles-data/store.json` (or a validated custom absolute path in plugin settings) and never modify project Git worktrees. Automatic `<active-role>` system prompt injection runs only for eligible interactive sessions when enabled and never overrides core safety rules or Folio workflow-stage sessions.
+
+From `plugins/prompt-roles`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the template interpolation, role injection, atomic storage CRUD, server hook/RPC, and client component tests.
