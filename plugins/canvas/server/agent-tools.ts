@@ -24,7 +24,7 @@ export const CANVAS_SYSTEM_PROMPT = [
   "1. 仅在用户希望查看可视化原型、交互界面、卡片、表格或图表时调用 canvas_create；生成自包含 HTML/CSS/JS（避免依赖外网 CDN），可使用 CSS 变量 var(--paseo-surface-0/1/2)、var(--paseo-border)、var(--paseo-foreground)、var(--paseo-foreground-muted)、var(--paseo-accent) 自动适配深浅主题。",
   "2. 需要对比图片/视频样片（支持时间码打点与 A/B 切换）或展示结构化方案决策卡时，优先调用 canvas_create_review；自定义 HTML 中也可使用 data-canvas-decision-option=\"<id>\" 声明可提交决策项。",
   "3. 为主要逻辑组件添加语义属性：data-canvas-id（唯一稳定标识）、data-canvas-label（简洁中文/语义名称）、data-canvas-role（可选角色如 card/cta-button/chart）及可选 data-canvas-meta（JSON 对象），方便用户点选吸附整个逻辑对象。",
-  "4. 收到画布批注反馈时，先用 canvas_get_annotations / canvas_read 查看未处理批注与最新源码，优先通过 canvas_patch 的局部 edits 做最小化修改以生成新版本，并在 resolvedAnnotationIds 中传入已处理的批注 id 以自动核销。",
+  "4. 收到画布批注反馈时：若消息已列出待处理批注，直接依据消息处理，无需重复调用 canvas_get_annotations；纯方案拍板或媒体时间码审片反馈应直接推进对应工作，无需重读或改写画布 HTML；需要修改画布时，若上下文已有当前版本 HTML 源码则直接乐观调用 canvas_patch（局部 edits + resolvedAnnotationIds），仅当上下文缺少源码（如模板生成/跨会话/压缩后）或 patch 匹配失败时再调用 canvas_read 补读。",
 ].join("\n");
 
 export type SessionOpenLike = {

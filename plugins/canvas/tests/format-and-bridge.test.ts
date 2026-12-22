@@ -109,6 +109,9 @@ describe("annotation prompt and attachment formatting", () => {
     expect(prompt).toContain('#2 [ann_2] (区域框选 · 标题与计费区)');
     expect(prompt).not.toContain("旧批注");
     expect(prompt).toContain('["ann_1", "ann_2"]');
+    expect(prompt).toContain("无需再调用 canvas_get_annotations");
+    expect(prompt).toContain("直接乐观调用 canvas_patch");
+    expect(prompt).toContain("再调用 canvas_read 补读");
 
     const resolvedOnly = formatAnnotationsPrompt({
       cardId: "crd_8f2a",
@@ -118,6 +121,92 @@ describe("annotation prompt and attachment formatting", () => {
     });
     expect(resolvedOnly).toContain("历史批注参考");
     expect(resolvedOnly).not.toContain("resolvedAnnotationIds");
+  });
+
+  it("distinguishes pure decision, timecode-only review, and mixed annotations in prompt instructions", () => {
+    const decisionOnly = formatAnnotationsPrompt({
+      cardId: "crd_dec",
+      title: "发布方案决策",
+      version: 1,
+      annotations: [
+        {
+          id: "ann_dec_1",
+          number: 1,
+          version: 1,
+          status: "open",
+          comment: "选择方案 A",
+          decisionChoice: { optionId: "opt_a", optionLabel: "方案 A" },
+          target: {
+            kind: "semantic",
+            label: "方案 A",
+            semanticId: "decision-opt_a",
+            rect: { x: 0, y: 0, width: 200, height: 80 },
+          },
+          createdAt: "2026-12-21T08:00:00.000Z",
+          updatedAt: "2026-12-21T08:00:00.000Z",
+        },
+      ],
+    });
+    expect(decisionOnly).toContain("用户已在可视化卡片「发布方案决策」完成方案拍板：");
+    expect(decisionOnly).toContain("无需先调用 canvas_read / canvas_get_annotations");
+    expect(decisionOnly).toContain("无需为了更新画布本身而改写 HTML");
+    expect(decisionOnly).toContain('["ann_dec_1"]');
+
+    const timecodeOnly = formatAnnotationsPrompt({
+      cardId: "crd_tc",
+      title: "视频样片审阅",
+      version: 1,
+      annotations: [
+        {
+          id: "ann_tc_1",
+          number: 1,
+          version: 1,
+          status: "open",
+          comment: "转场太慢",
+          timecodeSec: 12.5,
+          timecodeLabel: "00:12.5",
+          target: {
+            kind: "semantic",
+            label: "样片 A",
+            semanticId: "media-a",
+            rect: { x: 0, y: 0, width: 320, height: 180 },
+          },
+          createdAt: "2026-12-21T08:00:00.000Z",
+          updatedAt: "2026-12-21T08:00:00.000Z",
+        },
+      ],
+    });
+    expect(timecodeOnly).toContain("以下为可视化卡片「视频样片审阅」的多模态时间码审片批注：");
+    expect(timecodeOnly).toContain("无需调用 canvas_get_annotations");
+    expect(timecodeOnly).toContain("无需先调用 canvas_read 读取画布 HTML 壳子");
+    expect(timecodeOnly).toContain('["ann_tc_1"]');
+
+    const mixed = formatAnnotationsPrompt({
+      cardId: "crd_mix",
+      title: "混合卡片",
+      version: 3,
+      annotations: [
+        {
+          id: "ann_dec_1",
+          number: 1,
+          version: 3,
+          status: "open",
+          comment: "选择方案 A",
+          decisionChoice: { optionId: "opt_a", optionLabel: "方案 A" },
+          target: {
+            kind: "semantic",
+            label: "方案 A",
+            rect: { x: 0, y: 0, width: 200, height: 80 },
+          },
+          createdAt: "2026-12-21T08:00:00.000Z",
+          updatedAt: "2026-12-21T08:00:00.000Z",
+        },
+        SAMPLE_ANNOTATIONS[0]!,
+      ],
+    });
+    expect(mixed).toContain("请根据以下画布批注局部更新可视化卡片「混合卡片」：");
+    expect(mixed).toContain("若当前上下文已有 v3 源码，请直接乐观调用 canvas_patch");
+    expect(mixed).toContain("再调用 canvas_read 补读");
   });
 
   it("builds a valid paseo:// attachment item", () => {

@@ -157,11 +157,23 @@ export function formatAnnotationsPrompt(input: {
   const hasOpen = openList.length > 0;
   const targetList = hasOpen ? openList : [...input.annotations];
   const ids = openList.map((item) => item.id);
+  const formattedIds = ids.map((id) => `"${id}"`).join(", ");
+  const isPureDecision = hasOpen && openList.every((item) => Boolean(item.decisionChoice));
+  const isTimecodeReview =
+    hasOpen &&
+    !isPureDecision &&
+    openList.every((item) => Boolean(item.timecodeLabel || item.timecodeSec !== undefined));
+
+  const headerLine = !hasOpen
+    ? `以下为可视化卡片「${input.title}」的历史批注参考（当前无待处理批注）：`
+    : isPureDecision
+      ? `用户已在可视化卡片「${input.title}」完成方案拍板：`
+      : isTimecodeReview
+        ? `以下为可视化卡片「${input.title}」的多模态时间码审片批注：`
+        : `请根据以下画布批注局部更新可视化卡片「${input.title}」：`;
 
   const lines: string[] = [
-    hasOpen
-      ? `请根据以下画布批注局部更新可视化卡片「${input.title}」：`
-      : `以下为可视化卡片「${input.title}」的历史批注参考（当前无待处理批注）：`,
+    headerLine,
     `- 画布编号：${input.cardId}`,
     `- 参考版本：v${input.version}`,
     hasOpen
@@ -210,9 +222,19 @@ export function formatAnnotationsPrompt(input: {
 
   if (hasOpen) {
     lines.push("");
-    lines.push(
-      `执行要求：先调用 canvas_read / canvas_get_annotations 确认最新源码与批注细节，尽量通过 canvas_patch 的局部 edits 进行最小化修改并发布新版本，同时在 resolvedAnnotationIds 中传入 [${ids.map((id) => `"${id}"`).join(", ")}] 自动核销对应批注。`,
-    );
+    if (isPureDecision) {
+      lines.push(
+        `执行要求：直接按所选方案推进后续工作，无需先调用 canvas_read / canvas_get_annotations，也无需为了更新画布本身而改写 HTML；仅当确需在画布上同步状态时再调用 canvas_patch 并在 resolvedAnnotationIds 中传入 [${formattedIds}]。`,
+      );
+    } else if (isTimecodeReview) {
+      lines.push(
+        `执行要求：批注已完整列出，无需调用 canvas_get_annotations；请直接针对对应时间码与审片意见处理素材或方案，无需先调用 canvas_read 读取画布 HTML 壳子（仅当确需更新画布本身且上下文缺少源码时再按需调用 canvas_read / canvas_patch 并在 resolvedAnnotationIds 中传入 [${formattedIds}]）。`,
+      );
+    } else {
+      lines.push(
+        `执行要求：以上已包含全部待处理批注，无需再调用 canvas_get_annotations。若当前上下文已有 v${input.version} 源码，请直接乐观调用 canvas_patch 的局部 edits 做最小化修改并在 resolvedAnnotationIds 中传入 [${formattedIds}] 自动核销；仅当上下文缺少最新 HTML（如由 canvas_create_review 模板生成、跨会话或上下文已压缩）或 canvas_patch 匹配失败时，再调用 canvas_read 补读。`,
+      );
+    }
   }
 
   return lines.join("\n");
