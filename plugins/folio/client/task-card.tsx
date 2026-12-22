@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { FolioTaskCard } from "../shared/contract.js";
 import { canOpenFolio } from "../shared/url.js";
-import { startOutcome } from "../shared/create.js";
+import { startOutcome, wakeOutcome } from "../shared/create.js";
 
 export type CardTheme = {
   colors: {
@@ -60,6 +60,15 @@ export function FolioTaskCardView({
       <Text style={{ color: toneColor, fontSize: 13 }}>
         启动状态：{outcome.label} · {outcome.detail}
       </Text>
+      {data.wakeEnabled !== undefined || data.wakeNote ? (() => {
+        const wake = wakeOutcome({ wakeEnabled: data.wakeEnabled, wakeNote: data.wakeNote });
+        const wakeColor = wake.tone === "success" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
+        return (
+          <Text style={{ color: wakeColor, fontSize: 12 }}>
+            完成唤醒：{wake.label} · {wake.detail}
+          </Text>
+        );
+      })() : null}
       {canOpen ? (
         <Pressable
           accessibilityRole="button"

@@ -1,3 +1,5 @@
+import { hasFolioStageLabel } from "../shared/wake.js";
+
 export type FolioTaskSourceFields = {
   workspacePath?: string;
   agentId?: string;
@@ -198,4 +200,29 @@ export function findConversationAgentId(input: {
     if (agentId) return agentId;
   }
   return null;
+}
+
+export type WakeEligibilityAgentLike = {
+  id?: string | null;
+  background?: boolean | null;
+  archivedAt?: string | null;
+  labels?: Readonly<Record<string, string | undefined>> | null;
+};
+
+/** Returns true only when the conversation agent is an active, non-background, non-Folio-stage session. */
+export function isAgentEligibleForWake(agent: WakeEligibilityAgentLike | null | undefined): boolean {
+  if (!agent) return false;
+  if (typeof agent.id !== "string" || !agent.id.trim()) return false;
+  if (agent.background === true) return false;
+  if (typeof agent.archivedAt === "string" && agent.archivedAt.trim().length > 0) return false;
+  if (hasFolioStageLabel(agent.labels)) return false;
+  return true;
+}
+
+export function resolvePanelWakeOnComplete(input: {
+  eligible: boolean;
+  userChoice: boolean | null;
+}): boolean {
+  if (!input.eligible) return false;
+  return input.userChoice ?? true;
 }

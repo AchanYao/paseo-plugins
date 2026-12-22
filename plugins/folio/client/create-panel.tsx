@@ -8,7 +8,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
   type FolioCreatePanelParams,
@@ -19,9 +19,11 @@ import {
 import { taskCardData } from "../shared/create.js";
 import {
   findConversationAgentId,
+  isAgentEligibleForWake,
   panelSourceFields,
   PRIORITY_OPTIONS,
   resolveCreateSelection,
+  resolvePanelWakeOnComplete,
   validateCreateDraft,
 } from "./create-logic.js";
 import { FolioTaskCardView } from "./task-card.js";
@@ -68,7 +70,12 @@ export function FolioCreatePanel({
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [priority, setPriority] = useState("");
   const [autoStart, setAutoStart] = useState(true);
+  const [wakeChoice, setWakeChoice] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setWakeChoice(null);
+  }, [conversationAgentId]);
   const [submitError, setSubmitError] = useState("");
   const [created, setCreated] = useState<FolioTaskCard | null>(null);
   const [timelineWarning, setTimelineWarning] = useState("");
@@ -143,6 +150,9 @@ export function FolioCreatePanel({
   const templateId = selection.selectedTemplateId;
   const missingPreselectedTemplateId = selection.missingPreselectedTemplateId;
 
+  const wakeEligible = isAgentEligibleForWake(conversationAgent);
+  const wakeOnComplete = resolvePanelWakeOnComplete({ eligible: wakeEligible, userChoice: wakeChoice });
+
   const submit = async () => {
     setSubmitError("");
     setCreated(null);
@@ -170,6 +180,7 @@ export function FolioCreatePanel({
         priority: parsed.values.priority || undefined,
         templateId: parsed.values.templateId,
         autoStart: parsed.values.autoStart,
+        wakeOnComplete,
         ...panelSourceFields({
           host,
           workspace,
@@ -188,6 +199,8 @@ export function FolioCreatePanel({
           autoStart: response.result.autoStart,
           startError: response.result.startError,
           folioUrl: response.site.url,
+          ...(response.result.wakeRegistered !== undefined ? { wakeEnabled: response.result.wakeRegistered } : {}),
+          ...(response.result.wakeNote !== undefined ? { wakeNote: response.result.wakeNote } : {}),
         }),
       );
       setTimelineWarning(response.result.timelineWarning);
@@ -352,6 +365,23 @@ export function FolioCreatePanel({
             </View>
             <Text style={styles.chipText}>创建后立即启动流程</Text>
           </Pressable>
+
+          <Pressable
+            accessibilityRole="checkbox"
+            accessibilityLabel="任务完成后自动唤醒当前对话"
+            accessibilityState={{ checked: wakeOnComplete, disabled: !wakeEligible }}
+            disabled={!wakeEligible}
+            onPress={() => setWakeChoice((current) => !(current ?? true))}
+            style={[styles.checkboxRow, !wakeEligible ? { opacity: 0.55 } : null]}
+          >
+            <View style={[styles.checkbox, wakeOnComplete ? styles.checkboxOn : null]}>
+              {wakeOnComplete ? <Text style={styles.checkboxMark}>✓</Text> : null}
+            </View>
+            <Text style={[styles.chipText, { flexShrink: 1 }]}>任务完成后自动唤醒当前对话</Text>
+          </Pressable>
+          {!wakeEligible ? (
+            <Text style={styles.hint}>当前无可用的游离交互式对话（或为流程阶段会话），不会注册自动唤醒。</Text>
+          ) : null}
 
           <Pressable
             accessibilityRole="button"

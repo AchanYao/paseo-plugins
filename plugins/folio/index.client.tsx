@@ -13,9 +13,14 @@ import {
   folioCreateTaskRpc,
   folioTaskCardSchema,
   folioTemplateShortcutsSub,
+  folioWakeAttachRpc,
 } from "./shared/contract.js";
 
 export default function contribute(client: PluginClientContext) {
+  // Lightweight cold-start handshake so the plugin subprocess captures PaseoApi on client connect.
+  if (typeof client.rpc === "function") {
+    void client.rpc(folioWakeAttachRpc, {}).catch(() => {});
+  }
   const openSettings = () => client.openSettings("folio");
   client.addScreen({
     id: "folio",
@@ -65,6 +70,7 @@ export default function contribute(client: PluginClientContext) {
       const response = await rpc(folioCreateTaskRpc, {
         title: parsed.title,
         autoStart: true,
+        wakeOnComplete: true,
         ...slashSourceFields({ agent, workspace }),
       });
       if (response.result.state !== "created") throw new Error(response.result.message);

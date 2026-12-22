@@ -196,6 +196,7 @@ export function createSlashCommandSync(deps: {
             templateId: snapshot.templateId,
             ...(snapshot.defaultProjectId ? { projectId: snapshot.defaultProjectId } : {}),
             autoStart: snapshot.autoStart,
+            wakeOnComplete: true,
             verifyTemplateExists: true,
             shortcutLabel: `/${snapshot.slashCommand}`,
             ...slashSourceFields({ agent, workspace }),

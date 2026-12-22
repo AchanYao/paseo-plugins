@@ -6,17 +6,19 @@ import type {
   FolioCreateTaskResult,
   FolioStatus,
 } from "../shared/contract.js";
-import { startOutcome, taskCardData } from "../shared/create.js";
+import { startOutcome, taskCardData, wakeOutcome } from "../shared/create.js";
 import {
   buildShortcutsSystemPrompt,
   filterValidToolShortcuts,
   missingTemplateMessage,
   type FolioTemplateShortcut,
 } from "../shared/template-shortcuts.js";
+import { FOLIO_STAGE_LABELS, hasFolioStageLabel } from "../shared/wake.js";
 import { readHostIdentity } from "./host.js";
 import { appendTaskCard } from "./timeline.js";
+import type { PaseoWakeApiLike } from "./wake-service.js";
 
-export const FOLIO_STAGE_LABELS = ["folio.task_id", "folio.run_id", "folio.stage_id", "folio.spawn_nonce"] as const;
+export { FOLIO_STAGE_LABELS };
 
 export type SessionOpenCapabilitiesLike = {
   readonly tools?: boolean;
@@ -37,10 +39,7 @@ export type SessionOpenLike = {
 export function shouldAttachFolioTools(request: SessionOpenLike): boolean {
   if (request.purpose !== "interactive") return false;
   if (request.background) return false;
-  for (const label of FOLIO_STAGE_LABELS) {
-    const value = request.labels[label];
-    if (typeof value === "string" && value.trim().length > 0) return false;
-  }
+  if (hasFolioStageLabel(request.labels)) return false;
   return true;
 }
 
@@ -103,11 +102,20 @@ const createTaskToolInput = z.object({
   priority: z.string().optional().describe("优先级文本，可为空"),
   templateId: z.string().optional().describe("流程模板 id；省略时用项目默认模板，空字符串表示不使用流程模板"),
   autoStart: z.boolean().optional().describe("是否创建后立即尝试启动流程，默认 true；用户要求仅记待办时传 false"),
+  wakeOnComplete: z
+    .boolean()
+    .optional()
+    .describe("任务到达终态（已完成/已关闭/已失败/已阻塞）后是否自动排队唤醒当前对话，默认 true；用户要求不要唤醒时传 false"),
 });
 
 export type FolioToolDeps = {
   loadMeta: (signal?: AbortSignal) => Promise<{ site: FolioStatus; meta: FolioCreateMetaResult }>;
-  createTask: (input: FolioCreateTaskInput, signal?: AbortSignal) => Promise<{ site: FolioStatus; result: FolioCreateTaskResult }>;
+  createTask: (
+    input: FolioCreateTaskInput,
+    signal?: AbortSignal,
+    paseo?: PaseoWakeApiLike | null,
+  ) => Promise<{ site: FolioStatus; result: FolioCreateTaskResult }>;
+  onPaseo?: (paseo: PaseoWakeApiLike | null | undefined) => void;
   appendTimelineCard?: (
     context: { paseo: unknown; agentId: string },
     item: Parameters<Parameters<typeof appendTaskCard>[0]>[0],
@@ -122,6 +130,10 @@ const shortcutToolInput = z.object({
   priority: z.string().optional().describe("优先级文本，可为空"),
   projectId: z.string().optional().describe("所属项目 id；省略则使用预设项目、按工作区目录匹配，或默认项目"),
   autoStart: z.boolean().optional().describe("是否创建后立即尝试启动流程；省略时按快捷映射默认设置"),
+  wakeOnComplete: z
+    .boolean()
+    .optional()
+    .describe("任务到达终态（已完成/已关闭/已失败/已阻塞）后是否自动排队唤醒当前对话，默认 true；用户要求不要唤醒时传 false"),
 });
 
 export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioToolDeps): AgentToolDefinition {
@@ -138,7 +150,9 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
     description: descriptionParts.join(" "),
     input: shortcutToolInput,
     async execute(input, context) {
+      deps.onPaseo?.(context.paseo);
       const autoStart = input.autoStart ?? shortcut.autoStart;
+      const wakeOnComplete = input.wakeOnComplete ?? true;
       const projectId = input.projectId?.trim() || shortcut.defaultProjectId.trim() || undefined;
       const host = await readHostIdentity(context.paseo);
       const { site, result } = await deps.createTask(
@@ -151,6 +165,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
           priority: input.priority,
           templateId: shortcut.templateId,
           autoStart,
+          wakeOnComplete,
           verifyTemplateExists: true,
           shortcutLabel: shortcut.toolName,
           workspacePath: context.agent.cwd,
@@ -161,6 +176,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
           ...(host.hostLabel ? { hostLabel: host.hostLabel } : {}),
         },
         context.signal,
+        context.paseo,
       );
       if (result.state !== "created") {
         const message =
@@ -169,12 +185,16 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
             : result.message;
         return { text: message, isError: true, structuredContent: { state: result.state, message } };
       }
+      const wakeEnabled = result.wakeRegistered;
+      const wakeNote = result.wakeNote;
       const card = taskCardData({
         task: result.task,
         started: result.started,
         autoStart: result.autoStart,
         startError: result.startError,
         folioUrl: site.url,
+        ...(wakeEnabled !== undefined ? { wakeEnabled } : {}),
+        ...(wakeNote !== undefined ? { wakeNote } : {}),
       });
       const timelineWarning = await appendTaskCard(
         async (item) => {
@@ -189,11 +209,16 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
         card,
       );
       const outcome = startOutcome(card);
+      const wakeInfo =
+        wakeEnabled !== undefined || wakeNote !== undefined
+          ? wakeOutcome({ wakeEnabled, wakeNote })
+          : null;
       const lines = [
         `已创建 Folio 任务 ${card.taskId}：${card.title}`,
         `流程模板：${displayName}`,
         `项目：${card.projectName || "未命名项目"}`,
         `启动状态：${outcome.label}，${outcome.detail}`,
+        wakeInfo ? `完成唤醒：${wakeInfo.label}，${wakeInfo.detail}` : "",
         card.folioUrl ? `站点：${card.folioUrl}` : "",
         timelineWarning ? `提示：${timelineWarning}` : "",
       ].filter(Boolean);
@@ -213,6 +238,9 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
           startDetail: outcome.detail,
           folioUrl: card.folioUrl,
           timelineWarning,
+          ...(wakeEnabled !== undefined ? { wakeRegistered: wakeEnabled } : {}),
+          ...(wakeNote !== undefined ? { wakeNote } : {}),
+          ...(wakeInfo ? { wakeLabel: wakeInfo.label } : {}),
         },
       };
     },
@@ -227,6 +255,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
       "查询已配置 Folio 站点的项目和流程模板，用来决定新建任务所属的项目与模板。只读，不创建任务。",
     input: z.object({}),
     async execute(_input, context) {
+      deps.onPaseo?.(context.paseo);
       const { site, meta } = await deps.loadMeta(context.signal);
       if (meta.state !== "ready") {
         return { text: meta.message, isError: true, structuredContent: { state: meta.state, message: meta.message } };
@@ -254,7 +283,9 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
       "在当前已配置的 Folio 站点创建任务。默认 autoStart 为 true，会立即尝试启动流程；用户明确说仅记待办或不要启动时传 autoStart=false。先用自然语言总结讨论，把简洁的说明与验收标准填入 description 和 acceptanceCriteria；不确定项目时先调用 folio_list_projects。",
     input: createTaskToolInput,
     async execute(input, context) {
+      deps.onPaseo?.(context.paseo);
       const autoStart = input.autoStart ?? true;
+      const wakeOnComplete = input.wakeOnComplete ?? true;
       const host = await readHostIdentity(context.paseo);
       const { site, result } = await deps.createTask(
         {
@@ -266,6 +297,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           priority: input.priority,
           templateId: input.templateId,
           autoStart,
+          wakeOnComplete,
           workspacePath: context.agent.cwd,
           agentId: context.agent.id,
           agentTitle: context.agent.title ?? undefined,
@@ -274,22 +306,32 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           ...(host.hostLabel ? { hostLabel: host.hostLabel } : {}),
         },
         context.signal,
+        context.paseo,
       );
       if (result.state !== "created") {
         return { text: result.message, isError: true, structuredContent: { state: result.state, message: result.message } };
       }
+      const wakeEnabled = result.wakeRegistered;
+      const wakeNote = result.wakeNote;
       const card = taskCardData({
         task: result.task,
         started: result.started,
         autoStart: result.autoStart,
         startError: result.startError,
         folioUrl: site.url,
+        ...(wakeEnabled !== undefined ? { wakeEnabled } : {}),
+        ...(wakeNote !== undefined ? { wakeNote } : {}),
       });
       const outcome = startOutcome(card);
+      const wakeInfo =
+        wakeEnabled !== undefined || wakeNote !== undefined
+          ? wakeOutcome({ wakeEnabled, wakeNote })
+          : null;
       const lines = [
         `已创建 Folio 任务 ${card.taskId}：${card.title}`,
         `项目：${card.projectName || "未命名项目"}`,
         `启动状态：${outcome.label}，${outcome.detail}`,
+        wakeInfo ? `完成唤醒：${wakeInfo.label}，${wakeInfo.detail}` : "",
         card.folioUrl ? `站点：${card.folioUrl}` : "",
       ].filter(Boolean);
       return {
@@ -305,6 +347,9 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           startLabel: outcome.label,
           startDetail: outcome.detail,
           folioUrl: card.folioUrl,
+          ...(wakeEnabled !== undefined ? { wakeRegistered: wakeEnabled } : {}),
+          ...(wakeNote !== undefined ? { wakeNote } : {}),
+          ...(wakeInfo ? { wakeLabel: wakeInfo.label } : {}),
         },
       };
     },

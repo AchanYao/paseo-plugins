@@ -274,6 +274,7 @@ describe("agent tool source passthrough", () => {
         priority: undefined,
         templateId: undefined,
         autoStart: true,
+        wakeOnComplete: true,
         workspacePath: "/work/repo",
         agentId: "agent-9",
         agentTitle: "对话",

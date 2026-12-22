@@ -142,6 +142,8 @@ export const folioCreateTaskResultSchema = z.discriminatedUnion("state", [
     startError: z.string(),
     autoStart: z.boolean(),
     timelineWarning: z.string(),
+    wakeRegistered: z.boolean().optional(),
+    wakeNote: z.string().optional(),
   }),
   ...folioProblemOptions,
 ]);
@@ -158,6 +160,7 @@ export const folioCreateTaskInputSchema = z.object({
   autoStart: z.boolean().optional(),
   verifyTemplateExists: z.boolean().optional(),
   shortcutLabel: z.string().optional(),
+  wakeOnComplete: z.boolean().optional(),
   workspacePath: z.string().optional(),
   agentId: z.string().optional(),
   agentTitle: z.string().optional(),
@@ -190,6 +193,8 @@ export const folioTaskCardSchema = z.object({
   autoStart: z.boolean(),
   startError: z.string(),
   folioUrl: z.string(),
+  wakeEnabled: z.boolean().optional(),
+  wakeNote: z.string().optional(),
 });
 export type FolioTaskCard = z.infer<typeof folioTaskCardSchema>;
 
@@ -206,6 +211,12 @@ export const folioCreatePanelParamsSchema = z.object({
   projectId: z.string().optional(),
 });
 export type FolioCreatePanelParams = z.infer<typeof folioCreatePanelParamsSchema>;
+
+export const folioWakeAttachRpc = defineRpc({
+  name: "folio.wake_attach",
+  input: z.object({}),
+  output: z.object({ ok: z.boolean() }),
+});
 
 export type SaveFolioSettings = (
   values: {

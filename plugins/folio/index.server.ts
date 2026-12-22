@@ -3,10 +3,14 @@ import { invalidSettingsStatus, probeFolioStatus } from "./server/probe.js";
 import { loadFolioBoard } from "./server/board.js";
 import { buildFolioTools, sessionInjectionForOpen, type FolioToolDeps } from "./server/agent-tools.js";
 import { createFolioTask, loadFolioCreateMeta } from "./server/create.js";
+import { createTaskWithWake } from "./server/create-flow.js";
 import { applyHostIdentity, readHostIdentity } from "./server/host.js";
+import { resolveFolioAccess } from "./server/access.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./server/site.js";
 import { appendTaskCard } from "./server/timeline.js";
 import { collectLocalTaskAgents, loadFolioTaskAgents, mergeTaskAgents } from "./server/task-agents.js";
+import { createWakeService } from "./server/wake-service.js";
+import { createWakeStore } from "./server/wake-store.js";
 import {
   folioBoardRpc,
   folioCreateMetaRpc,
@@ -14,6 +18,7 @@ import {
   folioSettings,
   folioStatusRpc,
   folioTemplateShortcutsSub,
+  folioWakeAttachRpc,
 } from "./shared/contract.js";
 import { buildSlashCommandSnapshots } from "./shared/template-shortcuts.js";
 import { folioTaskAgentsRpc } from "./shared/task-agents.js";
@@ -21,7 +26,43 @@ import { taskCardData } from "./shared/create.js";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(folioSettings);
-  server.handle(folioStatusRpc, async () => {
+  const wakeStore = createWakeStore({ env: process.env });
+  const wakeService = createWakeService({
+    store: wakeStore,
+    env: process.env,
+    resolveAccess: async () => {
+      const read = await settings.read();
+      if (read.status !== "ready") {
+        return { ok: false, message: invalidSettingsStatus(read.error).message };
+      }
+      const access = await resolveFolioAccess({
+        savedUrl: read.values.url,
+        savedHealthUrl: read.values.healthUrl,
+        savedToken: read.values.token,
+        env: process.env,
+      });
+      if (!access.ok) {
+        return { ok: false, message: access.problem.message };
+      }
+      return {
+        ok: true,
+        healthUrl: access.site.healthUrl,
+        siteUrl: access.site.url,
+        token: access.token,
+      };
+    },
+  });
+  void wakeService.start().catch((error: unknown) => {
+    console.error("[folio] wake service start failed:", error instanceof Error ? error.message : String(error));
+  });
+
+  server.handle(folioWakeAttachRpc, async (_input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    return { ok: true };
+  });
+
+  server.handle(folioStatusRpc, async (_input, context) => {
+    wakeService.capturePaseo(context.paseo);
     const read = await settings.read();
     if (read.status !== "ready") return invalidSettingsStatus(read.error);
     const env = process.env;
@@ -49,7 +90,8 @@ export default function contribute(server: PluginServerContext) {
       configBaseUrl,
     });
   });
-  server.handle(folioBoardRpc, async () => {
+  server.handle(folioBoardRpc, async (_input, context) => {
+    wakeService.capturePaseo(context.paseo);
     const read = await settings.read();
     if (read.status !== "ready") {
       const site = invalidSettingsStatus(read.error);
@@ -62,7 +104,8 @@ export default function contribute(server: PluginServerContext) {
       env: process.env,
     });
   });
-  server.handle(folioCreateMetaRpc, async () => {
+  server.handle(folioCreateMetaRpc, async (_input, context) => {
+    wakeService.capturePaseo(context.paseo);
     const read = await settings.read();
     if (read.status !== "ready") {
       const site = invalidSettingsStatus(read.error);
@@ -75,20 +118,32 @@ export default function contribute(server: PluginServerContext) {
       env: process.env,
     });
   });
-  server.handle(folioCreateTaskRpc, async (input, context) => {
+  const createWithSettings = async (
+    input: Parameters<typeof createFolioTask>[0]["input"],
+    signal?: AbortSignal,
+  ) => {
     const read = await settings.read();
     if (read.status !== "ready") {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    const enrichedInput = applyHostIdentity(input, await readHostIdentity(context.paseo));
-    const outcome = await createFolioTask({
+    return createFolioTask({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
       env: process.env,
-      input: enrichedInput,
+      input,
+      signal,
     });
+  };
+  server.handle(folioCreateTaskRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const enrichedInput = applyHostIdentity(input, await readHostIdentity(context.paseo));
+    const outcome = await createTaskWithWake(
+      { createTask: createWithSettings, wakeService },
+      enrichedInput,
+      { paseo: context.paseo, trustedToolCaller: false },
+    );
     if (outcome.result.state !== "created" || !enrichedInput.agentId?.trim()) return outcome;
     const card = taskCardData({
       task: outcome.result.task,
@@ -96,6 +151,8 @@ export default function contribute(server: PluginServerContext) {
       autoStart: outcome.result.autoStart,
       startError: outcome.result.startError,
       folioUrl: outcome.site.url,
+      ...(outcome.result.wakeRegistered !== undefined ? { wakeEnabled: outcome.result.wakeRegistered } : {}),
+      ...(outcome.result.wakeNote !== undefined ? { wakeNote: outcome.result.wakeNote } : {}),
     });
     const agentId = enrichedInput.agentId.trim();
     const timelineWarning = await appendTaskCard(
@@ -108,6 +165,7 @@ export default function contribute(server: PluginServerContext) {
     };
   });
   server.handle(folioTaskAgentsRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
     const taskId = input.taskId.trim();
     const read = await settings.read();
     if (read.status !== "ready") {
@@ -138,7 +196,8 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(folioTemplateShortcutsSub, async (_input, { push, signal }) => {
+  server.handle(folioTemplateShortcutsSub, async (_input, { paseo, push, signal }) => {
+    wakeService.capturePaseo(paseo);
     let lastSignature = "";
     const emit = async (state: Awaited<ReturnType<typeof settings.read>>) => {
       if (signal.aborted) return;
@@ -165,6 +224,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const toolDeps: FolioToolDeps = {
+    onPaseo: (paseo) => wakeService.capturePaseo(paseo),
     loadMeta: async (signal) => {
       const read = await settings.read();
       if (read.status !== "ready") {
@@ -179,24 +239,16 @@ export default function contribute(server: PluginServerContext) {
         signal,
       });
     },
-    createTask: async (input, signal) => {
-      const read = await settings.read();
-      if (read.status !== "ready") {
-        const site = invalidSettingsStatus(read.error);
-        return { site, result: { state: "unavailable" as const, message: site.message } };
-      }
-      return createFolioTask({
-        savedUrl: read.values.url,
-        savedHealthUrl: read.values.healthUrl,
-        savedToken: read.values.token,
-        env: process.env,
+    createTask: (input, signal, paseo) =>
+      createTaskWithWake(
+        { createTask: createWithSettings, wakeService },
         input,
-        signal,
-      });
-    },
+        { signal, paseo, trustedToolCaller: true },
+      ),
   };
   const baseTools = buildFolioTools(toolDeps);
-  const offHook = server.addHook("agent.open.before", async ({ request }) => {
+  const offOpen = server.addHook("agent.open.before", async ({ request }, context) => {
+    wakeService.capturePaseo(context?.paseo);
     const injection = await sessionInjectionForOpen({
       request,
       readSettings: async () => {
@@ -224,7 +276,29 @@ export default function contribute(server: PluginServerContext) {
         : {}),
     };
   });
+  const offCreate = server.addHook("agent.create.after", async (_payload, context) => {
+    wakeService.capturePaseo(context?.paseo);
+  });
+  const offTurnBefore = server.addHook("agent.turn.before", async (_payload, context) => {
+    wakeService.capturePaseo(context?.paseo);
+  });
+  const offTurnAfter = server.addHook("agent.turn.after", async (_payload, context) => {
+    wakeService.capturePaseo(context?.paseo);
+  });
+  const offArchive = server.addHook("agent.archive.after", async (payload, context) => {
+    wakeService.capturePaseo(context?.paseo);
+    await wakeService.onAgentArchived(payload.agent.id);
+  });
+  const offClose = server.addHook("agent.close.after", async (_payload, context) => {
+    wakeService.capturePaseo(context?.paseo);
+  });
   return () => {
-    offHook();
+    offOpen();
+    offCreate();
+    offTurnBefore();
+    offTurnAfter();
+    offArchive();
+    offClose();
+    wakeService.stop();
   };
 }

@@ -190,6 +190,7 @@ describe("buildFolioTools", () => {
         priority: "high",
         templateId: undefined,
         autoStart: true,
+        wakeOnComplete: true,
         workspacePath: "C:\\work\\repo",
         agentId: "agent-1",
         agentTitle: "Chat",

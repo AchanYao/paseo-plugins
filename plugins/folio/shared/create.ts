@@ -50,14 +50,28 @@ export function defaultProjectForWorkspace(projects: readonly FolioProject[], wo
   return projects.find((project) => project.isDefault) ?? projects[0] ?? null;
 }
 
+export function wakeOutcome(input: { wakeEnabled?: boolean; wakeNote?: string }): {
+  label: "已开启" | "未开启";
+  detail: string;
+  tone: "success" | "muted";
+} {
+  const note = (input.wakeNote ?? "").trim();
+  if (input.wakeEnabled) {
+    return { label: "已开启", detail: note || "到达终态后排队唤醒原对话。", tone: "success" };
+  }
+  return { label: "未开启", detail: note || "未开启完成后自动唤醒。", tone: "muted" };
+}
+
 export function taskCardData(input: {
   task: FolioCreatedTask;
   started: boolean;
   autoStart: boolean;
   startError: string;
   folioUrl: string;
+  wakeEnabled?: boolean;
+  wakeNote?: string;
 }): FolioTaskCard {
-  return {
+  const card: FolioTaskCard = {
     taskId: input.task.id,
     title: input.task.title,
     projectName: input.task.projectName || input.task.projectId,
@@ -66,4 +80,7 @@ export function taskCardData(input: {
     startError: input.startError,
     folioUrl: input.folioUrl,
   };
+  if (input.wakeEnabled !== undefined) card.wakeEnabled = input.wakeEnabled;
+  if (input.wakeNote !== undefined) card.wakeNote = input.wakeNote;
+  return card;
 }
