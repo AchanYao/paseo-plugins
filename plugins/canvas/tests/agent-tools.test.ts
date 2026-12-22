@@ -43,6 +43,9 @@ describe("Canvas agent tool session isolation", () => {
       "canvas_get_annotations",
     ]);
     expect(enabled?.systemPrompt).toBe(CANVAS_SYSTEM_PROMPT);
+    expect(CANVAS_SYSTEM_PROMPT).toContain("无需重复调用 canvas_get_annotations");
+    expect(CANVAS_SYSTEM_PROMPT).toContain("纯方案拍板或媒体时间码审片反馈应直接推进对应工作");
+    expect(CANVAS_SYSTEM_PROMPT).toContain("直接乐观调用 canvas_patch");
 
     const disabled = await toolsAndPromptForSession({
       request: { purpose: "interactive", background: false, labels: {} },
