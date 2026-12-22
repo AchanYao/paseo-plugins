@@ -105,3 +105,19 @@ A local checkout of `plugins/chat-card` can be installed by directory path. The 
 Open the **聊天长图** agent panel (or trigger **生成聊天长图** from the Command Center / `/chat-card` slash command) to pick all or recent conversation turns (`全部` / `近 6 轮` / `近 12 轮` or individual checkboxes), choose theme (`微信经典` / `纸感编辑` / `深墨极简`), layout (`手机长图` / `电脑宽屏`), scale (`2×` / `3×`), contact name, preset model avatar, and optional footer, and preview rendered pages inline using client-native copy/save actions. Generated PNGs are stored inside a private cache directory (`os.tmpdir()/paseo-chat-card`) and automatically pruned to the latest 30 images.
 
 From `plugins/chat-card`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the vendored engine, timeline extraction, cache/security, renderer, and React Native UI tests.
+
+## studio-review
+
+`plugins/studio-review` bridges local staged media drops (`~/Public/drop` by default) and content-factory kits (`~/paseo-scratch/content-factory/kits` by default) into Paseo's native cross-platform UI via a **Studio** sidebar screen, bundle inspector, composer attachment source (`studio-deliverables`), and optional interactive agent tools (`studio_list_deliverables` and `studio_build_review_card`).
+
+Install the plugin from this repository's subdirectory:
+
+```bash
+paseo plugin install git:AchanYao/paseo-plugins:plugins/studio-review
+```
+
+A local checkout of `plugins/studio-review` can be installed by directory path. The manifest has no build step and requires Paseo 0.21.3 or newer with plugins enabled.
+
+All filesystem reads are strictly read-only and confined within configured `dropRoot` and `kitsRoot` using `fs.realpathSync` containment checks, bounded text reads (`<= 64 KiB`), and bounded on-demand SHA256 verification without shell execution. Settings (`dropRoot`, `kitsRoot`, `dropBaseUrl`, `maxBundles`, `enableAgentTools`) support validation and Reset to Defaults, automatically invalidating the scan cache on changes.
+
+From `plugins/studio-review`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the path-confinement, scanner, review-card escaping, settings, agent-tool, server-lifecycle, and client component tests.
