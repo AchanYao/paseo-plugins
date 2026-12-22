@@ -3,6 +3,6 @@
   "name": "Folio",
   "description": "Show and create Folio tasks from Paseo conversations, with an optional interactive agent tool.",
   "requirements": {
-    "paseo": ">=0.19.1"
+    "paseo": ">=0.22.1"
   }
 }

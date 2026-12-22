@@ -112,7 +112,7 @@ export function validateCreateDraft(input: {
 type LayoutTabLike = {
   id: string;
   panelId: string;
-  params: Readonly<Record<string, string | number>>;
+  params: Readonly<Record<string, string | number | undefined>>;
 };
 
 type LayoutPaneLike = {

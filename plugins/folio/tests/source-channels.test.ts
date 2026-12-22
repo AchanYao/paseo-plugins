@@ -229,6 +229,7 @@ function toolContext(paseo: unknown, cwd = "/work/repo"): AgentToolContext {
       metadata: {},
     },
     paseo: paseo as never,
+    notifications: {} as never,
     signal: new AbortController().signal,
   };
 }

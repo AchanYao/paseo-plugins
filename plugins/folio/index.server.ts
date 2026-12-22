@@ -6,6 +6,7 @@ import { createFolioTask, loadFolioCreateMeta } from "./server/create.js";
 import { applyHostIdentity, readHostIdentity } from "./server/host.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./server/site.js";
 import { appendTaskCard } from "./server/timeline.js";
+import { collectLocalTaskAgents, loadFolioTaskAgents, mergeTaskAgents } from "./server/task-agents.js";
 import {
   folioBoardRpc,
   folioCreateMetaRpc,
@@ -13,6 +14,7 @@ import {
   folioSettings,
   folioStatusRpc,
 } from "./shared/contract.js";
+import { folioTaskAgentsRpc } from "./shared/task-agents.js";
 import { taskCardData } from "./shared/create.js";
 
 export default function contribute(server: PluginServerContext) {
@@ -102,6 +104,36 @@ export default function contribute(server: PluginServerContext) {
       site: outcome.site,
       result: { ...outcome.result, timelineWarning },
     };
+  });
+  server.handle(folioTaskAgentsRpc, async (input, context) => {
+    const taskId = input.taskId.trim();
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      const [localAgents, host] = await Promise.all([
+        collectLocalTaskAgents({ paseo: context.paseo, taskId }).catch(() => []),
+        readHostIdentity(context.paseo),
+      ]);
+      return mergeTaskAgents({
+        taskId,
+        currentAgentId: input.currentAgentId,
+        hostLabel: host.hostLabel || host.hostId || "",
+        folioUrl: "",
+        folioState: "degraded",
+        folioMessage: site.message,
+        localAgents,
+        folioDetail: null,
+      });
+    }
+    return loadFolioTaskAgents({
+      taskId,
+      currentAgentId: input.currentAgentId,
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      paseo: context.paseo,
+    });
   });
 
   const tools = buildFolioTools({

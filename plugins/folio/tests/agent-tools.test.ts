@@ -27,6 +27,7 @@ function context(signal: AbortSignal = new AbortController().signal, cwd = "C:\\
       metadata: {},
     },
     paseo: {} as never,
+    notifications: {} as never,
     signal,
   };
 }

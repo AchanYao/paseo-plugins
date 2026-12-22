@@ -4,6 +4,7 @@ import { parseSlashArgs, slashSourceFields } from "./client/create-logic.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
 import { FolioSettingsScreen } from "./client/settings.js";
 import { FolioTaskCardTimeline } from "./client/task-card.js";
+import { FolioTaskAgentsPill } from "./client/task-agents-pill.js";
 import {
   FOLIO_TASK_CARD_KIND,
   FOLIO_TASK_CARD_VERSION,
@@ -71,5 +72,16 @@ export default function contribute(client: PluginClientContext) {
     schema: folioTaskCardSchema,
     Component: FolioTaskCardTimeline,
   });
-  return () => {};
+  const maybeAddComposerPillItem = (client as Partial<PluginClientContext>).addComposerPillItem;
+  const stopPill =
+    typeof maybeAddComposerPillItem === "function"
+      ? maybeAddComposerPillItem.call(client, {
+          id: "task-agents",
+          title: "同任务会话",
+          Component: FolioTaskAgentsPill,
+        })
+      : () => {};
+  return () => {
+    stopPill();
+  };
 }
