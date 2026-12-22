@@ -2,13 +2,19 @@ import type { PluginTheme, PluginTimelineTransformResult } from "@getpaseo/plugi
 import type {
   PluginComposer,
   PluginTimelineTransformerContribution,
+  PluginWorkspaceLayout,
+  PluginWorkspaceLayoutState,
 } from "@getpaseo/plugin/client";
 import {
   VISUAL_LENS_ATTACHMENT_SOURCE_ID,
+  VISUAL_LENS_EXPLORER_PANEL_ID,
+  VISUAL_LENS_EXPLORER_QUALIFIED_PANEL_ID,
+  VISUAL_LENS_PANEL_ID,
   VISUAL_LENS_TOOL_TIMELINE_KIND,
   VISUAL_LENS_TOOL_TIMELINE_VERSION,
   visualLensToolTimelineDataSchema,
   type ToolLensTone,
+  type VisualLensInspectOutput,
   type VisualLensTab,
   type VisualLensToolTimelineData,
 } from "../shared/contract.js";
@@ -146,6 +152,153 @@ export function shouldRefetchOnWatchStatus(
   nextStatus: string,
 ): boolean {
   return nextStatus === "live" && previousStatus !== "live";
+}
+
+function readAgentTabParam(panelId: string, params: Readonly<Record<string, unknown>>): string | null {
+  if (panelId !== "paseo/agent") return null;
+  const raw = params.agentId;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
+
+/**
+ * Selects the agentId of the currently focused workspace tab when it is a `paseo/agent` tab.
+ * Returns `null` when a file, terminal, or other non-agent tab is focused so callers can keep
+ * remembering their last active agent.
+ */
+export function selectFocusedAgentId(state: PluginWorkspaceLayoutState): string | null {
+  if (state.focusedTabId) {
+    const focused = state.tabs.find((tab) => tab.id === state.focusedTabId);
+    if (focused) {
+      return readAgentTabParam(focused.panelId, focused.params);
+    }
+  }
+  return null;
+}
+
+/**
+ * Selects the first open `paseo/agent` tab's agentId in the workspace.
+ */
+export function selectFirstOpenAgentId(state: PluginWorkspaceLayoutState): string | null {
+  for (const tab of state.tabs) {
+    const agentId = readAgentTabParam(tab.panelId, tab.params);
+    if (agentId) return agentId;
+  }
+  return null;
+}
+
+/**
+ * Returns whether the given agentId currently has an open `paseo/agent` tab in the workspace.
+ */
+export function isAgentTabOpen(state: PluginWorkspaceLayoutState, agentId: string | null): boolean {
+  if (!agentId) return false;
+  return state.tabs.some((tab) => readAgentTabParam(tab.panelId, tab.params) === agentId);
+}
+
+/**
+ * Resolves which agent the auto-following Explorer lens should display:
+ * 1. Currently focused `paseo/agent` tab
+ * 2. Previously remembered agent (while still open) so focusing files/terminals doesn't blank the lens
+ * 3. First open `paseo/agent` tab in the workspace
+ */
+export function resolveAutoFollowAgentId(input: {
+  focusedAgentId: string | null;
+  firstOpenAgentId: string | null;
+  lastAgentId: string | null;
+  lastAgentStillOpen?: boolean;
+}): string | null {
+  if (input.focusedAgentId) return input.focusedAgentId;
+  if (input.lastAgentId && input.lastAgentStillOpen !== false) {
+    return input.lastAgentId;
+  }
+  return input.firstOpenAgentId;
+}
+
+/**
+ * Returns true when the Explorer pane is currently visible and showing `visual-lens-live`.
+ */
+export function isVisualLensExplorerActive(state: PluginWorkspaceLayoutState): boolean {
+  if (!state.explorer.visible) return false;
+  const explorerPane = state.panes.find((pane) => pane.kind === "explorer");
+  if (!explorerPane?.activeTabId) return false;
+  const activeTab = state.tabs.find((tab) => tab.id === explorerPane.activeTabId);
+  return (
+    activeTab?.panelId === VISUAL_LENS_EXPLORER_QUALIFIED_PANEL_ID ||
+    activeTab?.panelId === VISUAL_LENS_EXPLORER_PANEL_ID
+  );
+}
+
+/**
+ * Toggles the auto-following Visual Lens Explorer panel in 1 click.
+ * Returns `true` if opened/shown, `false` if hidden.
+ */
+export function toggleVisualLensExplorer(
+  layout: Pick<PluginWorkspaceLayout, "get" | "open" | "explorer">,
+): boolean {
+  if (isVisualLensExplorerActive(layout.get())) {
+    layout.explorer.hide();
+    return false;
+  }
+  layout.open(
+    { panelId: VISUAL_LENS_EXPLORER_PANEL_ID },
+    { placement: { type: "explorer" } },
+  );
+  layout.explorer.show();
+  return true;
+}
+
+/**
+ * Opens Visual Lens in the right-side Explorer dock on desktop layouts, gracefully falling back
+ * to the agent panel beside the active tab on compact layouts or if Explorer open throws.
+ */
+export function openVisualLensExplorer(
+  layout: Pick<PluginWorkspaceLayout, "open" | "explorer">,
+  options: {
+    agentId: string;
+    tab?: VisualLensTab;
+    compact?: boolean;
+  },
+): "explorer" | "beside" {
+  if (!options.compact) {
+    try {
+      layout.open(
+        {
+          panelId: VISUAL_LENS_EXPLORER_PANEL_ID,
+          ...(options.tab ? { params: { tab: options.tab } } : {}),
+        },
+        { placement: { type: "explorer" } },
+      );
+      layout.explorer.show();
+      return "explorer";
+    } catch {
+      // Fall back to agent panel beside chat if Explorer dock is unavailable.
+    }
+  }
+  layout.open(
+    {
+      panelId: VISUAL_LENS_PANEL_ID,
+      params: {
+        agentId: options.agentId,
+        ...(options.tab ? { tab: options.tab } : {}),
+      },
+    },
+    { placement: { type: "beside" } },
+  );
+  return "beside";
+}
+
+/**
+ * Returns true when the live chat footer should stay completely hidden (`null`).
+ */
+export function isQuietVisualLensData(data: VisualLensInspectOutput | null | undefined): boolean {
+  if (!data) return true;
+  return (
+    data.patch.totalFiles === 0 &&
+    data.diagrams.length === 0 &&
+    data.toolLens.failedCalls === 0 &&
+    data.toolLens.slowCalls === 0
+  );
 }
 
 /**

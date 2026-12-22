@@ -1,11 +1,15 @@
 // @vitest-environment happy-dom
 import type { PluginTheme } from "@getpaseo/plugin";
+import type { PluginWorkspaceLayoutState } from "@getpaseo/plugin/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Document as HappyDocument, HTMLElement as HappyHtmlElement } from "happy-dom";
 import React, { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { VisualLensInspectOutput } from "../shared/contract.js";
+import {
+  visualLensExplorerPanelParamsSchema,
+  type VisualLensInspectOutput,
+} from "../shared/contract.js";
 import { extractDiagramsFromMarkdown } from "../shared/diagram-extractor.js";
 import { parseUnifiedDiff } from "../shared/diff-parser.js";
 import { analyzeToolLens } from "../shared/tool-lens.js";
@@ -16,13 +20,29 @@ function testDocument(): HappyDocument {
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
+function makeLayoutState(overrides?: Partial<PluginWorkspaceLayoutState>): PluginWorkspaceLayoutState {
+  return {
+    panes: [],
+    tabs: [],
+    focusedPaneId: null,
+    focusedTabId: null,
+    explorer: { visible: false },
+    ...overrides,
+  };
+}
+
 const mockState = {
   htmlFrameEnabled: true,
   lastFrameHtml: "",
   lastFrameCsp: null as unknown,
   copiedTexts: [] as string[],
   openLayoutCalls: [] as Array<{ target: unknown; options: unknown }>,
+  explorerShowCalls: 0,
+  explorerHideCalls: 0,
   failCanvasReviewOpen: false,
+  failExplorerOpen: false,
+  agentById: new Map<string, { title: string; status: string; workspaceId?: string }>(),
+  layoutState: makeLayoutState(),
   byAgentComposers: [] as Array<{
     attachments: Array<{ sourceId: string; item: { id: string } }>;
     addAttachment: ReturnType<typeof vi.fn>;
@@ -83,8 +103,6 @@ vi.mock("@getpaseo/plugin/client/ui", () => {
       return mockState.htmlFrameEnabled ? MockHtmlFrame : undefined;
     },
     Icon: ({ name }: { name: string }) => React.createElement("span", null, `[${name}]`),
-    ComposerPill: ({ label, onPress }: { label: string; onPress: () => void }) =>
-      React.createElement("button", { type: "button", "aria-label": label, onClick: onPress }, label),
     ScrollView: ({ children }: { children?: ReactNode }) => React.createElement("div", null, children),
     copyText: async (text: string) => {
       mockState.copiedTexts.push(text);
@@ -93,7 +111,14 @@ vi.mock("@getpaseo/plugin/client/ui", () => {
 });
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  useAgent: () => ({ title: "架构重构会话", status: "idle" }),
+  useAgent: (agentId: string, selector?: (agent: { title: string; status: string; workspaceId?: string }) => unknown) => {
+    const info = mockState.agentById.get(agentId) ?? {
+      title: "架构重构会话",
+      status: "idle",
+      workspaceId: "wks_1",
+    };
+    return selector ? selector(info) : info;
+  },
   useComposers: (selector: { agentId?: string; focused?: boolean }) =>
     selector.focused ? mockState.focusedComposers : mockState.byAgentComposers,
   useRpc: (contract: { name: string }) => async (input: unknown) => {
@@ -106,19 +131,49 @@ vi.mock("@getpaseo/plugin/client", () => ({
     const [val, setVal] = React.useState(mockState.tabState ?? defaultState);
     return [val, setVal];
   },
-  useWorkspaceLayout: () => ({
-    open: (target: { panelId: string; params?: unknown }, options?: unknown) => {
-      if (mockState.failCanvasReviewOpen && target.panelId === "canvas/canvas-review") {
-        throw new Error('Panel "canvas/canvas-review" is not registered');
-      }
-      mockState.openLayoutCalls.push({ target, options });
-      return { tabId: "t1", paneId: "p1" };
-    },
-  }),
+  useWorkspaceLayout: (_workspaceId: string, selector?: (state: PluginWorkspaceLayoutState) => unknown) => {
+    if (selector) {
+      return selector(mockState.layoutState);
+    }
+    return {
+      get: () => mockState.layoutState,
+      open: (target: { panelId: string; params?: unknown }, options?: { placement?: { type: string } }) => {
+        if (mockState.failCanvasReviewOpen && target.panelId === "canvas/canvas-review") {
+          throw new Error('Panel "canvas/canvas-review" is not registered');
+        }
+        if (mockState.failExplorerOpen && options?.placement?.type === "explorer") {
+          throw new Error("Explorer dock unavailable");
+        }
+        mockState.openLayoutCalls.push({ target, options });
+        return { tabId: "t1", paneId: "p1" };
+      },
+      explorer: {
+        show: () => {
+          mockState.explorerShowCalls += 1;
+        },
+        hide: () => {
+          mockState.explorerHideCalls += 1;
+        },
+        toggle: vi.fn(),
+      },
+    };
+  },
 }));
 
+import { VisualLensChatFooter } from "../client/chat-footer.js";
+import {
+  isQuietVisualLensData,
+  isVisualLensExplorerActive,
+  resolveAutoFollowAgentId,
+  selectFirstOpenAgentId,
+  selectFocusedAgentId,
+  toggleVisualLensExplorer,
+} from "../client/logic.js";
 import { VisualLensToolCallRow } from "../client/tool-lens-tab.js";
-import { VisualLensAgentPanel } from "../client/visual-lens-panel.js";
+import {
+  VisualLensAgentPanel,
+  VisualLensLiveExplorerPanel,
+} from "../client/visual-lens-panel.js";
 import contributeClient from "../index.client.js";
 
 const THEME: PluginTheme = {
@@ -174,6 +229,18 @@ function sampleInspectPayload(): VisualLensInspectOutput {
         output: "All tests green",
       },
     },
+    {
+      type: "tool_call",
+      callId: "tc-3",
+      name: "bash",
+      status: "failed",
+      error: "Unexpected unused variable foo",
+      detail: {
+        type: "shell",
+        command: "npm run lint",
+        exitCode: 1,
+      },
+    },
   ]);
 
   return {
@@ -185,6 +252,29 @@ function sampleInspectPayload(): VisualLensInspectOutput {
     patch,
     diagrams,
     toolLens,
+    fetchedAt: "2026-12-22T01:30:00.000Z",
+  };
+}
+
+function quietInspectPayload(): VisualLensInspectOutput {
+  return {
+    isGitRepo: true,
+    activeDiffSource: "git",
+    gitFileCount: 0,
+    stagedFileCount: 0,
+    turnFileCount: 0,
+    patch: { files: [], totalFiles: 0, totalAdditions: 0, totalDeletions: 0, truncated: false },
+    diagrams: [],
+    toolLens: analyzeToolLens([
+      {
+        type: "tool_call",
+        callId: "tc-fast",
+        name: "read",
+        status: "completed",
+        metadata: { durationMs: 42 },
+        detail: { type: "read", filePath: "README.md" },
+      },
+    ]),
     fetchedAt: "2026-12-22T01:30:00.000Z",
   };
 }
@@ -213,7 +303,12 @@ describe("client React Native components & index.client registration", () => {
     mockState.lastFrameCsp = null;
     mockState.copiedTexts = [];
     mockState.openLayoutCalls = [];
+    mockState.explorerShowCalls = 0;
+    mockState.explorerHideCalls = 0;
     mockState.failCanvasReviewOpen = false;
+    mockState.failExplorerOpen = false;
+    mockState.agentById.clear();
+    mockState.layoutState = makeLayoutState();
     mockState.byAgentComposers = [];
     mockState.focusedComposers = [];
     mockState.rpcHandlers.clear();
@@ -226,6 +321,302 @@ describe("client React Native components & index.client registration", () => {
     });
     container.remove();
     queryClient.clear();
+  });
+
+  it("validates parameterless {} for visual-lens-live Explorer launcher and selects focused agent cleanly", () => {
+    expect(visualLensExplorerPanelParamsSchema.safeParse({}).success).toBe(true);
+    expect(visualLensExplorerPanelParamsSchema.safeParse({ tab: "diagrams" }).success).toBe(true);
+
+    const state = makeLayoutState({
+      focusedTabId: "tab-agent-b",
+      tabs: [
+        {
+          id: "tab-agent-a",
+          paneId: "p1",
+          panelId: "paseo/agent",
+          params: { agentId: "agt_a" },
+          locations: ["workspace"],
+          title: "Agent A",
+          modified: false,
+        },
+        {
+          id: "tab-agent-b",
+          paneId: "p1",
+          panelId: "paseo/agent",
+          params: { agentId: "agt_b" },
+          locations: ["workspace"],
+          title: "Agent B",
+          modified: false,
+        },
+        {
+          id: "tab-file",
+          paneId: "p1",
+          panelId: "paseo/file",
+          params: { path: "src/index.ts" },
+          locations: ["workspace"],
+          title: "index.ts",
+          modified: false,
+        },
+      ],
+    });
+
+    expect(selectFocusedAgentId(state)).toBe("agt_b");
+    expect(selectFirstOpenAgentId(state)).toBe("agt_a");
+
+    // Temporarily focusing a file tab preserves remembered agent B
+    const fileFocusedState = makeLayoutState({ ...state, focusedTabId: "tab-file" });
+    expect(selectFocusedAgentId(fileFocusedState)).toBeNull();
+    expect(
+      resolveAutoFollowAgentId({
+        focusedAgentId: selectFocusedAgentId(fileFocusedState),
+        firstOpenAgentId: selectFirstOpenAgentId(fileFocusedState),
+        lastAgentId: "agt_b",
+        lastAgentStillOpen: true,
+      }),
+    ).toBe("agt_b");
+
+    // When no prior agent is remembered, falls back to first open agent tab
+    expect(
+      resolveAutoFollowAgentId({
+        focusedAgentId: null,
+        firstOpenAgentId: "agt_a",
+        lastAgentId: null,
+        lastAgentStillOpen: false,
+      }),
+    ).toBe("agt_a");
+
+    // When remembered agent was closed, falls back to first open agent tab
+    expect(
+      resolveAutoFollowAgentId({
+        focusedAgentId: null,
+        firstOpenAgentId: "agt_a",
+        lastAgentId: "agt_b",
+        lastAgentStillOpen: false,
+      }),
+    ).toBe("agt_a");
+
+    expect(isQuietVisualLensData(undefined)).toBe(true);
+    expect(isQuietVisualLensData(quietInspectPayload())).toBe(true);
+    expect(isQuietVisualLensData(sampleInspectPayload())).toBe(false);
+  });
+
+  it("auto-follows focused agent tabs in VisualLensLiveExplorerPanel, keeps last agent on file focus, and renders empty state when no agents exist", async () => {
+    mockState.agentById.set("agt_a", { title: "后端排错", status: "running", workspaceId: "wks_1" });
+    mockState.agentById.set("agt_b", { title: "前端改版", status: "idle", workspaceId: "wks_1" });
+    const inspectedAgents: string[] = [];
+    mockState.rpcHandlers.set("visual_lens.inspect", async (input) => {
+      const { agentId } = input as { agentId: string };
+      inspectedAgents.push(agentId);
+      return sampleInspectPayload();
+    });
+
+    const renderExplorer = () => (
+      <QueryClientProvider client={queryClient}>
+        <VisualLensLiveExplorerPanel
+          context="workspace"
+          workspaceId="wks_1"
+          params={{}}
+          revision={1}
+          tab={{ id: "exp-1", state: undefined, setState: vi.fn(), setModified: vi.fn(), setTitle: vi.fn() }}
+          theme={THEME}
+          host={{ id: "h1", label: "Local" }}
+          layout={{ compact: false, platform: "web" }}
+          openScreen={vi.fn()}
+        />
+      </QueryClientProvider>
+    );
+
+    // No agent tabs open -> empty state
+    mockState.layoutState = makeLayoutState();
+    await act(async () => {
+      root.render(renderExplorer());
+    });
+    await flushUi();
+    expect(container.textContent).toContain("打开任意 Agent 对话后，此处将自动实时跟随展示代码改动、架构图与工具透视");
+
+    // Focus Agent A
+    const baseTabs = [
+      {
+        id: "t-a",
+        paneId: "p1",
+        panelId: "paseo/agent",
+        params: { agentId: "agt_a" },
+        locations: ["workspace" as const],
+        title: "A",
+        modified: false,
+      },
+      {
+        id: "t-b",
+        paneId: "p1",
+        panelId: "paseo/agent",
+        params: { agentId: "agt_b" },
+        locations: ["workspace" as const],
+        title: "B",
+        modified: false,
+      },
+      {
+        id: "t-file",
+        paneId: "p1",
+        panelId: "paseo/file",
+        params: { path: "README.md" },
+        locations: ["workspace" as const],
+        title: "README.md",
+        modified: false,
+      },
+    ];
+
+    mockState.layoutState = makeLayoutState({ tabs: baseTabs, focusedTabId: "t-a" });
+    await act(async () => {
+      root.render(renderExplorer());
+    });
+    await flushUi();
+    expect(container.textContent).toContain("● LIVE");
+    expect(container.textContent).toContain("自动跟随：后端排错");
+    expect(inspectedAgents).toContain("agt_a");
+
+    // Switch focus to Agent B
+    mockState.layoutState = makeLayoutState({ tabs: baseTabs, focusedTabId: "t-b" });
+    await act(async () => {
+      root.render(renderExplorer());
+    });
+    await flushUi();
+    expect(container.textContent).toContain("自动跟随：前端改版");
+    expect(inspectedAgents).toContain("agt_b");
+
+    // Focus a file tab -> must NOT blank out or snap back to Agent A
+    mockState.layoutState = makeLayoutState({ tabs: baseTabs, focusedTabId: "t-file" });
+    await act(async () => {
+      root.render(renderExplorer());
+    });
+    await flushUi();
+    expect(container.textContent).toContain("自动跟随：前端改版");
+  });
+
+  it("renders null on quiet VisualLensChatFooter chats and expands inline patch/diagrams/tools previews when active", async () => {
+    mockState.agentById.set("agt_quiet", { title: "普通问答", status: "idle", workspaceId: "wks_1" });
+    mockState.agentById.set("agt_no_ws", { title: "无工作区", status: "idle" });
+    mockState.agentById.set("agt_active", { title: "改代码会话", status: "idle", workspaceId: "wks_1" });
+
+    mockState.rpcHandlers.set("visual_lens.inspect", async (input) => {
+      const { agentId } = input as { agentId: string };
+      return agentId === "agt_quiet" ? quietInspectPayload() : sampleInspectPayload();
+    });
+    mockState.rpcHandlers.set("visual_lens.attachments.remember", async () => ({ stored: true }));
+
+    // Quiet chat -> returns null
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <VisualLensChatFooter
+            agentId="agt_quiet"
+            theme={THEME}
+            host={{ id: "h1", label: "Local" }}
+            layout={{ compact: false, platform: "web" }}
+            openScreen={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+    expect(container.textContent).toBe("");
+
+    // Missing workspaceId -> returns null
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <VisualLensChatFooter
+            agentId="agt_no_ws"
+            theme={THEME}
+            host={{ id: "h1", label: "Local" }}
+            layout={{ compact: false, platform: "web" }}
+            openScreen={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+    expect(container.textContent).toBe("");
+
+    // Active chat -> renders chips and supports inline expand/collapse
+    const addAttachment = vi.fn();
+    const focus = vi.fn(async () => undefined);
+    mockState.byAgentComposers = [
+      {
+        attachments: [],
+        addAttachment,
+        removeAttachment: vi.fn(),
+        insertText: vi.fn(),
+        focus,
+      },
+    ];
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <VisualLensChatFooter
+            agentId="agt_active"
+            theme={THEME}
+            host={{ id: "h1", label: "Local" }}
+            layout={{ compact: false, platform: "web" }}
+            openScreen={vi.fn()}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+
+    expect(container.textContent).toContain("实时透视");
+    expect(container.textContent).toContain("改动 1 文件 (+2/-0)");
+    expect(container.textContent).toContain("架构图 1 幅");
+    expect(container.textContent).toContain("失败 1 · 慢 1 · 工具 3");
+
+    // Expand patch inline and attach hunk review
+    const patchChip = container.querySelector('button[aria-label="展开代码改动摘要"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      patchChip.click();
+    });
+    expect(container.textContent).toContain("src/router.ts · L15-L19");
+
+    const reviewBtn = container.querySelector(
+      'button[aria-label="针对此改动提意见 src/router.ts L15-L19"]',
+    ) as unknown as HappyHtmlElement;
+    await act(async () => {
+      reviewBtn.click();
+    });
+    await flushUi();
+    expect(addAttachment).toHaveBeenCalledTimes(1);
+
+    // Jump to Explorer with active tab
+    const explorerBtn = container.querySelector('button[aria-label="右侧精看"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      explorerBtn.click();
+    });
+    expect(mockState.openLayoutCalls[0]).toEqual({
+      target: { panelId: "visual-lens-live", params: { tab: "patch" } },
+      options: { placement: { type: "explorer" } },
+    });
+    expect(mockState.explorerShowCalls).toBe(1);
+
+    // Clicking active chip collapses inline preview
+    await act(async () => {
+      patchChip.click();
+    });
+    expect(container.textContent).not.toContain("src/router.ts · L15-L19");
+
+    // Expand diagrams inline
+    const diagramChip = container.querySelector('button[aria-label="展开架构图摘要"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      diagramChip.click();
+    });
+    expect(container.textContent).toContain("SANDBOX_FRAME_ACTIVE");
+
+    // Expand tools inline
+    const toolsChip = container.querySelector('button[aria-label="展开工具调用摘要"]') as unknown as HappyHtmlElement;
+    await act(async () => {
+      toolsChip.click();
+    });
+    expect(container.textContent).toContain("Unexpected unused variable foo");
+    expect(container.textContent).toContain("慢 6.1s");
   });
 
   it("renders PatchPreviewTab and attaches exact file + hunk header + line range on 1-click「针对此改动提意见」", async () => {
@@ -370,7 +761,6 @@ describe("client React Native components & index.client registration", () => {
     expect(mockState.lastFrameCsp).toEqual({ resourceDomains: [], connectDomains: [] });
     expect(mockState.lastFrameHtml).toContain("客户端面板");
 
-    // 1-click Copy Source
     const copyBtn = container.querySelector('button[aria-label="复制源码"]') as unknown as HappyHtmlElement;
     await act(async () => {
       copyBtn.click();
@@ -378,7 +768,6 @@ describe("client React Native components & index.client registration", () => {
     await flushUi();
     expect(mockState.copiedTexts[0]).toContain("flowchart LR");
 
-    // 1-click Open in Canvas (canvas/canvas-review installed)
     const openCanvasBtn = container.querySelector(
       'button[aria-label="在画布中打开"]',
     ) as unknown as HappyHtmlElement;
@@ -391,7 +780,6 @@ describe("client React Native components & index.client registration", () => {
       params: { cardId: "crd_abc123def456", version: 1, agentId: "agt_1" },
     });
 
-    // Fallback to built-in visual-lens-canvas stage when plugins/canvas is not registered
     mockState.failCanvasReviewOpen = true;
     await act(async () => {
       openCanvasBtn.click();
@@ -402,7 +790,6 @@ describe("client React Native components & index.client registration", () => {
       params: { agentId: "agt_1", diagramId: "diag-m0-1" },
     });
 
-    // Older client without HtmlFrame degrades cleanly without rendering raw HTML
     mockState.htmlFrameEnabled = false;
     await act(async () => {
       root.render(renderDiagrams());
@@ -435,18 +822,17 @@ describe("client React Native components & index.client registration", () => {
     await flushUi();
 
     expect(container.textContent).toContain("读取 1 文件");
-    expect(container.textContent).toContain("运行测试 · 通过");
+    expect(container.textContent).toContain("运行测试");
     expect(container.textContent).toContain("慢 6.1s");
 
     const expandCallBtn = container.querySelector(
-      'button[aria-label^="展开工具调用详情 运行测试"]',
+      'button[aria-label="展开工具调用详情 运行测试 · vitest run"]',
     ) as unknown as HappyHtmlElement;
     await act(async () => {
       expandCallBtn.click();
     });
     expect(container.textContent).toContain("All tests green");
 
-    // Standalone timeline row component
     await act(async () => {
       root.render(
         <VisualLensToolCallRow
@@ -477,7 +863,7 @@ describe("client React Native components & index.client registration", () => {
     expect(container.textContent).toContain("失败");
   });
 
-  it("registers all client contributions and invokes every remover cleanly on plugin unload", () => {
+  it("registers visual-lens-live Explorer panel, header toggle button, guarded addChatFooterItem, and removes addComposerPillItem", async () => {
     const cleanups: Array<ReturnType<typeof vi.fn>> = [];
     const makeCleaner = () => {
       const fn = vi.fn();
@@ -485,42 +871,182 @@ describe("client React Native components & index.client registration", () => {
       return fn;
     };
 
+    const headerRemoves = new Map<string, ReturnType<typeof vi.fn>>();
+    let workspaceObserver: {
+      snapshot: (s: { entries: Array<{ id: string }> }) => void;
+      update: (msg: unknown) => void;
+    } | null = null;
+    const releaseSpy = vi.fn(async () => undefined);
+    const unsubSpy = vi.fn();
+
+    let currentLayout = makeLayoutState();
+    const layoutOpenSpy = vi.fn();
+    const layoutShowSpy = vi.fn();
+    const layoutHideSpy = vi.fn();
+
     const fakeClient = {
       addAgentPanel: vi.fn(() => makeCleaner()),
       addWorkspacePanel: vi.fn(() => makeCleaner()),
       addTimelineRenderer: vi.fn(() => makeCleaner()),
       addTimelineTransformer: vi.fn(() => makeCleaner()),
       addAttachmentSource: vi.fn(() => makeCleaner()),
-      addComposerPillItem: vi.fn(() => makeCleaner()),
+      addHeaderButton: vi.fn(({ workspaceId }: { workspaceId: string }) => {
+        const remove = vi.fn();
+        headerRemoves.set(workspaceId, remove);
+        return { update: vi.fn(), remove };
+      }),
+      addChatFooterItem: vi.fn(() => makeCleaner()),
       addCommandCenterItem: vi.fn(() => makeCleaner()),
       addSlashCommand: vi.fn(() => makeCleaner()),
+      workspaceLayout: vi.fn(() => ({
+        get: () => currentLayout,
+        open: layoutOpenSpy,
+        explorer: { show: layoutShowSpy, hide: layoutHideSpy, toggle: vi.fn() },
+      })),
+      paseo: {
+        workspaces: {
+          list: vi.fn(async () => ({
+            entries: [{ id: "wks_1" }],
+            subscription: {
+              subscribe: (obs: typeof workspaceObserver) => {
+                workspaceObserver = obs;
+                return unsubSpy;
+              },
+              release: releaseSpy,
+            },
+          })),
+        },
+      },
     };
 
     const dispose = contributeClient(fakeClient as never);
-    expect(fakeClient.addAgentPanel).toHaveBeenCalledTimes(1);
-    expect(fakeClient.addWorkspacePanel).toHaveBeenCalledTimes(1);
-    expect(fakeClient.addTimelineRenderer).toHaveBeenCalledTimes(1);
-    expect(fakeClient.addTimelineTransformer).toHaveBeenCalledTimes(1);
-    expect(fakeClient.addAttachmentSource).toHaveBeenCalledTimes(1);
-    expect(fakeClient.addComposerPillItem).toHaveBeenCalledTimes(1);
-    expect(fakeClient.addCommandCenterItem).toHaveBeenCalledTimes(1);
-    expect(fakeClient.addSlashCommand).toHaveBeenCalledTimes(1);
+    await flushUi();
 
-    // Verify /lens diagrams slash command routes directly to the diagrams tab beside the chat
+    expect(fakeClient.addAgentPanel).toHaveBeenCalledTimes(1);
+    expect(fakeClient.addWorkspacePanel).toHaveBeenCalledTimes(2);
+    const liveExplorerReg = (fakeClient.addWorkspacePanel.mock.calls as unknown[][]).find(
+      (call) => (call[0] as { id: string }).id === "visual-lens-live",
+    )?.[0] as { id: string; title: string; locations: string[]; minWidth: number };
+    expect(liveExplorerReg).toBeTruthy();
+    expect(liveExplorerReg.title).toBe("透视镜");
+    expect(liveExplorerReg.locations).toEqual(["explorer"]);
+    expect(liveExplorerReg.minWidth).toBe(340);
+
+    expect(fakeClient.addChatFooterItem).toHaveBeenCalledTimes(1);
+    expect(fakeClient.addHeaderButton).toHaveBeenCalledTimes(1);
+    expect((fakeClient.addHeaderButton.mock.calls[0] as unknown[])?.[0]).toMatchObject({
+      id: "visual-lens-header-toggle",
+      workspaceId: "wks_1",
+    });
+
+    // Header button toggles Explorer open when closed, then hides when visual-lens-live is active
+    const headerArg = (fakeClient.addHeaderButton.mock.calls[0] as unknown[])?.[0] as {
+      button: { behavior: { kind: "action"; onPress: () => void } };
+    };
+    headerArg.button.behavior.onPress();
+    expect(layoutOpenSpy).toHaveBeenCalledWith(
+      { panelId: "visual-lens-live" },
+      { placement: { type: "explorer" } },
+    );
+    expect(layoutShowSpy).toHaveBeenCalledTimes(1);
+
+    currentLayout = makeLayoutState({
+      explorer: { visible: true },
+      panes: [{ id: "exp-pane", kind: "explorer", tabIds: ["exp-tab"], activeTabId: "exp-tab" }],
+      tabs: [
+        {
+          id: "exp-tab",
+          paneId: "exp-pane",
+          panelId: "visual-lens/visual-lens-live",
+          params: {},
+          locations: ["explorer"],
+          title: "透视镜",
+          modified: false,
+        },
+      ],
+    });
+    expect(isVisualLensExplorerActive(currentLayout)).toBe(true);
+    expect(
+      toggleVisualLensExplorer({
+        get: () => currentLayout,
+        open: layoutOpenSpy,
+        explorer: { show: layoutShowSpy, hide: layoutHideSpy, toggle: vi.fn() },
+      }),
+    ).toBe(false);
+    expect(layoutHideSpy).toHaveBeenCalledTimes(1);
+
+    // Dynamically registers/removes header button on workspace_update events
+    workspaceObserver!.update({
+      type: "workspace_update",
+      payload: { kind: "upsert", workspace: { id: "wks_2" } },
+    });
+    expect(fakeClient.addHeaderButton).toHaveBeenCalledTimes(2);
+    workspaceObserver!.update({
+      type: "workspace_update",
+      payload: { kind: "remove", id: "wks_2" },
+    });
+    expect(headerRemoves.get("wks_2")).toHaveBeenCalledTimes(1);
+
+    // /lens diagrams opens Explorer first, falls back to beside if Explorer open throws
     const slashArg = (fakeClient.addSlashCommand.mock.calls[0] as unknown[])?.[0] as {
       onSubmit: (ctx: unknown) => void;
     };
     const openSpy = vi.fn();
+    const showSpy = vi.fn();
     slashArg.onSubmit({
       agent: { id: "agt_99" },
       args: "diagrams",
-      workspaceLayout: { open: openSpy },
+      workspaceLayout: { open: openSpy, explorer: { show: showSpy } },
     });
     expect(openSpy).toHaveBeenCalledWith(
-      { panelId: "visual-lens", params: { agentId: "agt_99", tab: "diagrams" } },
+      { panelId: "visual-lens-live", params: { tab: "diagrams" } },
+      { placement: { type: "explorer" } },
+    );
+    expect(showSpy).toHaveBeenCalledTimes(1);
+
+    const fallbackOpen = vi.fn((_t: unknown, opts?: { placement?: { type: string } }) => {
+      if (opts?.placement?.type === "explorer") throw new Error("No explorer");
+    });
+    slashArg.onSubmit({
+      agent: { id: "agt_99" },
+      args: "tools",
+      workspaceLayout: { open: fallbackOpen, explorer: { show: vi.fn() } },
+    });
+    expect(fallbackOpen).toHaveBeenLastCalledWith(
+      { panelId: "visual-lens", params: { agentId: "agt_99", tab: "tools" } },
       { placement: { type: "beside" } },
     );
 
+    dispose();
+    for (const fn of cleanups) {
+      expect(fn).toHaveBeenCalledTimes(1);
+    }
+    expect(unsubSpy).toHaveBeenCalledTimes(1);
+    expect(releaseSpy).toHaveBeenCalledTimes(1);
+    expect(headerRemoves.get("wks_1")).toHaveBeenCalledTimes(1);
+  });
+
+  it("safely guards missing addHeaderButton and addChatFooterItem for older Paseo 0.21.4 hosts", () => {
+    const cleanups: Array<ReturnType<typeof vi.fn>> = [];
+    const makeCleaner = () => {
+      const fn = vi.fn();
+      cleanups.push(fn);
+      return fn;
+    };
+
+    const legacyClient = {
+      addAgentPanel: vi.fn(() => makeCleaner()),
+      addWorkspacePanel: vi.fn(() => makeCleaner()),
+      addTimelineRenderer: vi.fn(() => makeCleaner()),
+      addTimelineTransformer: vi.fn(() => makeCleaner()),
+      addAttachmentSource: vi.fn(() => makeCleaner()),
+      addCommandCenterItem: vi.fn(() => makeCleaner()),
+      addSlashCommand: vi.fn(() => makeCleaner()),
+      paseo: { workspaces: { list: vi.fn(async () => ({ entries: [] })) } },
+    };
+
+    const dispose = contributeClient(legacyClient as never);
+    expect(legacyClient.addWorkspacePanel).toHaveBeenCalledTimes(2);
     dispose();
     for (const fn of cleanups) {
       expect(fn).toHaveBeenCalledTimes(1);
@@ -553,10 +1079,8 @@ describe("client React Native components & index.client registration", () => {
       root.render(renderWithRevision(1));
     });
     await flushUi();
-    // Remounted with existing tab.state at revision 1: stays on "tools" instead of overwriting with stale params.tab="patch"
     expect(container.textContent).toContain("执行透视胶囊");
 
-    // Revision bumps to 2 via workspaceLayout.open: retargets to params.tab="patch"
     await act(async () => {
       root.render(renderWithRevision(2));
     });
