@@ -1,0 +1,8 @@
+{
+  "id": "visual-lens",
+  "name": "透视镜 Visual Lens",
+  "description": "Unified agent lens for workspace and turn unified diffs, offline-safe Mermaid/SVG/ASCII diagrams, and executive tool-call summaries.",
+  "requirements": {
+    "paseo": ">=0.21.3"
+  }
+}
