@@ -20,7 +20,7 @@ import {
 } from "../shared/contract.js";
 import type { DiagramThemeTokens } from "../shared/diagram-sandbox.js";
 import type { PatchAttachmentItem } from "../shared/diff-parser.js";
-import { classifyToolCall, type TimelineToolCarrier } from "../shared/tool-lens.js";
+import { classifyToolCall, type TimelineToolCarrier, type ToolLensSummary } from "../shared/tool-lens.js";
 
 export type RawToolCallTimelineItem = Parameters<
   PluginTimelineTransformerContribution<"tool_call">["transform"]
@@ -299,6 +299,31 @@ export function isQuietVisualLensData(data: VisualLensInspectOutput | null | und
     data.toolLens.failedCalls === 0 &&
     data.toolLens.slowCalls === 0
   );
+}
+
+/**
+ * Formats the live session-wide tool summary label displayed directly on the pinned ComposerPill.
+ * Returns an empty string when `totalCalls === 0` so the pill stays hidden.
+ */
+export function formatSessionToolPillLabel(toolLens: ToolLensSummary): string {
+  const { totalCalls, failedCalls, slowCalls, uniqueFilesRead, uniqueFilesModified } = toolLens;
+  if (totalCalls === 0) return "";
+  if (failedCalls > 0 && slowCalls > 0) {
+    return `工具 ${totalCalls} · 失败 ${failedCalls} · 慢 ${slowCalls}`;
+  }
+  if (failedCalls > 0) {
+    return `工具 ${totalCalls} · 失败 ${failedCalls}`;
+  }
+  if (slowCalls > 0) {
+    return `工具 ${totalCalls} · 慢 ${slowCalls}`;
+  }
+  if (uniqueFilesRead > 0 || uniqueFilesModified > 0) {
+    const fileParts: string[] = [];
+    if (uniqueFilesRead > 0) fileParts.push(`读 ${uniqueFilesRead}`);
+    if (uniqueFilesModified > 0) fileParts.push(`改 ${uniqueFilesModified}`);
+    return `工具 ${totalCalls} · ${fileParts.join(" ")}`;
+  }
+  return `工具 ${totalCalls}`;
 }
 
 /**

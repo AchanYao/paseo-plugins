@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerVisualLensServer } from "../index.server.js";
+import { registerVisualLensServer, selectLatestTurnItems } from "../index.server.js";
 import {
   exportDiagramToCanvasStore,
   PatchAttachmentMemoryStore,
@@ -231,12 +231,14 @@ describe("server/git-diff & server RPC handlers", () => {
     )) as {
       activeDiffSource: string;
       patch: { totalFiles: number };
+      latestTurnPatch: { totalFiles: number };
       diagrams: Array<{ title: string }>;
       toolLens: { totalCalls: number };
     };
 
     expect(res.activeDiffSource).toBe("turns");
     expect(res.patch.totalFiles).toBe(1);
+    expect(res.latestTurnPatch.totalFiles).toBe(1);
     expect(res.diagrams).toHaveLength(1);
     expect(res.diagrams[0]?.title).toContain("活跃节点");
     expect(res.toolLens.totalCalls).toBe(1);
@@ -279,5 +281,117 @@ describe("server/git-diff & server RPC handlers", () => {
     ) as () => void;
     cleanup();
     expect(unsubscribeTimeline).toHaveBeenCalledTimes(1);
+  });
+
+  it("selects only the latest turn items by turnId and falls back cleanly after the last user_message", async () => {
+    // 1. Multiple turnIds: retired entry at the end must be ignored; only latest active turnId is kept
+    const byTurnId = selectLatestTurnItems(
+      [
+        { seqStart: 1, turnId: "turn-1", item: { type: "tool_call", callId: "t1-a" } },
+        { seqStart: 2, turnId: "turn-2", item: { type: "tool_call", callId: "t2-a" } },
+        { seqStart: 3, turnId: null, item: { type: "assistant_message", text: "no turn id noise" } },
+        { seqStart: 4, turnId: "turn-2", item: { type: "tool_call", callId: "t2-b" } },
+        { seqStart: 5, turnId: "turn-3-retired", item: { type: "tool_call", callId: "t3-dead" } },
+      ],
+      [{ retireFromSeq: 5, seq: 6 }],
+    );
+    expect(byTurnId.map((item) => (item as { callId?: string }).callId)).toEqual(["t2-a", "t2-b"]);
+
+    // 2. Fallback without turnId: take active entries strictly after last user_message
+    const afterUserMsg = selectLatestTurnItems([
+      { seqStart: 1, item: { type: "user_message", text: "first" } },
+      { seqStart: 2, item: { type: "tool_call", callId: "old-edit" } },
+      { seqStart: 3, item: { type: "user_message", text: "second" } },
+      { seqStart: 4, item: { type: "tool_call", callId: "new-edit" } },
+      { seqStart: 5, item: { type: "assistant_message", text: "done" } },
+    ]);
+    expect(afterUserMsg.map((item) => item.type)).toEqual(["tool_call", "assistant_message"]);
+    expect((afterUserMsg[0] as { callId?: string }).callId).toBe("new-edit");
+
+    // 3. Fallback without turnId or user_message: return all active entries
+    const noUserMsg = selectLatestTurnItems([
+      { seqStart: 1, item: { type: "tool_call", callId: "only-edit" } },
+      { seqStart: 2, item: { type: "assistant_message", text: "ok" } },
+    ]);
+    expect(noUserMsg).toHaveLength(2);
+
+    // 4. End-to-end RPC returns latestTurnPatch with ONLY latest turn edits while patch keeps full diff
+    const plainDir = await makeTempDir("vl-latest-turn-ws-");
+    const handlers = new Map<string, (input: unknown, ctx: unknown) => unknown>();
+    registerVisualLensServer({
+      handle: (contract: { name: string }, handler: (input: unknown, ctx: unknown) => unknown) => {
+        handlers.set(contract.name, handler);
+      },
+    } as never);
+
+    const mockPaseo = {
+      workspaces: {
+        ref: () => ({
+          directory: plainDir,
+          current: () => ({ workspaceDirectory: plainDir }),
+          refresh: async () => ({ workspaceDirectory: plainDir }),
+        }),
+      },
+      agents: {
+        ref: () => ({
+          timeline: {
+            refetch: async () => ({
+              agent: { cwd: plainDir, workspaceId: "wks_lt" },
+              retirements: [],
+              entries: [
+                {
+                  seqStart: 1,
+                  turnId: "turn-1",
+                  item: {
+                    type: "tool_call",
+                    callId: "c-old",
+                    name: "edit",
+                    status: "completed",
+                    detail: {
+                      type: "edit",
+                      filePath: `${plainDir}/src/old-turn.ts`,
+                      oldString: "export const a = 1;",
+                      newString: "export const a = 2;",
+                    },
+                  },
+                },
+                {
+                  seqStart: 2,
+                  turnId: "turn-2",
+                  item: {
+                    type: "tool_call",
+                    callId: "c-new",
+                    name: "edit",
+                    status: "completed",
+                    detail: {
+                      type: "edit",
+                      filePath: `${plainDir}/src/latest-turn.ts`,
+                      oldString: "export const b = 1;",
+                      newString: "export const b = 2;",
+                    },
+                  },
+                },
+              ],
+            }),
+            subscribe: () => vi.fn(),
+          },
+        }),
+      },
+    };
+
+    const inspectHandler = handlers.get("visual_lens.inspect")!;
+    const res = (await inspectHandler(
+      { workspaceId: "wks_lt", agentId: "agt_lt", diffSource: "auto", timelineLimit: 100 },
+      { paseo: mockPaseo },
+    )) as {
+      patch: { files: Array<{ displayPath: string }> };
+      latestTurnPatch: { files: Array<{ displayPath: string }> };
+    };
+
+    expect(res.patch.files.map((f) => f.displayPath)).toEqual([
+      "src/old-turn.ts",
+      "src/latest-turn.ts",
+    ]);
+    expect(res.latestTurnPatch.files.map((f) => f.displayPath)).toEqual(["src/latest-turn.ts"]);
   });
 });

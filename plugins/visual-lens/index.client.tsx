@@ -8,6 +8,7 @@ import {
   transformNoisyRawToolCall,
 } from "./client/logic.js";
 import { VisualLensToolCallRow } from "./client/tool-lens-tab.js";
+import { VisualLensToolComposerPill } from "./client/tool-pill.js";
 import {
   VisualLensAgentPanel,
   VisualLensLiveExplorerPanel,
@@ -18,6 +19,7 @@ import {
   VISUAL_LENS_EXPLORER_PANEL_ID,
   VISUAL_LENS_HEADER_TOGGLE_ID,
   VISUAL_LENS_PANEL_ID,
+  VISUAL_LENS_TOOL_PILL_ID,
   VISUAL_LENS_TOOL_TIMELINE_KIND,
   VISUAL_LENS_TOOL_TIMELINE_VERSION,
   visualLensCanvasPanelParamsSchema,
@@ -178,6 +180,16 @@ export default function contribute(client: PluginClientContext) {
         })
       : () => {};
 
+  const maybeAddComposerPillItem = (client as Partial<PluginClientContext>).addComposerPillItem;
+  const removeToolPill =
+    typeof maybeAddComposerPillItem === "function"
+      ? maybeAddComposerPillItem.call(client, {
+          id: VISUAL_LENS_TOOL_PILL_ID,
+          title: "本会话工具调用",
+          Component: VisualLensToolComposerPill,
+        })
+      : () => {};
+
   const removeCommandCenter = client.addCommandCenterItem({
     id: "visual-lens-open",
     title: "打开透视镜 Visual Lens",
@@ -219,6 +231,7 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     removeSlashCommand();
     removeCommandCenter();
+    removeToolPill();
     removeChatFooter();
     removeHeaderToggle();
     removeAttachmentSource();

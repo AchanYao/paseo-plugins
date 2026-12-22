@@ -35,7 +35,7 @@ export interface PatchPreviewTabProps {
   onChangeDiffSource: (mode: DiffSourceMode) => void;
 }
 
-function statusBadgeMeta(
+export function statusBadgeMeta(
   status: DiffFileStatus,
   theme: PluginTheme,
 ): { label: string; color: string } {
