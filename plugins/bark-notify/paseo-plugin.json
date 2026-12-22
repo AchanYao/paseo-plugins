@@ -1,0 +1,8 @@
+{
+  "id": "bark-notify",
+  "name": "Bark Notify",
+  "description": "Multi-channel agent event notifications via Bark push, macOS Notification Center, and custom webhooks with quiet hours, cooldown deduplication, and redacted delivery logs.",
+  "requirements": {
+    "paseo": ">=0.21.3"
+  }
+}
