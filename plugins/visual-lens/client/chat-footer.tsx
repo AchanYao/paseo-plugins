@@ -15,7 +15,6 @@ import {
   visualLensRememberAttachmentRpc,
   visualLensWatchAgentSub,
   type VisualLensInspectOutput,
-  type VisualLensTab,
 } from "../shared/contract.js";
 import {
   buildHunkReviewAttachment,
@@ -23,19 +22,15 @@ import {
   type DiffFileEntry,
   type DiffHunk,
 } from "../shared/diff-parser.js";
-import { formatDurationBadge } from "../shared/tool-lens.js";
-import { DiagramSandboxView } from "./diagram-tab.js";
 import {
   attachPatchHunkToComposer,
-  isQuietVisualLensData,
   openVisualLensExplorer,
   resolveAgentComposer,
   shouldRefetchOnWatchStatus,
 } from "./logic.js";
-import { DiffLineRow } from "./patch-tab.js";
+import { DiffLineRow, statusBadgeMeta } from "./patch-tab.js";
 
 const INLINE_DIFF_LINE_LIMIT = 14;
-const INLINE_TOOL_ROW_LIMIT = 5;
 
 function FooterPatchInlinePreview({
   agentId,
@@ -59,6 +54,7 @@ function FooterPatchInlinePreview({
   const hunk: DiffHunk | undefined = file.hunks[0];
   const visibleLines = hunk ? hunk.lines.slice(0, INLINE_DIFF_LINE_LIMIT) : [];
   const hiddenLineCount = hunk ? Math.max(0, hunk.lines.length - visibleLines.length) : 0;
+  const extraHunkCount = Math.max(0, file.hunks.length - 1);
 
   const handleReviewHunk = async () => {
     if (!hunk) return;
@@ -98,16 +94,14 @@ function FooterPatchInlinePreview({
         }}
       >
         <Text
-          numberOfLines={1}
           style={{
-            color: theme.colors.foreground,
-            fontSize: smFont,
-            fontWeight: "700",
+            color: theme.colors.foregroundMuted,
+            fontSize: smFont - 1,
+            fontWeight: "600",
             flexShrink: 1,
           }}
         >
-          {file.displayPath}
-          {hunk ? ` · ${formatHunkLineRange(hunk)}` : ""}
+          {hunk ? `${file.displayPath} · ${formatHunkLineRange(hunk)}` : file.displayPath}
         </Text>
         {hunk ? (
           <Pressable
@@ -160,10 +154,13 @@ function FooterPatchInlinePreview({
           {visibleLines.map((line, index) => (
             <DiffLineRow key={`${hunk.id}-${index}`} line={line} theme={theme} codeFont={codeFont} />
           ))}
-          {hiddenLineCount > 0 ? (
+          {hiddenLineCount > 0 || extraHunkCount > 0 ? (
             <View style={{ paddingHorizontal: 10, paddingVertical: 4, backgroundColor: theme.colors.surface1 }}>
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 1 }}>
-                已折叠其余 {hiddenLineCount} 行，点击右上角「右侧精看 →」查看完整改动
+                {hiddenLineCount > 0 ? `已折叠其余 ${hiddenLineCount} 行` : ""}
+                {hiddenLineCount > 0 && extraHunkCount > 0 ? "，" : ""}
+                {extraHunkCount > 0 ? `另有 ${extraHunkCount} 个改动块` : ""}
+                ，点击右上角「右侧精看 →」查看完整改动
               </Text>
             </View>
           ) : null}
@@ -187,212 +184,62 @@ function FooterPatchInlinePreview({
 function VisualLensChatFooterContent({
   workspaceId,
   agentId,
-  data,
+  latestTurnPatch,
   theme,
   layout,
 }: {
   workspaceId: string;
   agentId: string;
-  data: VisualLensInspectOutput;
+  latestTurnPatch: VisualLensInspectOutput["latestTurnPatch"];
   theme: PluginTheme;
   layout: PluginChatFooterItemProps["layout"];
 }) {
   const workspaceLayout = useWorkspaceLayout(workspaceId);
-  const [expandedTab, setExpandedTab] = useState<VisualLensTab | null>(null);
+  const [expandedFileIds, setExpandedFileIds] = useState<Set<string>>(() => new Set());
 
   const smFont = theme.fontSize?.sm ?? 12;
-  const hasPatch = data.patch.totalFiles > 0;
-  const hasDiagrams = data.diagrams.length > 0;
-  const hasTools =
-    data.toolLens.failedCalls > 0 ||
-    data.toolLens.slowCalls > 0 ||
-    data.toolLens.totalCalls > 0;
+  const { files, totalAdditions, totalDeletions } = latestTurnPatch;
 
-  const toggleChip = (tab: VisualLensTab) => {
-    setExpandedTab((prev) => (prev === tab ? null : tab));
+  const toggleFile = (fileId: string) => {
+    setExpandedFileIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(fileId)) {
+        next.delete(fileId);
+      } else {
+        next.add(fileId);
+      }
+      return next;
+    });
   };
-
-  const statusDotColor =
-    data.toolLens.failedCalls > 0
-      ? theme.colors.statusDanger
-      : data.toolLens.slowCalls > 0
-        ? theme.colors.statusWarning
-        : theme.colors.statusSuccess;
-
-  const toolChipLabel = `${
-    data.toolLens.failedCalls > 0 ? `失败 ${data.toolLens.failedCalls} · ` : ""
-  }${data.toolLens.slowCalls > 0 ? `慢 ${data.toolLens.slowCalls} · ` : ""}工具 ${data.toolLens.totalCalls}`;
-
-  const topFile = data.patch.files[0];
-  const topDiagram = data.diagrams[0];
-  const prioritizedTools = [
-    ...data.toolLens.calls.filter((call) => call.status === "failed"),
-    ...data.toolLens.calls.filter((call) => call.status !== "failed" && call.isSlow),
-  ];
-  const toolRows = (prioritizedTools.length > 0 ? prioritizedTools : data.toolLens.calls).slice(
-    0,
-    INLINE_TOOL_ROW_LIMIT,
-  );
 
   return (
     <View
       style={{
         marginTop: 8,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        overflow: "hidden",
+        gap: 6,
       }}
     >
-      {/* Compact live summary row */}
+      {/* Compact header row */}
       <View
         style={{
-          paddingHorizontal: 10,
-          paddingVertical: 7,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           flexWrap: "wrap",
           gap: 8,
+          paddingHorizontal: 2,
         }}
       >
-        <View
+        <Text
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            flexWrap: "wrap",
-            gap: 6,
+            color: theme.colors.foregroundMuted,
+            fontSize: smFont - 1,
+            fontWeight: "600",
             flexShrink: 1,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingRight: 2 }}>
-            <View
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 999,
-                backgroundColor: statusDotColor,
-              }}
-            />
-            <Text style={{ color: theme.colors.foreground, fontSize: smFont - 1, fontWeight: "700" }}>
-              实时透视
-            </Text>
-          </View>
-
-          {hasPatch ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="展开代码改动摘要"
-              accessibilityState={{ expanded: expandedTab === "patch" }}
-              onPress={() => toggleChip("patch")}
-              style={{
-                minHeight: layout.compact ? 34 : 24,
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: expandedTab === "patch" ? theme.colors.accent : theme.colors.border,
-                backgroundColor:
-                  expandedTab === "patch" ? theme.colors.accent : theme.colors.surface0,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text
-                style={{
-                  color:
-                    expandedTab === "patch"
-                      ? theme.colors.accentForeground
-                      : theme.colors.foreground,
-                  fontSize: smFont - 1,
-                  fontWeight: "600",
-                }}
-              >
-                改动 {data.patch.totalFiles} 文件 (+{data.patch.totalAdditions}/-{data.patch.totalDeletions})
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {hasDiagrams ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="展开架构图摘要"
-              accessibilityState={{ expanded: expandedTab === "diagrams" }}
-              onPress={() => toggleChip("diagrams")}
-              style={{
-                minHeight: layout.compact ? 34 : 24,
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: expandedTab === "diagrams" ? theme.colors.accent : theme.colors.border,
-                backgroundColor:
-                  expandedTab === "diagrams" ? theme.colors.accent : theme.colors.surface0,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text
-                style={{
-                  color:
-                    expandedTab === "diagrams"
-                      ? theme.colors.accentForeground
-                      : theme.colors.foreground,
-                  fontSize: smFont - 1,
-                  fontWeight: "600",
-                }}
-              >
-                架构图 {data.diagrams.length} 幅
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {hasTools ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="展开工具调用摘要"
-              accessibilityState={{ expanded: expandedTab === "tools" }}
-              onPress={() => toggleChip("tools")}
-              style={{
-                minHeight: layout.compact ? 34 : 24,
-                paddingHorizontal: 8,
-                paddingVertical: 3,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor:
-                  expandedTab === "tools"
-                    ? theme.colors.accent
-                    : data.toolLens.failedCalls > 0
-                      ? theme.colors.statusDanger
-                      : data.toolLens.slowCalls > 0
-                        ? theme.colors.statusWarning
-                        : theme.colors.border,
-                backgroundColor:
-                  expandedTab === "tools" ? theme.colors.accent : theme.colors.surface0,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text
-                style={{
-                  color:
-                    expandedTab === "tools"
-                      ? theme.colors.accentForeground
-                      : data.toolLens.failedCalls > 0
-                        ? theme.colors.statusDanger
-                        : data.toolLens.slowCalls > 0
-                          ? theme.colors.statusWarning
-                          : theme.colors.foreground,
-                  fontSize: smFont - 1,
-                  fontWeight: "600",
-                }}
-              >
-                {toolChipLabel}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
+          {`本轮改动 · ${files.length} 个文件 (+${totalAdditions} / -${totalDeletions})`}
+        </Text>
 
         <Pressable
           accessibilityRole="button"
@@ -400,12 +247,12 @@ function VisualLensChatFooterContent({
           onPress={() =>
             openVisualLensExplorer(workspaceLayout, {
               agentId,
-              ...(expandedTab ? { tab: expandedTab } : {}),
+              tab: "patch",
               compact: layout.compact,
             })
           }
           style={{
-            minHeight: layout.compact ? 34 : 24,
+            minHeight: layout.compact ? 32 : 24,
             paddingHorizontal: 9,
             paddingVertical: 3,
             borderRadius: 6,
@@ -422,139 +269,116 @@ function VisualLensChatFooterContent({
         </Pressable>
       </View>
 
-      {/* Inline Expanded Preview */}
-      {expandedTab ? (
-        <View
-          style={{
-            borderTopWidth: 1,
-            borderTopColor: theme.colors.border,
-            paddingHorizontal: 10,
-            paddingVertical: 9,
-            backgroundColor: theme.colors.surface0,
-            gap: 8,
-          }}
-        >
-          {expandedTab === "patch" && topFile ? (
-            <FooterPatchInlinePreview
-              agentId={agentId}
-              file={topFile}
-              theme={theme}
-              compact={layout.compact}
-            />
-          ) : expandedTab === "diagrams" && topDiagram ? (
-            <View style={{ gap: 6 }}>
-              <View
+      {/* Individually spread-out file rows */}
+      <View style={{ gap: 6 }}>
+        {files.map((file) => {
+          const isExpanded = expandedFileIds.has(file.id);
+          const badge = statusBadgeMeta(file.status, theme);
+
+          return (
+            <View
+              key={file.id}
+              style={{
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: isExpanded ? theme.colors.accent : theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                overflow: "hidden",
+              }}
+            >
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`${isExpanded ? "收起" : "展开"}改动 ${file.displayPath}`}
+                accessibilityState={{ expanded: isExpanded }}
+                onPress={() => toggleFile(file.id)}
                 style={{
+                  minHeight: layout.compact ? 40 : 32,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  flexWrap: "wrap",
-                  gap: 6,
+                  gap: 8,
                 }}
               >
-                <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "700" }}>
-                  {topDiagram.title}
-                </Text>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 1 }}>
-                  {topDiagram.summary.diagramType}
-                  {topDiagram.summary.nodes.length > 0
-                    ? ` · ${topDiagram.summary.nodes.length} 节点 / ${topDiagram.summary.edges.length} 连线`
-                    : ""}
-                </Text>
-              </View>
-              <DiagramSandboxView
-                diagram={topDiagram}
-                theme={theme}
-                minHeight={160}
-                maxHeight={320}
-              />
-            </View>
-          ) : expandedTab === "tools" ? (
-            <View style={{ gap: 6 }}>
-              {toolRows.map((call) => {
-                const durationLabel = formatDurationBadge(call.durationMs);
-                const rowColor =
-                  call.status === "failed"
-                    ? theme.colors.statusDanger
-                    : call.isSlow
-                      ? theme.colors.statusWarning
-                      : theme.colors.border;
-                return (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 8,
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
                   <View
-                    key={call.callId}
                     style={{
-                      paddingHorizontal: 9,
-                      paddingVertical: 6,
-                      borderRadius: 7,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      borderRadius: 4,
                       borderWidth: 1,
-                      borderColor: rowColor,
-                      backgroundColor: theme.colors.surface1,
-                      gap: 3,
+                      borderColor: badge.color,
+                      backgroundColor: theme.colors.surface0,
                     }}
                   >
-                    <View
+                    <Text
                       style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
+                        color: badge.color,
+                        fontSize: smFont - 2,
+                        fontWeight: "700",
                       }}
                     >
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: theme.colors.foreground,
-                          fontSize: smFont - 1,
-                          fontWeight: "600",
-                          flex: 1,
-                        }}
-                      >
-                        {call.title}
-                      </Text>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        {call.isSlow && durationLabel ? (
-                          <Text
-                            style={{
-                              color: theme.colors.statusWarning,
-                              fontSize: smFont - 1,
-                              fontWeight: "700",
-                            }}
-                          >
-                            慢 {durationLabel}
-                          </Text>
-                        ) : durationLabel ? (
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 1 }}>
-                            {durationLabel}
-                          </Text>
-                        ) : null}
-                        {call.status === "failed" ? (
-                          <Text
-                            style={{
-                              color: theme.colors.statusDanger,
-                              fontSize: smFont - 1,
-                              fontWeight: "700",
-                            }}
-                          >
-                            失败
-                          </Text>
-                        ) : null}
-                      </View>
-                    </View>
-                    {call.errorMessage ? (
-                      <Text
-                        numberOfLines={2}
-                        style={{ color: theme.colors.statusDanger, fontSize: smFont - 1 }}
-                      >
-                        {call.errorMessage}
-                      </Text>
-                    ) : null}
+                      {badge.label}
+                    </Text>
                   </View>
-                );
-              })}
+
+                  <Text
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: smFont,
+                      fontWeight: "600",
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {file.displayPath}
+                  </Text>
+                </View>
+
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={{ color: theme.colors.statusSuccess, fontSize: smFont - 1, fontWeight: "600" }}>
+                    {`+${file.additions}`}
+                  </Text>
+                  <Text style={{ color: theme.colors.statusDanger, fontSize: smFont - 1, fontWeight: "600" }}>
+                    {`-${file.deletions}`}
+                  </Text>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 1, fontWeight: "600" }}>
+                    {isExpanded ? "收起" : "展开"}
+                  </Text>
+                </View>
+              </Pressable>
+
+              {isExpanded ? (
+                <View
+                  style={{
+                    borderTopWidth: 1,
+                    borderTopColor: theme.colors.border,
+                    paddingHorizontal: 10,
+                    paddingVertical: 9,
+                    backgroundColor: theme.colors.surface0,
+                  }}
+                >
+                  <FooterPatchInlinePreview
+                    agentId={agentId}
+                    file={file}
+                    theme={theme}
+                    compact={layout.compact}
+                  />
+                </View>
+              ) : null}
             </View>
-          ) : null}
-        </View>
-      ) : null}
+          );
+        })}
+      </View>
     </View>
   );
 }
@@ -577,7 +401,7 @@ export function VisualLensChatFooter({
         workspaceId: workspaceId as string,
         agentId,
         diffSource: "auto",
-        timelineLimit: 120,
+        timelineLimit: 200,
       }),
   });
 
@@ -602,7 +426,8 @@ export function VisualLensChatFooter({
     prevSubStatusRef.current = subState.status;
   }, [subState.status, queryClient, workspaceId, agentId]);
 
-  if (!workspaceId || isQuietVisualLensData(inspectQuery.data)) {
+  const data = inspectQuery.data;
+  if (!workspaceId || !data || data.latestTurnPatch.files.length === 0) {
     return null;
   }
 
@@ -610,7 +435,7 @@ export function VisualLensChatFooter({
     <VisualLensChatFooterContent
       workspaceId={workspaceId}
       agentId={agentId}
-      data={inspectQuery.data!}
+      latestTurnPatch={data.latestTurnPatch}
       theme={theme}
       layout={layout}
     />

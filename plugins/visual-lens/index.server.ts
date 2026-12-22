@@ -30,21 +30,29 @@ export interface VisualLensServerDependencies {
   homedir?: string;
 }
 
-interface RawTimelineEntry {
+export interface RawTimelineEntry {
   seqStart?: number;
+  turnId?: string | null;
   item?: unknown;
 }
 
-interface RawRetirement {
+export interface RawRetirement {
   seq: number;
   retireFromSeq: number;
 }
 
-function filterActiveTimelineItems(
+type ActiveTimelineItem = TimelineDiffCarrier & TimelineDiagramCarrier & TimelineToolCarrier;
+
+interface ActiveTimelineEntry {
+  turnId: string | null;
+  item: ActiveTimelineItem;
+}
+
+function filterActiveTimelineEntries(
   entries: readonly RawTimelineEntry[],
   retirements?: readonly RawRetirement[],
-): Array<TimelineDiffCarrier & TimelineDiagramCarrier & TimelineToolCarrier> {
-  const active: Array<TimelineDiffCarrier & TimelineDiagramCarrier & TimelineToolCarrier> = [];
+): ActiveTimelineEntry[] {
+  const active: ActiveTimelineEntry[] = [];
   const retireList = retirements ?? [];
 
   for (const entry of entries) {
@@ -58,9 +66,65 @@ function filterActiveTimelineItems(
     }
     const item = entry.item as Record<string, unknown>;
     if (typeof item.type !== "string") continue;
-    active.push(item as unknown as TimelineDiffCarrier & TimelineDiagramCarrier & TimelineToolCarrier);
+    const turnId =
+      typeof entry.turnId === "string" && entry.turnId.trim().length > 0
+        ? entry.turnId
+        : null;
+    active.push({
+      turnId,
+      item: item as unknown as ActiveTimelineItem,
+    });
   }
   return active;
+}
+
+function filterActiveTimelineItems(
+  entries: readonly RawTimelineEntry[],
+  retirements?: readonly RawRetirement[],
+): ActiveTimelineItem[] {
+  return filterActiveTimelineEntries(entries, retirements).map((entry) => entry.item);
+}
+
+/**
+ * Selects active timeline items belonging exclusively to the latest turn:
+ * 1. Filters out retired (`seqStart` within `[retireFromSeq, seq)`) and invalid entries.
+ * 2. If any active entry carries a non-empty string `turnId`, finds the last such `turnId`
+ *    and returns only active entries matching it.
+ * 3. Otherwise falls back to all active entries strictly after the last `user_message`
+ *    (or all active entries if no `user_message` is present).
+ */
+export function selectLatestTurnItems(
+  entries: readonly RawTimelineEntry[],
+  retirements?: readonly RawRetirement[],
+): ActiveTimelineItem[] {
+  const active = filterActiveTimelineEntries(entries, retirements);
+  if (active.length === 0) return [];
+
+  let latestTurnId: string | null = null;
+  for (let i = active.length - 1; i >= 0; i -= 1) {
+    const candidate = active[i]!.turnId;
+    if (candidate !== null) {
+      latestTurnId = candidate;
+      break;
+    }
+  }
+
+  if (latestTurnId !== null) {
+    return active
+      .filter((entry) => entry.turnId === latestTurnId)
+      .map((entry) => entry.item);
+  }
+
+  let lastUserMessageIndex = -1;
+  for (let i = active.length - 1; i >= 0; i -= 1) {
+    if (active[i]!.item.type === "user_message") {
+      lastUserMessageIndex = i;
+      break;
+    }
+  }
+
+  const sliceStart = lastUserMessageIndex >= 0 ? lastUserMessageIndex + 1 : 0;
+  return active.slice(sliceStart).map((entry) => entry.item);
 }
 
 async function resolveVerifiedWorkspaceCwd(
@@ -101,7 +165,8 @@ export function registerVisualLensServer(
   const attachmentMemory = new PatchAttachmentMemoryStore();
 
   server.handle(visualLensInspectRpc, async (input, { paseo }) => {
-    let timelineItems: Array<TimelineDiffCarrier & TimelineDiagramCarrier & TimelineToolCarrier> = [];
+    let timelineItems: ActiveTimelineItem[] = [];
+    let latestTurnItems: ActiveTimelineItem[] = [];
     let agentCwd: string | null = null;
     let agentWorkspaceId: string | null = null;
 
@@ -115,6 +180,7 @@ export function registerVisualLensServer(
       agentCwd = page.agent?.cwd ?? null;
       agentWorkspaceId = page.agent?.workspaceId ?? null;
       timelineItems = filterActiveTimelineItems(page.entries, page.retirements);
+      latestTurnItems = selectLatestTurnItems(page.entries, page.retirements);
     } catch {
       // Agent may still be a draft or without persisted timeline entries yet
     }
@@ -147,6 +213,8 @@ export function registerVisualLensServer(
     const parsedStaged = parseUnifiedDiff(gitSnap.stagedDiff);
     const turnDiffRaw = extractDiffFromTimelineItems(timelineItems, workspaceCwd);
     const parsedTurns = parseUnifiedDiff(turnDiffRaw);
+    const latestTurnDiffRaw = extractDiffFromTimelineItems(latestTurnItems, workspaceCwd);
+    const latestTurnPatch = parseUnifiedDiff(latestTurnDiffRaw);
 
     if (gitSnap.workingTruncated) {
       parsedGit.truncated = true;
@@ -195,6 +263,7 @@ export function registerVisualLensServer(
       turnFileCount: parsedTurns.totalFiles,
       ...(gitSnap.error ? { gitError: gitSnap.error } : {}),
       patch: selectedPatch,
+      latestTurnPatch,
       diagrams,
       toolLens,
       fetchedAt: new Date().toISOString(),

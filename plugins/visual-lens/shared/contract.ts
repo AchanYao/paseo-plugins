@@ -8,6 +8,7 @@ export const VISUAL_LENS_CANVAS_PANEL_ID = "visual-lens-canvas";
 export const VISUAL_LENS_ATTACHMENT_SOURCE_ID = "visual-lens-patch";
 export const VISUAL_LENS_HEADER_TOGGLE_ID = "visual-lens-header-toggle";
 export const VISUAL_LENS_CHAT_FOOTER_ID = "visual-lens-chat-footer";
+export const VISUAL_LENS_TOOL_PILL_ID = "visual-lens-tools-pill";
 export const VISUAL_LENS_TOOL_TIMELINE_KIND = "visual-lens-tool-call";
 export const VISUAL_LENS_TOOL_TIMELINE_VERSION = 1;
 
@@ -202,6 +203,7 @@ export const visualLensInspectRpc = defineRpc({
     turnFileCount: z.number().int().nonnegative(),
     gitError: z.string().optional(),
     patch: parsedUnifiedDiffSchema,
+    latestTurnPatch: parsedUnifiedDiffSchema,
     diagrams: z.array(extractedDiagramSchema),
     toolLens: toolLensSummarySchema,
     fetchedAt: z.string(),

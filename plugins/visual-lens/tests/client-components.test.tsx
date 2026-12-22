@@ -41,6 +41,7 @@ const mockState = {
   explorerHideCalls: 0,
   failCanvasReviewOpen: false,
   failExplorerOpen: false,
+  lastPopoverComponent: null as null | React.ComponentType<Record<string, unknown>>,
   agentById: new Map<string, { title: string; status: string; workspaceId?: string }>(),
   layoutState: makeLayoutState(),
   byAgentComposers: [] as Array<{
@@ -102,6 +103,28 @@ vi.mock("@getpaseo/plugin/client/ui", () => {
     get HtmlFrame() {
       return mockState.htmlFrameEnabled ? MockHtmlFrame : undefined;
     },
+    ComposerPill: ({
+      icon,
+      label,
+      title,
+      onPress,
+    }: {
+      icon: string;
+      label: string;
+      title?: string;
+      onPress: () => void;
+    }) =>
+      React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-testid": "mock-composer-pill",
+          "data-icon": icon,
+          title,
+          onClick: onPress,
+        },
+        label,
+      ),
     Icon: ({ name }: { name: string }) => React.createElement("span", null, `[${name}]`),
     ScrollView: ({ children }: { children?: ReactNode }) => React.createElement("div", null, children),
     copyText: async (text: string) => {
@@ -162,6 +185,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
 
 import { VisualLensChatFooter } from "../client/chat-footer.js";
 import {
+  formatSessionToolPillLabel,
   isQuietVisualLensData,
   isVisualLensExplorerActive,
   resolveAutoFollowAgentId,
@@ -170,6 +194,7 @@ import {
   toggleVisualLensExplorer,
 } from "../client/logic.js";
 import { VisualLensToolCallRow } from "../client/tool-lens-tab.js";
+import { VisualLensToolComposerPill } from "../client/tool-pill.js";
 import {
   VisualLensAgentPanel,
   VisualLensLiveExplorerPanel,
@@ -250,20 +275,50 @@ function sampleInspectPayload(): VisualLensInspectOutput {
     stagedFileCount: 0,
     turnFileCount: 1,
     patch,
+    latestTurnPatch: patch,
     diagrams,
     toolLens,
     fetchedAt: "2026-12-22T01:30:00.000Z",
   };
 }
 
+function twoFileLatestTurnPayload(): VisualLensInspectOutput {
+  const base = sampleInspectPayload();
+  const latestTurnPatch = parseUnifiedDiff(
+    [
+      "diff --git a/src/router.ts b/src/router.ts",
+      "--- a/src/router.ts",
+      "+++ b/src/router.ts",
+      "@@ -15,3 +15,5 @@ export function route() {",
+      "   const base = '/';",
+      "+  const guard = true;",
+      "+  if (!guard) return null;",
+      "   return base;",
+      "diff --git a/src/new-helper.ts b/src/new-helper.ts",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/src/new-helper.ts",
+      "@@ -0,0 +1,2 @@",
+      "+export const helper = () => 1;",
+      "+export const version = 'v1';",
+    ].join("\n"),
+  );
+  return {
+    ...base,
+    latestTurnPatch,
+  };
+}
+
 function quietInspectPayload(): VisualLensInspectOutput {
+  const emptyPatch = { files: [], totalFiles: 0, totalAdditions: 0, totalDeletions: 0, truncated: false };
   return {
     isGitRepo: true,
     activeDiffSource: "git",
     gitFileCount: 0,
     stagedFileCount: 0,
     turnFileCount: 0,
-    patch: { files: [], totalFiles: 0, totalAdditions: 0, totalDeletions: 0, truncated: false },
+    patch: emptyPatch,
+    latestTurnPatch: emptyPatch,
     diagrams: [],
     toolLens: analyzeToolLens([
       {
@@ -307,6 +362,7 @@ describe("client React Native components & index.client registration", () => {
     mockState.explorerHideCalls = 0;
     mockState.failCanvasReviewOpen = false;
     mockState.failExplorerOpen = false;
+    mockState.lastPopoverComponent = null;
     mockState.agentById.clear();
     mockState.layoutState = makeLayoutState();
     mockState.byAgentComposers = [];
@@ -492,23 +548,30 @@ describe("client React Native components & index.client registration", () => {
     expect(container.textContent).toContain("自动跟随：前端改版");
   });
 
-  it("renders null on quiet VisualLensChatFooter chats and expands inline patch/diagrams/tools previews when active", async () => {
-    mockState.agentById.set("agt_quiet", { title: "普通问答", status: "idle", workspaceId: "wks_1" });
+  it("returns null on VisualLensChatFooter when latestTurnPatch is empty and spreads out every modified file individually when non-empty", async () => {
+    mockState.agentById.set("agt_qa_only", { title: "纯问答轮次", status: "idle", workspaceId: "wks_1" });
     mockState.agentById.set("agt_no_ws", { title: "无工作区", status: "idle" });
     mockState.agentById.set("agt_active", { title: "改代码会话", status: "idle", workspaceId: "wks_1" });
 
     mockState.rpcHandlers.set("visual_lens.inspect", async (input) => {
       const { agentId } = input as { agentId: string };
-      return agentId === "agt_quiet" ? quietInspectPayload() : sampleInspectPayload();
+      if (agentId === "agt_qa_only") {
+        // Global patch, diagrams, and toolLens are ALL non-empty, yet latestTurnPatch is empty!
+        return {
+          ...sampleInspectPayload(),
+          latestTurnPatch: { files: [], totalFiles: 0, totalAdditions: 0, totalDeletions: 0, truncated: false },
+        };
+      }
+      return twoFileLatestTurnPayload();
     });
     mockState.rpcHandlers.set("visual_lens.attachments.remember", async () => ({ stored: true }));
 
-    // Quiet chat -> returns null
+    // Global patch/tools/diagrams non-empty, but latestTurnPatch empty -> MUST return null
     await act(async () => {
       root.render(
         <QueryClientProvider client={queryClient}>
           <VisualLensChatFooter
-            agentId="agt_quiet"
+            agentId="agt_qa_only"
             theme={THEME}
             host={{ id: "h1", label: "Local" }}
             layout={{ compact: false, platform: "web" }}
@@ -537,7 +600,7 @@ describe("client React Native components & index.client registration", () => {
     await flushUi();
     expect(container.textContent).toBe("");
 
-    // Active chat -> renders chips and supports inline expand/collapse
+    // Active turn with 2 modified files -> spreads out EVERY file individually, no diagrams/tools
     const addAttachment = vi.fn();
     const focus = vi.fn(async () => undefined);
     mockState.byAgentComposers = [
@@ -565,18 +628,36 @@ describe("client React Native components & index.client registration", () => {
     });
     await flushUi();
 
-    expect(container.textContent).toContain("实时透视");
-    expect(container.textContent).toContain("改动 1 文件 (+2/-0)");
-    expect(container.textContent).toContain("架构图 1 幅");
-    expect(container.textContent).toContain("失败 1 · 慢 1 · 工具 3");
+    expect(container.textContent).toContain("本轮改动 · 2 个文件 (+4 / -0)");
+    expect(container.textContent).toContain("src/router.ts");
+    expect(container.textContent).toContain("src/new-helper.ts");
+    expect(container.textContent).toContain("修改");
+    expect(container.textContent).toContain("新增");
+    // Must NOT leak tool or diagram chips into VisualLensChatFooter
+    expect(container.textContent).not.toContain("架构图");
+    expect(container.textContent).not.toContain("工具 3");
 
-    // Expand patch inline and attach hunk review
-    const patchChip = container.querySelector('button[aria-label="展开代码改动摘要"]') as unknown as HappyHtmlElement;
+    // Independently expand BOTH files
+    const routerToggle = container.querySelector(
+      'button[aria-label="展开改动 src/router.ts"]',
+    ) as unknown as HappyHtmlElement;
+    const helperToggle = container.querySelector(
+      'button[aria-label="展开改动 src/new-helper.ts"]',
+    ) as unknown as HappyHtmlElement;
+
     await act(async () => {
-      patchChip.click();
+      routerToggle.click();
     });
     expect(container.textContent).toContain("src/router.ts · L15-L19");
 
+    await act(async () => {
+      helperToggle.click();
+    });
+    // Both expanded simultaneously!
+    expect(container.textContent).toContain("src/router.ts · L15-L19");
+    expect(container.textContent).toContain("src/new-helper.ts · L1-L2");
+
+    // Attach hunk review directly from expanded file row
     const reviewBtn = container.querySelector(
       'button[aria-label="针对此改动提意见 src/router.ts L15-L19"]',
     ) as unknown as HappyHtmlElement;
@@ -586,7 +667,17 @@ describe("client React Native components & index.client registration", () => {
     await flushUi();
     expect(addAttachment).toHaveBeenCalledTimes(1);
 
-    // Jump to Explorer with active tab
+    // Collapse only the first file; second stays expanded
+    const routerCollapse = container.querySelector(
+      'button[aria-label="收起改动 src/router.ts"]',
+    ) as unknown as HappyHtmlElement;
+    await act(async () => {
+      routerCollapse.click();
+    });
+    expect(container.textContent).not.toContain("src/router.ts · L15-L19");
+    expect(container.textContent).toContain("src/new-helper.ts · L1-L2");
+
+    // Jump to Explorer on patch tab
     const explorerBtn = container.querySelector('button[aria-label="右侧精看"]') as unknown as HappyHtmlElement;
     await act(async () => {
       explorerBtn.click();
@@ -596,27 +687,144 @@ describe("client React Native components & index.client registration", () => {
       options: { placement: { type: "explorer" } },
     });
     expect(mockState.explorerShowCalls).toBe(1);
+  });
 
-    // Clicking active chip collapses inline preview
-    await act(async () => {
-      patchChip.click();
-    });
-    expect(container.textContent).not.toContain("src/router.ts · L15-L19");
+  it("formats live session tool pill labels, hides pill when totalCalls === 0, and opens tool popover cleanly", async () => {
+    const emptyTools = analyzeToolLens([]);
+    expect(formatSessionToolPillLabel(emptyTools)).toBe("");
 
-    // Expand diagrams inline
-    const diagramChip = container.querySelector('button[aria-label="展开架构图摘要"]') as unknown as HappyHtmlElement;
-    await act(async () => {
-      diagramChip.click();
-    });
-    expect(container.textContent).toContain("SANDBOX_FRAME_ACTIVE");
+    const sampleTools = sampleInspectPayload().toolLens;
+    expect(formatSessionToolPillLabel(sampleTools)).toBe("工具 3 · 失败 1 · 慢 1");
 
-    // Expand tools inline
-    const toolsChip = container.querySelector('button[aria-label="展开工具调用摘要"]') as unknown as HappyHtmlElement;
-    await act(async () => {
-      toolsChip.click();
+    expect(
+      formatSessionToolPillLabel({ ...sampleTools, slowCalls: 0 }),
+    ).toBe("工具 3 · 失败 1");
+    expect(
+      formatSessionToolPillLabel({ ...sampleTools, failedCalls: 0 }),
+    ).toBe("工具 3 · 慢 1");
+    expect(
+      formatSessionToolPillLabel({
+        ...sampleTools,
+        failedCalls: 0,
+        slowCalls: 0,
+        uniqueFilesRead: 4,
+        uniqueFilesModified: 0,
+      }),
+    ).toBe("工具 3 · 读 4");
+    expect(
+      formatSessionToolPillLabel({
+        ...sampleTools,
+        failedCalls: 0,
+        slowCalls: 0,
+        uniqueFilesRead: 2,
+        uniqueFilesModified: 3,
+      }),
+    ).toBe("工具 3 · 读 2 改 3");
+    expect(
+      formatSessionToolPillLabel({
+        ...sampleTools,
+        failedCalls: 0,
+        slowCalls: 0,
+        uniqueFilesRead: 0,
+        uniqueFilesModified: 0,
+      }),
+    ).toBe("工具 3");
+
+    mockState.agentById.set("agt_zero_tools", { title: "零工具", status: "idle", workspaceId: "wks_1" });
+    mockState.agentById.set("agt_with_tools", { title: "有工具", status: "idle", workspaceId: "wks_1" });
+    mockState.rpcHandlers.set("visual_lens.inspect", async (input) => {
+      const { agentId } = input as { agentId: string };
+      if (agentId === "agt_zero_tools") {
+        return { ...quietInspectPayload(), toolLens: emptyTools };
+      }
+      return sampleInspectPayload();
     });
+
+    // 0 tool calls -> pill returns null
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <VisualLensToolComposerPill
+            workspaceId="wks_1"
+            agentId="agt_zero_tools"
+            theme={THEME}
+            host={{ id: "h1", label: "Local" }}
+            layout={{ compact: false, platform: "web" }}
+            openScreen={vi.fn()}
+            openPopover={(Comp) => {
+              mockState.lastPopoverComponent = Comp as unknown as React.ComponentType<Record<string, unknown>>;
+            }}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+    expect(container.querySelector('[data-testid="mock-composer-pill"]')).toBeNull();
+
+    // Non-zero tool calls -> renders live metrics on pill label
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <VisualLensToolComposerPill
+            workspaceId="wks_1"
+            agentId="agt_with_tools"
+            theme={THEME}
+            host={{ id: "h1", label: "Local" }}
+            layout={{ compact: false, platform: "web" }}
+            openScreen={vi.fn()}
+            openPopover={(Comp) => {
+              mockState.lastPopoverComponent = Comp as unknown as React.ComponentType<Record<string, unknown>>;
+            }}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+
+    const pillBtn = container.querySelector('[data-testid="mock-composer-pill"]') as unknown as HappyHtmlElement;
+    expect(pillBtn).toBeTruthy();
+    expect(pillBtn.textContent).toBe("工具 3 · 失败 1 · 慢 1");
+    expect(pillBtn.getAttribute("data-icon")).toBe("Wrench");
+
+    await act(async () => {
+      pillBtn.click();
+    });
+    expect(mockState.lastPopoverComponent).toBeTruthy();
+
+    // Render popover with undefined workspaceId to verify fallback via useAgent
+    const PopoverComp = mockState.lastPopoverComponent!;
+    const closeSpy = vi.fn();
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <PopoverComp
+            workspaceId={undefined}
+            agentId="agt_with_tools"
+            close={closeSpy}
+            openScreen={vi.fn()}
+            theme={THEME}
+            host={{ id: "h1", label: "Local" }}
+            layout={{ compact: false, platform: "web" }}
+          />
+        </QueryClientProvider>,
+      );
+    });
+    await flushUi();
+    expect(container.textContent).toContain("本会话工具调用");
     expect(container.textContent).toContain("Unexpected unused variable foo");
     expect(container.textContent).toContain("慢 6.1s");
+
+    const openToolsBtn = container.querySelector(
+      'button[aria-label="在右侧打开工具透视"]',
+    ) as unknown as HappyHtmlElement;
+    await act(async () => {
+      openToolsBtn.click();
+    });
+    expect(mockState.openLayoutCalls[0]).toEqual({
+      target: { panelId: "visual-lens-live", params: { tab: "tools" } },
+      options: { placement: { type: "explorer" } },
+    });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
   it("renders PatchPreviewTab and attaches exact file + hunk header + line range on 1-click「针对此改动提意见」", async () => {
@@ -863,7 +1071,7 @@ describe("client React Native components & index.client registration", () => {
     expect(container.textContent).toContain("失败");
   });
 
-  it("registers visual-lens-live Explorer panel, header toggle button, guarded addChatFooterItem, and removes addComposerPillItem", async () => {
+  it("registers visual-lens-live Explorer panel, header toggle button, guarded addChatFooterItem, and addComposerPillItem", async () => {
     const cleanups: Array<ReturnType<typeof vi.fn>> = [];
     const makeCleaner = () => {
       const fn = vi.fn();
@@ -896,6 +1104,7 @@ describe("client React Native components & index.client registration", () => {
         return { update: vi.fn(), remove };
       }),
       addChatFooterItem: vi.fn(() => makeCleaner()),
+      addComposerPillItem: vi.fn(() => makeCleaner()),
       addCommandCenterItem: vi.fn(() => makeCleaner()),
       addSlashCommand: vi.fn(() => makeCleaner()),
       workspaceLayout: vi.fn(() => ({
@@ -933,6 +1142,10 @@ describe("client React Native components & index.client registration", () => {
     expect(liveExplorerReg.minWidth).toBe(340);
 
     expect(fakeClient.addChatFooterItem).toHaveBeenCalledTimes(1);
+    expect(fakeClient.addComposerPillItem).toHaveBeenCalledTimes(1);
+    expect((fakeClient.addComposerPillItem.mock.calls[0] as unknown[])?.[0]).toMatchObject({
+      id: "visual-lens-tools-pill",
+    });
     expect(fakeClient.addHeaderButton).toHaveBeenCalledTimes(1);
     expect((fakeClient.addHeaderButton.mock.calls[0] as unknown[])?.[0]).toMatchObject({
       id: "visual-lens-header-toggle",
@@ -1026,7 +1239,7 @@ describe("client React Native components & index.client registration", () => {
     expect(headerRemoves.get("wks_1")).toHaveBeenCalledTimes(1);
   });
 
-  it("safely guards missing addHeaderButton and addChatFooterItem for older Paseo 0.21.4 hosts", () => {
+  it("safely guards missing addHeaderButton, addChatFooterItem, and addComposerPillItem for older Paseo 0.21.4 hosts", () => {
     const cleanups: Array<ReturnType<typeof vi.fn>> = [];
     const makeCleaner = () => {
       const fn = vi.fn();
