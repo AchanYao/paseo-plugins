@@ -1,5 +1,6 @@
-import type { PaseoApi } from "@getpaseo/client";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 import { describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import {

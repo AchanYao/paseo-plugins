@@ -1,4 +1,6 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 import type { PluginAttachmentItem } from "@getpaseo/plugin";
 import {
   DEFAULT_STALLED_THRESHOLD_MINUTES,
