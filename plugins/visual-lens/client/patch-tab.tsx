@@ -53,7 +53,7 @@ function statusBadgeMeta(
   }
 }
 
-function DiffLineRow({
+export function DiffLineRow({
   line,
   theme,
   codeFont,

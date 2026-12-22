@@ -2,9 +2,12 @@ import { defineAttachmentSource, defineRpc, defineSubscription } from "@getpaseo
 import { z } from "zod";
 
 export const VISUAL_LENS_PANEL_ID = "visual-lens";
+export const VISUAL_LENS_EXPLORER_PANEL_ID = "visual-lens-live";
+export const VISUAL_LENS_EXPLORER_QUALIFIED_PANEL_ID = "visual-lens/visual-lens-live";
 export const VISUAL_LENS_CANVAS_PANEL_ID = "visual-lens-canvas";
 export const VISUAL_LENS_ATTACHMENT_SOURCE_ID = "visual-lens-patch";
-export const VISUAL_LENS_COMPOSER_PILL_ID = "visual-lens-pill";
+export const VISUAL_LENS_HEADER_TOGGLE_ID = "visual-lens-header-toggle";
+export const VISUAL_LENS_CHAT_FOOTER_ID = "visual-lens-chat-footer";
 export const VISUAL_LENS_TOOL_TIMELINE_KIND = "visual-lens-tool-call";
 export const VISUAL_LENS_TOOL_TIMELINE_VERSION = 1;
 
@@ -23,6 +26,11 @@ export const visualLensPanelParamsSchema = z.object({
   filePath: z.string().max(500).optional(),
 });
 export type VisualLensPanelParams = z.infer<typeof visualLensPanelParamsSchema>;
+
+export const visualLensExplorerPanelParamsSchema = z.object({
+  tab: visualLensTabSchema.optional(),
+});
+export type VisualLensExplorerPanelParams = z.infer<typeof visualLensExplorerPanelParamsSchema>;
 
 export const visualLensCanvasPanelParamsSchema = z.object({
   agentId: z.string().min(1).max(200),
