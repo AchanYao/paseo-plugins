@@ -1,0 +1,8 @@
+{
+  "id": "side-chat",
+  "name": "Side Chat",
+  "description": "Context-isolated side Q&A threads, quote-jump bookmarks, and inline draft takeaways with 1-click main-composer handoff.",
+  "requirements": {
+    "paseo": ">=0.21.3"
+  }
+}

@@ -73,3 +73,19 @@ A local checkout of `plugins/bark-notify` can be installed by directory path. Th
 Open **Settings → Plugins → Bark 与多通道通知** (or run **打开 Bark 与多通道通知设置** from the Command Center) to configure masked Bark keys or full Bark URLs, channel toggles, event filters, background/subagent filtering, minimum turn duration (default 5s), per-`(agentId, eventType)` cooldown deduplication (default 15s), midnight-wrapping quiet hours (`23:00–08:00`) with high-priority permission override, **发送测试推送**, and a live 50-entry redacted delivery log viewer.
 
 From `plugins/bark-notify`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the redaction/SSRF, anti-spam policy, multi-channel notifier, lifecycle hook, and cross-platform React Native UI tests.
+
+## side-chat
+
+`plugins/side-chat` adds a context-isolated **副聊 Side Chat** agent panel, **引用书签 Quote Jump** bookmarks with inline draft annotations, `/side` quick capture, optional lightweight Side-Ask execution, and 1-click `<side-chat-context>` conclusion handoff into the main composer without polluting the main agent's context window.
+
+Install the plugin from this repository's subdirectory:
+
+```bash
+paseo plugin install git:AchanYao/paseo-plugins:plugins/side-chat
+```
+
+A local checkout of `plugins/side-chat` can be installed by directory path. The manifest has no build step. Paseo 0.21.3 or newer is required, with plugins enabled.
+
+Out of the box, Side-Ask runs in zero-network local scratchpad draft mode. In **副聊与引用 (Side Chat)** plugin settings, users can optionally enable an OpenAI-compatible Chat Completions HTTP endpoint (preferring `SIDE_CHAT_API_KEY` from the daemon environment) or a shell-free local CLI command, with automatic fallback to structured scratchpad drafts when unconfigured or unreachable. Side threads, pinned quotes, and inline draft takeaways are stored atomically per `(workspaceId, agentId)` inside `${PASEO_HOME:-~/.paseo}/side-chat-data/<workspaceKey>/sessions/` (or a validated custom absolute path) and never write into project Git worktrees.
+
+From `plugins/side-chat`, `npm ci` installs development tools, `npm run typecheck` checks types, and `npm test` runs the storage, path/ID safety, side-ask, server-RPC, formatting, and React Native client component tests.
