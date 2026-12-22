@@ -8,7 +8,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contributeClient from "../index.client.js";
 import {
-  chatCardCopyImageRpc,
   chatCardGetMessagesRpc,
   chatCardRenderPngRpc,
   chatCardRuntimeStatusRpc,
@@ -30,9 +29,6 @@ const mockState = {
     provider: "google",
   },
   rpcHandlers: new Map<string, (input: unknown) => Promise<unknown>>(),
-  copyTextCalls: [] as string[],
-  toastShows: [] as Array<{ message: string; options?: unknown }>,
-  toastErrors: [] as string[],
   settingsState: {
     status: "ready" as "ready" | "invalid" | "loading" | "error",
     values: { ...DEFAULT_CHAT_CARD_SETTINGS } as ChatCardSettingsValues,
@@ -103,17 +99,6 @@ vi.mock("react-native", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client/ui", () => ({
-  copyText: vi.fn(async (text: string) => {
-    mockState.copyTextCalls.push(text);
-  }),
-  useToast: () => ({
-    show: (message: string, options?: unknown) => {
-      mockState.toastShows.push({ message, options });
-    },
-    error: (message: string) => {
-      mockState.toastErrors.push(message);
-    },
-  }),
   SettingsSection: ({ title, children }: { title?: string; children?: ReactNode }) =>
     React.createElement("section", null, React.createElement("h2", null, title), children),
   SettingsCard: ({ children }: { children?: ReactNode }) => React.createElement("div", null, children),
@@ -254,9 +239,6 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
 
-    mockState.copyTextCalls = [];
-    mockState.toastShows = [];
-    mockState.toastErrors = [];
     mockState.rpcHandlers.clear();
     mockState.settingsState = {
       status: "ready",
@@ -319,9 +301,8 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
     if (typeof cleanup === "function") cleanup();
   });
 
-  it("loads conversation messages, renders multi-page PNGs, switches pages, and copies PNG + path", async () => {
+  it("loads conversation messages, renders multi-page PNGs, switches pages, and shows inline preview without explicit copy buttons", async () => {
     const renderCalls: unknown[] = [];
-    const copyCalls: unknown[] = [];
 
     mockState.rpcHandlers.set(chatCardGetMessagesRpc.name, async () => ({
       agentId: "agt_1",
@@ -365,15 +346,6 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
             dataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgBB",
           },
         ],
-      };
-    });
-
-    mockState.rpcHandlers.set(chatCardCopyImageRpc.name, async (input) => {
-      copyCalls.push(input);
-      return {
-        copied: true,
-        reason: "ok",
-        filePath: "/tmp/paseo-chat-card/page-2.png",
       };
     });
 
@@ -433,31 +405,26 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
       avatarPresetId: "gemini",
     });
 
-    // Inline RN Image preview renders page 1
+    // Inline RN Image preview renders page 1 with client-native guidance and no explicit copy buttons
     expect(container.textContent).toContain("预览 · 第 1 / 2 页");
+    expect(container.textContent).toContain("客户端原生操作复制或保存");
+    expect(container.textContent).not.toContain("点击「复制图片」");
+    expect(container.querySelector('button[aria-label="复制图片"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="复制图片路径"]')).toBeNull();
     const img = container.querySelector('img[data-testid="rn-image"]');
     expect(img?.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==");
 
-    // Switch to page 2 and copy PNG to clipboard
+    // Switch to page 2 and verify inline preview updates
     await clickByLabel("下一页");
     expect(container.textContent).toContain("预览 · 第 2 / 2 页");
-
-    await clickByLabel("复制图片");
-    await flushTicks();
-
-    expect(copyCalls).toEqual([{ imageId: "22222222-2222-4222-8222-222222222222" }]);
-    expect(container.textContent).toContain("已复制第 2 页 PNG 到系统剪贴板，可直接 ⌘V 粘贴");
-
-    // Also test fallback path copy
-    await clickByLabel("复制图片路径");
-    await flushTicks();
-    expect(mockState.copyTextCalls).toEqual(["/tmp/paseo-chat-card/page-2.png"]);
+    expect(container.querySelector('img[data-testid="rn-image"]')?.getAttribute("src")).toBe(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgBB",
+    );
   });
 
   it("validates settings inputs and supports Reset to Defaults in ChatCardSettingsScreen", async () => {
     mockState.rpcHandlers.set(chatCardRuntimeStatusRpc.name, async () => ({
       platform: "darwin",
-      clipboardSupported: true,
       cacheDir: "/tmp/paseo-chat-card",
       cachedImageCount: 2,
       playwrightAvailable: true,
@@ -482,6 +449,7 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
     await flushTicks();
 
     expect(container.textContent).toContain("Playwright Chromium 就绪");
+    expect(container.textContent).not.toContain("剪贴板");
 
     // Enter invalid relative path -> validation blocks save
     const pwInput = container.querySelector(
@@ -527,7 +495,7 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
     expect(container.textContent).toContain("已恢复默认设置");
   });
 
-  it("supports range quick-select, individual checkbox toggle, and non-macOS clipboard fallback notice", async () => {
+  it("supports range quick-select and individual checkbox toggle with inline PNG preview", async () => {
     const renderCalls: Array<{ messages: Array<{ id: string }> }> = [];
     mockState.rpcHandlers.set(chatCardGetMessagesRpc.name, async () => ({
       agentId: "agt_1",
@@ -565,12 +533,6 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
         ],
       };
     });
-    mockState.rpcHandlers.set(chatCardCopyImageRpc.name, async () => ({
-      copied: false,
-      reason: "unsupported_platform",
-      filePath: "/tmp/paseo-chat-card/page-linux.png",
-    }));
-
     await act(async () => {
       root.render(
         React.createElement(
@@ -608,7 +570,7 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
     });
     expect(container.textContent).toContain("已选 3 条");
 
-    // Generate -> Copy on non-macOS -> warning notice shown
+    // Generate -> renders standard inline PNG preview without explicit copy buttons
     const genBtn = container.querySelector('button[aria-label="生成图片"]') as HappyHtmlElement;
     await act(async () => {
       genBtn.click();
@@ -616,13 +578,10 @@ describe("client registrations, ChatCardPanel, and ChatCardSettingsScreen", () =
     await flushTicks();
 
     expect(renderCalls[0]?.messages.map((m) => m.id)).toEqual(["m2", "m3", "m4"]);
-
-    const copyBtn = container.querySelector('button[aria-label="复制图片"]') as HappyHtmlElement;
-    await act(async () => {
-      copyBtn.click();
-    });
-    await flushTicks();
-
-    expect(container.textContent).toContain("当前宿主机非 macOS");
+    expect(container.querySelector('img[data-testid="rn-image"]')?.getAttribute("src")).toBe(
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgCC",
+    );
+    expect(container.querySelector('button[aria-label="复制图片"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="复制图片路径"]')).toBeNull();
   });
 });

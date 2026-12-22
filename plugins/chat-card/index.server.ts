@@ -1,10 +1,8 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { ChatCardImageCache } from "./server/cache.js";
-import { copyPngToClipboard } from "./server/clipboard.js";
 import { probeRendererRuntime, renderChatCardPages } from "./server/renderer.js";
 import { fetchAgentConversation } from "./server/timeline.js";
 import {
-  chatCardCopyImageRpc,
   chatCardGetMessagesRpc,
   chatCardRenderPngRpc,
   chatCardRuntimeStatusRpc,
@@ -41,18 +39,6 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(chatCardCopyImageRpc, async (input) => {
-    const safePath = await cache.resolveSafeImagePath(input.imageId);
-    if (!safePath) {
-      return {
-        copied: false,
-        reason: "not_found" as const,
-        error: "图片不存在或已被清理，请重新生成",
-      };
-    }
-    return copyPngToClipboard(safePath);
-  });
-
   server.handle(chatCardRuntimeStatusRpc, async () => {
     const currentSettings = await readSettingsOrDefaults();
     const runtime = probeRendererRuntime({
@@ -62,7 +48,6 @@ export default function contribute(server: PluginServerContext) {
     const stats = cache.getStats();
     return {
       platform: process.platform,
-      clipboardSupported: process.platform === "darwin",
       cacheDir: stats.cacheDir,
       cachedImageCount: stats.cachedImageCount,
       ...runtime,

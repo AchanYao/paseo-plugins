@@ -213,9 +213,8 @@ function ChatCardSettingsForm({
       <View style={{ paddingHorizontal: 4, paddingTop: 6, gap: 4 }}>
         {runtimeQuery.data ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: smSize }}>
-            渲染引擎：{runtimeQuery.data.engineHint} · 剪贴板：
-            {runtimeQuery.data.clipboardSupported ? "macOS PNG 剪贴板可用" : "仅支持复制路径"} ·
-            缓存：{runtimeQuery.data.cachedImageCount} 张（{runtimeQuery.data.cacheDir}）
+            渲染引擎：{runtimeQuery.data.engineHint} · 缓存：{runtimeQuery.data.cachedImageCount} 张（
+            {runtimeQuery.data.cacheDir}）
           </Text>
         ) : null}
 

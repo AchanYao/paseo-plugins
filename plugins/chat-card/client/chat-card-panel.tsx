@@ -4,12 +4,10 @@ import {
   useRpc,
   useSettings,
 } from "@getpaseo/plugin/client";
-import { copyText, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Image, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import {
-  chatCardCopyImageRpc,
   chatCardGetMessagesRpc,
   chatCardRenderPngRpc,
   chatCardSettings,
@@ -114,11 +112,9 @@ export function ChatCardPanel({ params, theme, layout, tab }: PluginAgentPanelPr
   const agentProvider = useAgent(agentId, (agent) => agent.provider);
 
   const settings = useSettings(chatCardSettings);
-  const toast = typeof useToast === "function" ? useToast() : null;
 
   const fetchMessages = useRpc(chatCardGetMessagesRpc);
   const renderPng = useRpc(chatCardRenderPngRpc);
-  const copyImage = useRpc(chatCardCopyImageRpc);
 
   const messagesQuery = useQuery({
     queryKey: ["chat-card", "messages", agentId] as const,
@@ -261,7 +257,7 @@ export function ChatCardPanel({ params, theme, layout, tab }: PluginAgentPanelPr
       setActivePageIndex(0);
       setBanner({
         tone: "info",
-        text: `已生成 ${result.pages.length} 页 PNG（${result.scale}× · ${result.messageCount} 条消息），点击「复制图片」即可直接粘贴`,
+        text: `已生成 ${result.pages.length} 页 PNG（${result.scale}× · ${result.messageCount} 条消息），可在下方预览并通过客户端原生操作复制或保存`,
       });
     },
     onError(err, vars) {
@@ -275,34 +271,6 @@ export function ChatCardPanel({ params, theme, layout, tab }: PluginAgentPanelPr
         tone: "error",
         text: `生成失败：${err instanceof Error ? err.message : String(err)}`,
       });
-    },
-  });
-
-  const copyMutation = useMutation({
-    mutationFn: async (vars: { imageId: string; pageIndex: number }) =>
-      copyImage({ imageId: vars.imageId }),
-    onSuccess(result, vars) {
-      const pageNum = vars.pageIndex + 1;
-      if (result.copied) {
-        const msg = `已复制第 ${pageNum} 页 PNG 到系统剪贴板，可直接 ⌘V 粘贴`;
-        setBanner({ tone: "success", text: msg });
-        toast?.show(msg, { variant: "success" });
-        return;
-      }
-      if (result.reason === "unsupported_platform") {
-        const msg = "当前宿主机非 macOS，无法直接写入图片剪贴板，请使用「复制图片路径」";
-        setBanner({ tone: "warning", text: msg });
-        toast?.show(msg, { variant: "warning" });
-        return;
-      }
-      const errMsg = result.error || "复制 PNG 到系统剪贴板失败";
-      setBanner({ tone: "error", text: errMsg });
-      toast?.error(errMsg);
-    },
-    onError(err) {
-      const errMsg = `复制失败：${err instanceof Error ? err.message : String(err)}`;
-      setBanner({ tone: "error", text: errMsg });
-      toast?.error(errMsg);
     },
   });
 
@@ -335,25 +303,6 @@ export function ChatCardPanel({ params, theme, layout, tab }: PluginAgentPanelPr
         footer: trimmedFooter,
       },
     });
-  };
-
-  const handleCopyImage = () => {
-    if (!activePage || copyMutation.isPending) return;
-    copyMutation.mutate({ imageId: activePage.imageId, pageIndex: activePageIndex });
-  };
-
-  const handleCopyPath = async () => {
-    if (!activePage) return;
-    try {
-      await copyText(activePage.filePath);
-      const msg = `已复制图片路径：${activePage.filePath}`;
-      setBanner({ tone: "success", text: msg });
-      toast?.show("已复制图片路径", { variant: "success" });
-    } catch (err) {
-      const errMsg = `复制路径失败：${err instanceof Error ? err.message : String(err)}`;
-      setBanner({ tone: "error", text: errMsg });
-      toast?.error(errMsg);
-    }
   };
 
   const smSize = theme.fontSize?.sm ?? 12;
@@ -766,7 +715,7 @@ export function ChatCardPanel({ params, theme, layout, tab }: PluginAgentPanelPr
         </View>
       ) : null}
 
-      {/* Rendered PNG Preview + 1-Click Copy */}
+      {/* Rendered PNG Preview */}
       {activePage ? (
         <View
           style={{
@@ -846,61 +795,6 @@ export function ChatCardPanel({ params, theme, layout, tab }: PluginAgentPanelPr
               </Pressable>
             </View>
           ) : null}
-
-          {/* Copy Action Bar */}
-          <View
-            style={{
-              flexDirection: layout.compact ? "column" : "row",
-              gap: 8,
-            }}
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="复制图片"
-              disabled={copyMutation.isPending}
-              onPress={handleCopyImage}
-              style={{
-                flex: 1,
-                backgroundColor: theme.colors.accent,
-                borderRadius: 8,
-                paddingVertical: 10,
-                paddingHorizontal: 14,
-                alignItems: "center",
-                justifyContent: "center",
-                opacity: copyMutation.isPending ? 0.6 : 1,
-              }}
-            >
-              <Text
-                style={{
-                  color: theme.colors.accentForeground,
-                  fontSize: baseSize,
-                  fontWeight: "700",
-                }}
-              >
-                {copyMutation.isPending ? "正在复制…" : "复制图片"}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="复制图片路径"
-              onPress={() => void handleCopyPath()}
-              style={{
-                paddingVertical: 10,
-                paddingHorizontal: 14,
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface2,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: baseSize }}>
-                复制图片路径
-              </Text>
-            </Pressable>
-          </View>
 
           {/* Inline PNG Preview Image */}
           <View

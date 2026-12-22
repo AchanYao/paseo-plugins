@@ -2,7 +2,7 @@
   "name": "paseo-plugin-chat-card",
   "private": true,
   "version": "0.1.0",
-  "description": "Generate crisp shareable chat-card PNG images from Paseo agent conversations with 1-click clipboard copy.",
+  "description": "Generate crisp shareable chat-card PNG images from Paseo agent conversations with inline preview.",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { IMAGE_ID_UUID_REGEX, MAX_CACHED_IMAGES } from "../shared/contract.js";
+import { MAX_CACHED_IMAGES } from "../shared/contract.js";
 
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -87,69 +87,6 @@ export class ChatCardImageCache {
 
     await this.prune(realCacheDir);
     return entry;
-  }
-
-  /**
-   * Resolve a previously generated imageId to a verified regular PNG file strictly confined
-   * inside the plugin's cache directory (rejects symlinks, traversal, or unknown IDs).
-   */
-  async resolveSafeImagePath(imageId: string): Promise<string | null> {
-    if (!IMAGE_ID_UUID_REGEX.test(imageId)) {
-      return null;
-    }
-    const entry = this.entries.get(imageId);
-    if (!entry) {
-      return null;
-    }
-
-    let realCacheDir: string;
-    let realFile: string;
-    try {
-      const dirStat = await fsp.lstat(this.cacheDir);
-      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-        return null;
-      }
-      realCacheDir = fs.realpathSync(this.cacheDir);
-
-      const fileLstat = await fsp.lstat(entry.filePath);
-      if (fileLstat.isSymbolicLink() || !fileLstat.isFile()) {
-        return null;
-      }
-      realFile = fs.realpathSync(entry.filePath);
-    } catch {
-      this.entries.delete(imageId);
-      return null;
-    }
-
-    if (
-      !isConfinedPath(realCacheDir, realFile) ||
-      !realFile.toLowerCase().endsWith(".png") ||
-      path.basename(realFile) !== `${imageId}.png`
-    ) {
-      return null;
-    }
-
-    let handle: fsp.FileHandle | null = null;
-    try {
-      const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
-      handle = await fsp.open(realFile, openFlags);
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.size < 24) {
-        return null;
-      }
-      const header = Buffer.alloc(8);
-      await handle.read(header, 0, 8, 0);
-      if (!header.equals(PNG_MAGIC)) {
-        return null;
-      }
-      return realFile;
-    } catch {
-      return null;
-    } finally {
-      if (handle) {
-        await handle.close().catch(() => undefined);
-      }
-    }
   }
 
   async prune(realCacheDir?: string): Promise<void> {

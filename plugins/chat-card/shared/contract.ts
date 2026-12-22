@@ -127,25 +127,11 @@ export const chatCardRenderPngRpc = defineRpc({
   }),
 });
 
-export const chatCardCopyImageRpc = defineRpc({
-  name: "chat-card.copy-image",
-  input: z.object({
-    imageId: imageIdSchema,
-  }),
-  output: z.object({
-    copied: z.boolean(),
-    reason: z.enum(["ok", "unsupported_platform", "not_found", "clipboard_failed"]),
-    filePath: z.string().optional(),
-    error: z.string().optional(),
-  }),
-});
-
 export const chatCardRuntimeStatusRpc = defineRpc({
   name: "chat-card.runtime-status",
   input: z.object({}),
   output: z.object({
     platform: z.string(),
-    clipboardSupported: z.boolean(),
     cacheDir: z.string(),
     cachedImageCount: z.number().int().nonnegative(),
     playwrightAvailable: z.boolean(),

@@ -6,7 +6,6 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import { ChatCardImageCache } from "../server/cache.js";
-import { copyPngToClipboard, MACOS_CLIPBOARD_PNG_SCRIPT, type ExecFileFn } from "../server/clipboard.js";
 import {
   discoverChromiumExecutable,
   discoverPlaywright,
@@ -14,7 +13,6 @@ import {
   type PlaywrightModuleLike,
 } from "../server/renderer.js";
 import {
-  chatCardCopyImageRpc,
   chatCardGetMessagesRpc,
   chatCardRenderPngRpc,
   chatCardRuntimeStatusRpc,
@@ -31,7 +29,7 @@ function makeMinimalValidPng(width = 420, height = 800): Buffer {
   return buf;
 }
 
-describe("cache confinement, pruning, and safe macOS clipboard copy", () => {
+describe("cache confinement, pruning, and renderer runtime", () => {
   let tmpDir = "";
 
   beforeEach(async () => {
@@ -44,27 +42,18 @@ describe("cache confinement, pruning, and safe macOS clipboard copy", () => {
     }
   });
 
-  it("saves valid PNGs, resolves strictly confined UUID paths, and rejects invalid/unknown/symlinked IDs", async () => {
-    const cache = new ChatCardImageCache({ cacheDir: path.join(tmpDir, "cache"), maxImages: 5 });
+  it("saves valid PNGs strictly confined inside cacheDir with UUID filenames", async () => {
+    const cacheDir = path.join(tmpDir, "cache");
+    const cache = new ChatCardImageCache({ cacheDir, maxImages: 5 });
     const entry = await cache.savePng(makeMinimalValidPng(840, 1200), { width: 840, height: 1200 });
 
-    const resolved = await cache.resolveSafeImagePath(entry.imageId);
-    expect(resolved).toBe(entry.filePath);
+    const realCacheDir = fs.realpathSync(cacheDir);
+    expect(path.dirname(entry.filePath)).toBe(realCacheDir);
+    expect(path.basename(entry.filePath)).toBe(`${entry.imageId}.png`);
     expect(fs.existsSync(entry.filePath)).toBe(true);
-
-    // Reject path traversal or non-UUID
-    expect(await cache.resolveSafeImagePath("../etc/passwd")).toBeNull();
-    expect(await cache.resolveSafeImagePath("not-a-uuid")).toBeNull();
-    // Reject unknown UUID
-    expect(await cache.resolveSafeImagePath("11111111-1111-4111-8111-111111111111")).toBeNull();
-
-    // Replace cached file with a symlink pointing outside cache dir -> MUST reject!
-    const outsidePng = path.join(tmpDir, "outside.png");
-    await fsp.writeFile(outsidePng, makeMinimalValidPng(100, 100));
-    await fsp.unlink(entry.filePath);
-    await fsp.symlink(outsidePng, entry.filePath);
-
-    expect(await cache.resolveSafeImagePath(entry.imageId)).toBeNull();
+    expect(entry.width).toBe(840);
+    expect(entry.height).toBe(1200);
+    expect(entry.byteLength).toBe(36);
   });
 
   it("rejects non-PNG payloads when saving", async () => {
@@ -79,26 +68,26 @@ describe("cache confinement, pruning, and safe macOS clipboard copy", () => {
     const cache = new ChatCardImageCache({ cacheDir, maxImages: 3 });
 
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(1_735_000_000_000);
-    const ids: string[] = [];
+    const savedPaths: string[] = [];
     try {
       for (let i = 0; i < 6; i++) {
         const saved = await cache.savePng(makeMinimalValidPng(400, 400), {
           width: 400,
           height: 400,
         });
-        ids.push(saved.imageId);
+        savedPaths.push(saved.filePath);
       }
     } finally {
       nowSpy.mockRestore();
     }
 
     expect(cache.getStats().cachedImageCount).toBe(3);
-    expect(await cache.resolveSafeImagePath(ids[0]!)).toBeNull();
-    expect(await cache.resolveSafeImagePath(ids[1]!)).toBeNull();
-    expect(await cache.resolveSafeImagePath(ids[2]!)).toBeNull();
-    expect(await cache.resolveSafeImagePath(ids[3]!)).not.toBeNull();
-    expect(await cache.resolveSafeImagePath(ids[4]!)).not.toBeNull();
-    expect(await cache.resolveSafeImagePath(ids[5]!)).not.toBeNull();
+    expect(fs.existsSync(savedPaths[0]!)).toBe(false);
+    expect(fs.existsSync(savedPaths[1]!)).toBe(false);
+    expect(fs.existsSync(savedPaths[2]!)).toBe(false);
+    expect(fs.existsSync(savedPaths[3]!)).toBe(true);
+    expect(fs.existsSync(savedPaths[4]!)).toBe(true);
+    expect(fs.existsSync(savedPaths[5]!)).toBe(true);
 
     const filesOnDisk = (await fsp.readdir(cacheDir)).filter((f) => f.endsWith(".png"));
     expect(filesOnDisk).toHaveLength(3);
@@ -114,54 +103,6 @@ describe("cache confinement, pruning, and safe macOS clipboard copy", () => {
     // Passing a directory as chromiumExecutablePath must NOT return the directory itself
     const discovered = discoverChromiumExecutable({ chromiumExecutablePath: tmpDir });
     expect(discovered).not.toBe(tmpDir);
-  });
-
-  it("invokes osascript via execFile argv on darwin without interpolating paths into AppleScript", async () => {
-    const execFileMock = vi.fn<ExecFileFn>(async () => ({ stdout: "", stderr: "" }));
-    const trickyPath = "/tmp/paseo-chat-card/quote'\"$(id).png";
-
-    const res = await copyPngToClipboard(trickyPath, {
-      platform: "darwin",
-      execFileFn: execFileMock,
-    });
-
-    expect(res).toEqual({ copied: true, reason: "ok", filePath: trickyPath });
-    expect(execFileMock).toHaveBeenCalledTimes(1);
-    const [cmd, args, opts] = execFileMock.mock.calls[0]!;
-    expect(cmd).toBe("osascript");
-    expect(args).toEqual(["-e", MACOS_CLIPBOARD_PNG_SCRIPT, "--", trickyPath]);
-    expect(args[1]).not.toContain(trickyPath);
-    expect(opts).toMatchObject({ timeout: 10_000 });
-  });
-
-  it("returns unsupported_platform cleanly on Linux/Windows without calling osascript", async () => {
-    const execFileMock = vi.fn(async () => ({ stdout: "", stderr: "" }));
-    const res = await copyPngToClipboard("/tmp/test.png", {
-      platform: "linux",
-      execFileFn: execFileMock,
-    });
-    expect(res).toEqual({
-      copied: false,
-      reason: "unsupported_platform",
-      filePath: "/tmp/test.png",
-    });
-    expect(execFileMock).not.toHaveBeenCalled();
-  });
-
-  it("returns clipboard_failed cleanly when osascript rejects", async () => {
-    const execFileMock = vi.fn(async () => {
-      throw new Error("osascript error -1700");
-    });
-    const res = await copyPngToClipboard("/tmp/test.png", {
-      platform: "darwin",
-      execFileFn: execFileMock,
-    });
-    expect(res).toEqual({
-      copied: false,
-      reason: "clipboard_failed",
-      filePath: "/tmp/test.png",
-      error: "osascript error -1700",
-    });
   });
 
   it("renders pages with mocked Playwright and guarantees browser.close() in finally", async () => {
@@ -283,20 +224,16 @@ describe("cache confinement, pruning, and safe macOS clipboard copy", () => {
     const cleanup = contribute(fakeServer);
     expect(handlers.has(chatCardGetMessagesRpc.name)).toBe(true);
     expect(handlers.has(chatCardRenderPngRpc.name)).toBe(true);
-    expect(handlers.has(chatCardCopyImageRpc.name)).toBe(true);
+    expect(handlers.has("chat-card.copy-image")).toBe(false);
     expect(handlers.has(chatCardRuntimeStatusRpc.name)).toBe(true);
 
-    const copyMissing = (await handlers.get(chatCardCopyImageRpc.name)!({
-      imageId: "11111111-1111-4111-8111-111111111111",
-    })) as { copied: boolean; reason: string };
-    expect(copyMissing).toMatchObject({ copied: false, reason: "not_found" });
-
-    const status = (await handlers.get(chatCardRuntimeStatusRpc.name)!({})) as {
-      platform: string;
-      cacheDir: string;
-    };
+    const status = (await handlers.get(chatCardRuntimeStatusRpc.name)!({})) as Record<
+      string,
+      unknown
+    >;
     expect(status.platform).toBe(process.platform);
     expect(status.cacheDir).toContain("paseo-chat-card");
+    expect("clipboardSupported" in status).toBe(false);
 
     if (typeof cleanup === "function") cleanup();
   });
