@@ -7,6 +7,7 @@ import {
   cardIdSchema,
 } from "../shared/contract.js";
 import type { CanvasEventBus } from "./events.js";
+import { buildReviewCardHtml, createReviewCardInputSchema } from "./review-templates.js";
 import type { CanvasStore } from "./storage.js";
 import { appendCanvasCard } from "./timeline.js";
 
@@ -18,11 +19,12 @@ export const FOLIO_STAGE_LABELS = [
 ] as const;
 
 export const CANVAS_SYSTEM_PROMPT = [
-  "你拥有 Paseo Canvas 可视化画布工具（canvas_create / canvas_read / canvas_patch / canvas_get_annotations），用于在对话流内渲染可交互 UI 原型、卡片与可视化图表，并接收用户的语义点选/框选批注。",
+  "你拥有 Paseo Canvas 可视化画布工具（canvas_create / canvas_create_review / canvas_read / canvas_patch / canvas_get_annotations），用于在对话流内渲染可交互 UI 原型、卡片与可视化图表，并接收用户的语义点选/框选批注。",
   "使用约定：",
   "1. 仅在用户希望查看可视化原型、交互界面、卡片、表格或图表时调用 canvas_create；生成自包含 HTML/CSS/JS（避免依赖外网 CDN），可使用 CSS 变量 var(--paseo-surface-0/1/2)、var(--paseo-border)、var(--paseo-foreground)、var(--paseo-foreground-muted)、var(--paseo-accent) 自动适配深浅主题。",
-  "2. 为主要逻辑组件添加语义属性：data-canvas-id（唯一稳定标识）、data-canvas-label（简洁中文/语义名称）、data-canvas-role（可选角色如 card/cta-button/chart）及可选 data-canvas-meta（JSON 对象），方便用户点选吸附整个逻辑对象。",
-  "3. 收到画布批注反馈时，先用 canvas_get_annotations / canvas_read 查看未处理批注与最新源码，优先通过 canvas_patch 的局部 edits 做最小化修改以生成新版本，并在 resolvedAnnotationIds 中传入已处理的批注 id 以自动核销。",
+  "2. 需要对比图片/视频样片（支持时间码打点与 A/B 切换）或展示结构化方案决策卡时，优先调用 canvas_create_review；自定义 HTML 中也可使用 data-canvas-decision-option=\"<id>\" 声明可提交决策项。",
+  "3. 为主要逻辑组件添加语义属性：data-canvas-id（唯一稳定标识）、data-canvas-label（简洁中文/语义名称）、data-canvas-role（可选角色如 card/cta-button/chart）及可选 data-canvas-meta（JSON 对象），方便用户点选吸附整个逻辑对象。",
+  "4. 收到画布批注反馈时，先用 canvas_get_annotations / canvas_read 查看未处理批注与最新源码，优先通过 canvas_patch 的局部 edits 做最小化修改以生成新版本，并在 resolvedAnnotationIds 中传入已处理的批注 id 以自动核销。",
 ].join("\n");
 
 export type SessionOpenLike = {
@@ -131,6 +133,71 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         return { text: `创建画布失败：${message}`, isError: true };
+      }
+    },
+  });
+
+  const createReviewTool = defineAgentTool({
+    name: "canvas_create_review",
+    title: "创建多媒体/决策审阅卡片",
+    description:
+      "在当前对话时间线中创建自包含的多媒体审阅（支持图片/视频/音频 A/B 对比与时间码打点）或结构化方案决策卡片（含优缺点、风险徽章与推荐标记）。生成标准画布卡片，可无缝使用 canvas_read / canvas_patch / canvas_get_annotations。",
+    input: createReviewCardInputSchema,
+    async execute(input, context) {
+      const workspaceId = resolveAgentWorkspaceId(context);
+      try {
+        const html = buildReviewCardHtml(input);
+        const mediaCount = input.media?.length ?? 0;
+        const decisionCount = input.decisions?.length ?? 0;
+        const defaultSummaryParts: string[] = [];
+        if (mediaCount > 0) defaultSummaryParts.push(`${mediaCount} 项媒体`);
+        if (decisionCount > 0) defaultSummaryParts.push(`${decisionCount} 个决策方案`);
+        const card = await deps.store.createCard({
+          workspaceId,
+          agentId: context.agent.id,
+          title: input.title,
+          html,
+          summary: input.summary?.trim() || `审阅卡片（${defaultSummaryParts.join("，")}）`,
+        });
+        const timelineWarning = await appendCanvasCard(
+          (item) => context.paseo.agents.ref(context.agent.id).timeline.append(item),
+          {
+            cardId: card.cardId,
+            workspaceId: card.workspaceId,
+            title: card.title,
+            initialVersion: card.latestVersion,
+            createdAt: card.createdAt,
+          },
+        );
+        deps.events.emit({
+          type: "card-updated",
+          workspaceId: card.workspaceId,
+          cardId: card.cardId,
+          latestVersion: card.latestVersion,
+          updatedAt: card.updatedAt,
+        });
+        const lines = [
+          `已创建审阅画布「${card.title}」（${card.cardId}，v${card.latestVersion}，${defaultSummaryParts.join(" / ")}）`,
+          timelineWarning
+            ? `注意：${timelineWarning}`
+            : "已推送到当前对话时间线，用户可直接时间码打点、A/B 切换或点选方案提交反馈。",
+        ];
+        return {
+          text: lines.join("\n"),
+          structuredContent: {
+            cardId: card.cardId,
+            workspaceId: card.workspaceId,
+            title: card.title,
+            version: card.latestVersion,
+            mediaCount,
+            decisionCount,
+            byteLength: card.versions[0]?.byteLength ?? 0,
+            ...(timelineWarning ? { timelineWarning } : {}),
+          },
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { text: `创建审阅画布失败：${message}`, isError: true };
       }
     },
   });
@@ -274,10 +341,16 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
             structuredContent: payload,
           };
         }
-        const summaryLines = result.annotations.map(
-          (ann) =>
-            `#${ann.number} [${ann.id}] (${ann.status}, v${ann.version}, ${ann.target.kind}: ${ann.target.label}): ${ann.comment}`,
-        );
+        const summaryLines = result.annotations.map((ann) => {
+          const extras: string[] = [];
+          if (ann.timecodeLabel) extras.push(`⏱ ${ann.timecodeLabel}`);
+          if (ann.tag) extras.push(`标签:${ann.tag}`);
+          if (ann.decisionChoice) {
+            extras.push(`决策:${ann.decisionChoice.optionLabel} (${ann.decisionChoice.optionId})`);
+          }
+          const extraStr = extras.length > 0 ? `, ${extras.join(", ")}` : "";
+          return `#${ann.number} [${ann.id}] (${ann.status}, v${ann.version}, ${ann.target.kind}: ${ann.target.label}${extraStr}): ${ann.comment}`;
+        });
         return {
           text: `画布「${result.cardTitle}」(v${result.latestVersion}) 批注：\n${summaryLines.join("\n")}`,
           structuredContent: payload,
@@ -289,5 +362,5 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     },
   });
 
-  return [createTool, readTool, patchTool, getAnnotationsTool];
+  return [createTool, createReviewTool, readTool, patchTool, getAnnotationsTool];
 }

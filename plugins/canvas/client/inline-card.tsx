@@ -18,13 +18,15 @@ import {
   type AnnotationTarget,
   type CanvasMode,
   type CanvasTimelineCardData,
+  type DecisionChoice,
 } from "../shared/contract.js";
-import { AnnotationComposer } from "./annotation-composer.js";
+import { AnnotationComposer, type AnnotationDraftSubmission } from "./annotation-composer.js";
 import { InlineAnnotationList } from "./annotation-list.js";
-import { CanvasStage } from "./canvas-stage.js";
+import { CanvasStage, type CanvasSelectionMeta } from "./canvas-stage.js";
 import { FeedbackBar } from "./feedback-bar.js";
 import {
   countAnnotationsByStatus,
+  hasHtmlMediaElements,
   isHtmlFrameSupported,
   nextAnnotationDraftNumber,
   resolveFollowVersion,
@@ -33,6 +35,13 @@ import {
   toSandboxBadges,
 } from "./logic.js";
 import { FallbackPreviewBadge, ModeSegmentedControl, VersionSwitcher } from "./mode-controls.js";
+
+interface PendingAnnotationDraft {
+  target: AnnotationTarget;
+  timecodeSec?: number;
+  timecodeLabel?: string;
+  decisionChoice?: DecisionChoice;
+}
 
 export function CanvasTimelineCard({
   agentId,
@@ -51,10 +60,16 @@ export function CanvasTimelineCard({
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const previousLatestRef = useRef<number | null>(initialVersion);
   const [mode, setMode] = useState<CanvasMode>("interact");
-  const [pendingTarget, setPendingTarget] = useState<AnnotationTarget | null>(null);
+  const [pendingDraft, setPendingDraft] = useState<PendingAnnotationDraft | null>(null);
   const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
-  const [scrollToSignal, setScrollToSignal] = useState<{ annotationId: string; nonce: number } | null>(null);
+  const [scrollToSignal, setScrollToSignal] = useState<{
+    annotationId: string;
+    timecodeSec?: number;
+    nonce: number;
+  } | null>(null);
   const [clearDraftNonce, setClearDraftNonce] = useState(0);
+  const [pinTimecodeNonce, setPinTimecodeNonce] = useState(0);
+  const [frameHasMedia, setFrameHasMedia] = useState(false);
   const [actionError, setActionError] = useState("");
 
   const queryKey = useMemo(
@@ -107,18 +122,22 @@ export function CanvasTimelineCard({
   }, [card?.latestVersion]);
 
   const addMutation = useMutation({
-    mutationFn: (comment: string) => {
-      if (!pendingTarget || !card) throw new Error("未选择标注目标。");
+    mutationFn: (submission: AnnotationDraftSubmission) => {
+      if (!pendingDraft || !card) throw new Error("未选择标注目标。");
       return addAnnotation({
         workspaceId,
         cardId,
         version: card.activeVersion,
-        comment,
-        target: pendingTarget,
+        comment: submission.comment,
+        target: pendingDraft.target,
+        ...(submission.timecodeSec !== undefined ? { timecodeSec: submission.timecodeSec } : {}),
+        ...(submission.timecodeLabel ? { timecodeLabel: submission.timecodeLabel } : {}),
+        ...(submission.tag ? { tag: submission.tag } : {}),
+        ...(submission.decisionChoice ? { decisionChoice: submission.decisionChoice } : {}),
       });
     },
     onSuccess: (res) => {
-      setPendingTarget(null);
+      setPendingDraft(null);
       setClearDraftNonce((n) => n + 1);
       setSelectedAnnotationId(res.annotation.id);
       setActionError("");
@@ -171,13 +190,35 @@ export function CanvasTimelineCard({
     }
   };
 
-  const handleSelectAnnotation = useCallback((annotationId: string) => {
-    setSelectedAnnotationId(annotationId);
-    setScrollToSignal((prev) => ({ annotationId, nonce: (prev?.nonce ?? 0) + 1 }));
+  const handleSelectAnnotation = useCallback(
+    (annotationId: string) => {
+      setSelectedAnnotationId(annotationId);
+      const matched = card?.annotations.find((ann) => ann.id === annotationId);
+      setScrollToSignal((prev) => ({
+        annotationId,
+        ...(matched?.timecodeSec !== undefined ? { timecodeSec: matched.timecodeSec } : {}),
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+    },
+    [card?.annotations],
+  );
+
+  const handleSelectTarget = useCallback((target: AnnotationTarget, meta?: CanvasSelectionMeta) => {
+    setPendingDraft({
+      target,
+      ...(meta?.timecodeSec !== undefined ? { timecodeSec: meta.timecodeSec } : {}),
+      ...(meta?.timecodeLabel ? { timecodeLabel: meta.timecodeLabel } : {}),
+      ...(meta?.decisionChoice ? { decisionChoice: meta.decisionChoice } : {}),
+    });
+    setActionError("");
+  }, []);
+
+  const handleMediaStateChange = useCallback((state: { hasMedia: boolean; mediaCount: number }) => {
+    setFrameHasMedia(state.hasMedia);
   }, []);
 
   const handleCancelDraft = () => {
-    setPendingTarget(null);
+    setPendingDraft(null);
     setActionError("");
     setClearDraftNonce((n) => n + 1);
   };
@@ -189,6 +230,7 @@ export function CanvasTimelineCard({
   const counts = card ? countAnnotationsByStatus(card) : { open: 0, resolved: 0, total: 0 };
   const busy = addMutation.isPending || updateMutation.isPending || deleteMutation.isPending;
   const htmlFrameReady = isHtmlFrameSupported(HtmlFrame);
+  const showPinTimecode = htmlFrameReady && Boolean(card) && (frameHasMedia || hasHtmlMediaElements(card!.html));
 
   return (
     <View style={{ paddingVertical: 6 }}>
@@ -242,7 +284,9 @@ export function CanvasTimelineCard({
                   compact={layout.compact}
                   onChange={(ver) => {
                     setSelectedVersion(ver);
-                    setPendingTarget(null);
+                    setPendingDraft(null);
+                    setScrollToSignal(null);
+                    setPinTimecodeNonce(0);
                   }}
                 />
               ) : (
@@ -252,7 +296,30 @@ export function CanvasTimelineCard({
               )}
             </View>
 
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {!layout.compact && showPinTimecode ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="打点当前时间码"
+                  onPress={() => setPinTimecodeNonce((n) => n + 1)}
+                  style={{
+                    minHeight: 28,
+                    paddingHorizontal: 10,
+                    paddingVertical: 5,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.surface2,
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                    ⏱ 打点当前时间码
+                  </Text>
+                </Pressable>
+              ) : null}
+
               {!layout.compact ? (
                 htmlFrameReady ? (
                   <ModeSegmentedControl
@@ -294,15 +361,38 @@ export function CanvasTimelineCard({
 
           {layout.compact ? (
             htmlFrameReady ? (
-              <ModeSegmentedControl
-                mode={mode}
-                theme={theme}
-                compact={true}
-                onChange={(next) => {
-                  setMode(next);
-                  if (next === "interact") handleCancelDraft();
-                }}
-              />
+              <View style={{ gap: 6 }}>
+                <ModeSegmentedControl
+                  mode={mode}
+                  theme={theme}
+                  compact={true}
+                  onChange={(next) => {
+                    setMode(next);
+                    if (next === "interact") handleCancelDraft();
+                  }}
+                />
+                {showPinTimecode ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="打点当前时间码"
+                    onPress={() => setPinTimecodeNonce((n) => n + 1)}
+                    style={{
+                      minHeight: 40,
+                      paddingHorizontal: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.accent,
+                      backgroundColor: theme.colors.surface2,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                      ⏱ 打点当前时间码
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
             ) : (
               <View style={{ alignSelf: "flex-start" }}>
                 <FallbackPreviewBadge theme={theme} />
@@ -362,33 +452,35 @@ export function CanvasTimelineCard({
               theme={theme}
               badges={badges}
               selectedAnnotationId={selectedAnnotationId}
-              draftRect={pendingTarget?.rect ?? null}
+              draftRect={pendingDraft?.target.rect ?? null}
               viewportWidth={null}
               openCount={counts.open}
               resolvedCount={counts.resolved}
               scrollToSignal={scrollToSignal}
               clearDraftNonce={clearDraftNonce}
+              pinTimecodeNonce={pinTimecodeNonce}
               minHeight={layout.compact ? 180 : 220}
               maxHeight={layout.compact ? 420 : 540}
-              onSelectTarget={(target) => {
-                setPendingTarget(target);
-                setActionError("");
-              }}
+              onSelectTarget={handleSelectTarget}
               onBadgeClick={handleSelectAnnotation}
+              onMediaStateChange={handleMediaStateChange}
             />
 
             {/* Confirmed Option A: native RN quick-input bar below canvas */}
-            {pendingTarget ? (
+            {pendingDraft ? (
               <AnnotationComposer
-                target={pendingTarget}
+                target={pendingDraft.target}
                 nextNumber={nextAnnotationDraftNumber(card.annotations)}
                 theme={theme}
                 compact={layout.compact}
                 submitting={addMutation.isPending}
+                timecodeSec={pendingDraft.timecodeSec}
+                timecodeLabel={pendingDraft.timecodeLabel}
+                decisionChoice={pendingDraft.decisionChoice}
                 error={actionError}
                 onCancel={handleCancelDraft}
-                onSubmit={async (comment) => {
-                  await addMutation.mutateAsync(comment);
+                onSubmit={async (submission) => {
+                  await addMutation.mutateAsync(submission);
                 }}
               />
             ) : null}
@@ -409,7 +501,7 @@ export function CanvasTimelineCard({
               }}
             />
 
-            {actionError && !pendingTarget ? (
+            {actionError && !pendingDraft ? (
               <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{actionError}</Text>
             ) : null}
 

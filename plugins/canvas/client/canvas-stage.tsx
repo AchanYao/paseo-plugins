@@ -7,9 +7,20 @@ import {
   type HostToSandboxMessage,
   type SandboxBadgeItem,
 } from "../shared/bridge.js";
-import type { AnnotationRect, AnnotationTarget, CanvasMode } from "../shared/contract.js";
+import type {
+  AnnotationRect,
+  AnnotationTarget,
+  CanvasMode,
+  DecisionChoice,
+} from "../shared/contract.js";
 import { buildSandboxDocument } from "../shared/sandbox-document.js";
 import { extractThemeTokens, isHtmlFrameSupported } from "./logic.js";
+
+export interface CanvasSelectionMeta {
+  timecodeSec?: number;
+  timecodeLabel?: string;
+  decisionChoice?: DecisionChoice;
+}
 
 export interface CanvasStageProps {
   cardId: string;
@@ -24,12 +35,14 @@ export interface CanvasStageProps {
   viewportWidth: number | null;
   openCount: number;
   resolvedCount: number;
-  scrollToSignal: { annotationId: string; nonce: number } | null;
+  scrollToSignal: { annotationId: string; timecodeSec?: number; nonce: number } | null;
   clearDraftNonce: number;
+  pinTimecodeNonce?: number;
   minHeight?: number;
   maxHeight?: number;
-  onSelectTarget: (target: AnnotationTarget) => void;
+  onSelectTarget: (target: AnnotationTarget, meta?: CanvasSelectionMeta) => void;
   onBadgeClick: (annotationId: string) => void;
+  onMediaStateChange?: (state: { hasMedia: boolean; mediaCount: number }) => void;
 }
 
 export function CanvasStage({
@@ -47,14 +60,20 @@ export function CanvasStage({
   resolvedCount,
   scrollToSignal,
   clearDraftNonce,
+  pinTimecodeNonce = 0,
   minHeight = 220,
   maxHeight = 560,
   onSelectTarget,
   onBadgeClick,
+  onMediaStateChange,
 }: CanvasStageProps) {
   const frameRef = useRef<HtmlFrameHandle>(null);
   const readyRef = useRef(false);
-  const pendingScrollRef = useRef<{ annotationId: string; nonce: number } | null>(null);
+  const pendingScrollRef = useRef<{ annotationId: string; timecodeSec?: number; nonce: number } | null>(null);
+  const pendingPinRef = useRef(false);
+  const lastHandledPinNonceRef = useRef(pinTimecodeNonce);
+  const onMediaStateChangeRef = useRef(onMediaStateChange);
+  onMediaStateChangeRef.current = onMediaStateChange;
   const [frameError, setFrameError] = useState<string>("");
   const themeTokens = useMemo(() => extractThemeTokens(theme), [theme]);
   const supported = isHtmlFrameSupported(HtmlFrame);
@@ -87,7 +106,9 @@ export function CanvasStage({
   useEffect(() => {
     readyRef.current = false;
     pendingScrollRef.current = null;
+    pendingPinRef.current = false;
     setFrameError("");
+    onMediaStateChangeRef.current?.({ hasMedia: false, mediaCount: 0 });
   }, [cardId, activeVersion, html]);
 
   const latestSyncPayload = useMemo<HostToSandboxMessage>(
@@ -121,6 +142,7 @@ export function CanvasStage({
     frameRef.current?.postMessage({
       type: "canvas:scroll-to",
       annotationId: scrollToSignal.annotationId,
+      ...(scrollToSignal.timecodeSec !== undefined ? { timecodeSec: scrollToSignal.timecodeSec } : {}),
     } satisfies HostToSandboxMessage);
   }, [scrollToSignal]);
 
@@ -130,6 +152,24 @@ export function CanvasStage({
       type: "canvas:clear-draft",
     } satisfies HostToSandboxMessage);
   }, [clearDraftNonce]);
+
+  useEffect(() => {
+    if (pinTimecodeNonce === 0) {
+      lastHandledPinNonceRef.current = 0;
+      pendingPinRef.current = false;
+      return;
+    }
+    if (pinTimecodeNonce === lastHandledPinNonceRef.current) return;
+    lastHandledPinNonceRef.current = pinTimecodeNonce;
+    if (!readyRef.current) {
+      pendingPinRef.current = true;
+      return;
+    }
+    pendingPinRef.current = false;
+    frameRef.current?.postMessage({
+      type: "canvas:pin-timecode",
+    } satisfies HostToSandboxMessage);
+  }, [pinTimecodeNonce]);
 
   const handleMessage = useCallback(
     (raw: unknown) => {
@@ -146,17 +186,36 @@ export function CanvasStage({
           frameRef.current?.postMessage({
             type: "canvas:scroll-to",
             annotationId: queued.annotationId,
+            ...(queued.timecodeSec !== undefined ? { timecodeSec: queued.timecodeSec } : {}),
           } satisfies HostToSandboxMessage);
         }
+        if (pendingPinRef.current) {
+          pendingPinRef.current = false;
+          frameRef.current?.postMessage({
+            type: "canvas:pin-timecode",
+          } satisfies HostToSandboxMessage);
+        }
+      } else if (msg.type === "canvas:media-state") {
+        onMediaStateChange?.({ hasMedia: msg.hasMedia, mediaCount: msg.mediaCount });
       } else if (msg.type === "canvas:select") {
-        onSelectTarget(msg.target);
+        const meta: CanvasSelectionMeta | undefined =
+          msg.timecodeSec !== undefined || msg.timecodeLabel || msg.decisionChoice
+            ? {
+                ...(msg.timecodeSec !== undefined ? { timecodeSec: msg.timecodeSec } : {}),
+                ...(msg.timecodeLabel ? { timecodeLabel: msg.timecodeLabel } : {}),
+                ...(msg.decisionChoice ? { decisionChoice: msg.decisionChoice } : {}),
+              }
+            : undefined;
+        onSelectTarget(msg.target, meta);
+      } else if (msg.type === "canvas:decision-select") {
+        onSelectTarget(msg.target, { decisionChoice: msg.decisionChoice });
       } else if (msg.type === "canvas:badge-click") {
         onBadgeClick(msg.annotationId);
       } else if (msg.type === "canvas:error") {
         setFrameError(msg.message);
       }
     },
-    [onBadgeClick, onSelectTarget],
+    [onBadgeClick, onMediaStateChange, onSelectTarget],
   );
 
   const handleFrameError = useCallback((event: HtmlFrameErrorEvent) => {

@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
 import type { CanvasAnnotation } from "../shared/contract.js";
-import { targetKindLabel, targetKindLongLabel } from "../shared/format.js";
+import { formatTimecode, targetKindLabel, targetKindLongLabel } from "../shared/format.js";
 import { pickThemeContrastForeground } from "../shared/sandbox-document.js";
 import {
   filterReviewAnnotations,
@@ -142,6 +142,63 @@ function AnnotationRow({
             </Text>
           )}
         </View>
+
+        {annotation.timecodeLabel || annotation.timecodeSec !== undefined || annotation.tag || annotation.decisionChoice ? (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 5 }}>
+            {annotation.timecodeLabel || annotation.timecodeSec !== undefined ? (
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 4,
+                  backgroundColor: theme.colors.surface0,
+                  borderWidth: 1,
+                  borderColor: theme.colors.accent,
+                }}
+              >
+                <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "700" }}>
+                  ⏱ {annotation.timecodeLabel ?? formatTimecode(annotation.timecodeSec!)}
+                </Text>
+              </View>
+            ) : null}
+            {annotation.tag ? (
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 4,
+                  backgroundColor: theme.colors.surface0,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusWarning,
+                }}
+              >
+                <Text style={{ color: theme.colors.statusWarning, fontSize: 11, fontWeight: "600" }}>
+                  {annotation.tag}
+                </Text>
+              </View>
+            ) : null}
+            {annotation.decisionChoice ? (
+              <View
+                style={{
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 4,
+                  backgroundColor: theme.colors.surface0,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusSuccess,
+                  maxWidth: "100%",
+                }}
+              >
+                <Text
+                  style={{ color: theme.colors.statusSuccess, fontSize: 11, fontWeight: "600" }}
+                  numberOfLines={1}
+                >
+                  ✓ 选择：{annotation.decisionChoice.optionLabel}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+        ) : null}
 
         {detailed && (annotation.target.semanticId || annotation.target.selector) ? (
           <Text

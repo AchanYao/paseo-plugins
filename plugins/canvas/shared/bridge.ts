@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { annotationRectSchema, annotationTargetSchema, canvasModeSchema } from "./contract.js";
+import {
+  annotationRectSchema,
+  annotationTargetSchema,
+  canvasModeSchema,
+  decisionChoiceSchema,
+} from "./contract.js";
 
 export const sandboxThemeTokensSchema = z.object({
   surface0: z.string(),
@@ -24,6 +29,9 @@ export const sandboxBadgeItemSchema = z.object({
   label: z.string(),
   semanticId: z.string().optional(),
   selector: z.string().optional(),
+  timecodeLabel: z.string().optional(),
+  tag: z.string().optional(),
+  decisionOptionId: z.string().optional(),
   rect: annotationRectSchema,
 });
 export type SandboxBadgeItem = z.infer<typeof sandboxBadgeItemSchema>;
@@ -33,8 +41,21 @@ export const sandboxToHostMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("canvas:ready"),
   }),
   z.object({
+    type: z.literal("canvas:media-state"),
+    hasMedia: z.boolean(),
+    mediaCount: z.number().int().nonnegative(),
+  }),
+  z.object({
     type: z.literal("canvas:select"),
     target: annotationTargetSchema,
+    timecodeSec: z.number().finite().min(0).max(86_400 * 7).optional(),
+    timecodeLabel: z.string().trim().min(1).max(32).optional(),
+    decisionChoice: decisionChoiceSchema.optional(),
+  }),
+  z.object({
+    type: z.literal("canvas:decision-select"),
+    target: annotationTargetSchema,
+    decisionChoice: decisionChoiceSchema,
   }),
   z.object({
     type: z.literal("canvas:badge-click"),
@@ -60,6 +81,10 @@ export const hostToSandboxMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("canvas:scroll-to"),
     annotationId: z.string().min(1),
+    timecodeSec: z.number().finite().min(0).max(86_400 * 7).optional(),
+  }),
+  z.object({
+    type: z.literal("canvas:pin-timecode"),
   }),
   z.object({
     type: z.literal("canvas:clear-draft"),

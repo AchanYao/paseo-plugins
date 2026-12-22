@@ -11,6 +11,7 @@ import type {
 
 const TOOL_ICON_NAMES: Readonly<Record<CanvasToolName, string>> = {
   canvas_create: "LayoutTemplate",
+  canvas_create_review: "SlidersHorizontal",
   canvas_read: "FileCode",
   canvas_patch: "SquarePen",
   canvas_get_annotations: "MessageSquareText",

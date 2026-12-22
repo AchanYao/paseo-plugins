@@ -1,6 +1,31 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { SandboxBadgeItem, SandboxThemeTokens } from "../shared/bridge.js";
-import type { CanvasAnnotation, CanvasCardDetail } from "../shared/contract.js";
+import type { CanvasAnnotation, CanvasCardDetail, DecisionChoice } from "../shared/contract.js";
+
+const HTML_MEDIA_TAG_RE = /<(?:video|audio)\b/i;
+
+export function hasHtmlMediaElements(html: string): boolean {
+  return HTML_MEDIA_TAG_RE.test(html);
+}
+
+export function resolveDraftAnnotationComment(input: {
+  text: string;
+  tag?: string;
+  timecodeLabel?: string;
+  decisionChoice?: DecisionChoice;
+}): string {
+  const trimmed = input.text.trim();
+  if (trimmed) return trimmed;
+  if (input.decisionChoice) {
+    return input.tag
+      ? `选择方案：${input.decisionChoice.optionLabel}（${input.tag}）`
+      : `选择方案：${input.decisionChoice.optionLabel}`;
+  }
+  if (input.tag) {
+    return input.timecodeLabel ? `[${input.timecodeLabel}] ${input.tag}` : input.tag;
+  }
+  return "";
+}
 
 export type ReviewAnnotationFilter = "open" | "resolved" | "all";
 
@@ -41,6 +66,9 @@ export function toSandboxBadges(
       label: ann.target.label,
       ...(ann.target.semanticId ? { semanticId: ann.target.semanticId } : {}),
       ...(ann.target.selector ? { selector: ann.target.selector } : {}),
+      ...(ann.timecodeLabel ? { timecodeLabel: ann.timecodeLabel } : {}),
+      ...(ann.tag ? { tag: ann.tag } : {}),
+      ...(ann.decisionChoice ? { decisionOptionId: ann.decisionChoice.optionId } : {}),
       rect: ann.target.rect,
     }));
 }

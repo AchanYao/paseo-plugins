@@ -17,8 +17,14 @@ import {
   type CanvasCardDetail,
   type CanvasCardSummary,
   type CanvasVersionSummary,
+  type DecisionChoice,
 } from "../shared/contract.js";
-import { buildCanvasAttachmentItem, validateStorageDir, type StoragePlatform } from "../shared/format.js";
+import {
+  buildCanvasAttachmentItem,
+  formatTimecode,
+  validateStorageDir,
+  type StoragePlatform,
+} from "../shared/format.js";
 import { applyCanvasPatch, type CanvasPatchEdit } from "./patch.js";
 
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -545,6 +551,10 @@ export class CanvasStore {
     version: number;
     comment: string;
     target: AnnotationTarget;
+    timecodeSec?: number;
+    timecodeLabel?: string;
+    tag?: string;
+    decisionChoice?: DecisionChoice;
   }): Promise<{ card: CanvasCardDetail; annotation: CanvasAnnotation }> {
     const baseDir = await this.requireValidBaseDir();
     const wsRoot = this.workspaceRootFrom(baseDir, input.workspaceId);
@@ -563,6 +573,16 @@ export class CanvasStore {
         throw new Error(`画布 ${input.cardId} 批注数量已达上限 (${MAX_ANNOTATIONS_PER_CARD})。`);
       }
       const now = new Date().toISOString();
+      const trimmedTag = input.tag?.trim();
+      const trimmedTimecodeLabel =
+        input.timecodeLabel?.trim() ||
+        (input.timecodeSec !== undefined ? formatTimecode(input.timecodeSec) : undefined);
+      const normalizedDecision = input.decisionChoice
+        ? {
+            optionId: input.decisionChoice.optionId.trim(),
+            optionLabel: input.decisionChoice.optionLabel.trim(),
+          }
+        : undefined;
       const annotation: CanvasAnnotation = {
         id: generateId("ann"),
         number: meta.nextAnnotationNumber,
@@ -570,6 +590,10 @@ export class CanvasStore {
         status: "open",
         comment: input.comment.trim(),
         target: input.target,
+        ...(input.timecodeSec !== undefined ? { timecodeSec: input.timecodeSec } : {}),
+        ...(trimmedTimecodeLabel ? { timecodeLabel: trimmedTimecodeLabel } : {}),
+        ...(trimmedTag ? { tag: trimmedTag } : {}),
+        ...(normalizedDecision ? { decisionChoice: normalizedDecision } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -591,6 +615,7 @@ export class CanvasStore {
     annotationId: string;
     comment?: string;
     status?: AnnotationStatus;
+    tag?: string | null;
   }): Promise<{ card: CanvasCardDetail; annotation: CanvasAnnotation }> {
     const baseDir = await this.requireValidBaseDir();
     const wsRoot = this.workspaceRootFrom(baseDir, input.workspaceId);
@@ -607,7 +632,7 @@ export class CanvasStore {
       const nextAnnotations = meta.annotations.map((ann) => {
         if (ann.id !== input.annotationId) return ann;
         const nextStatus = input.status ?? ann.status;
-        updated = {
+        const base: CanvasAnnotation = {
           ...ann,
           comment: input.comment !== undefined ? input.comment.trim() : ann.comment,
           status: nextStatus,
@@ -616,6 +641,15 @@ export class CanvasStore {
             : { resolvedInVersion: undefined }),
           updatedAt: now,
         };
+        if (input.tag !== undefined) {
+          const nextTag = input.tag === null ? "" : input.tag.trim();
+          if (nextTag) {
+            base.tag = nextTag;
+          } else {
+            delete base.tag;
+          }
+        }
+        updated = base;
         return updated;
       });
       if (!updated) throw new Error(`未找到批注 ${input.annotationId}。`);
@@ -732,7 +766,14 @@ export class CanvasStore {
           !q ||
           meta.title.toLowerCase().includes(q) ||
           meta.cardId.toLowerCase().includes(q) ||
-          meta.annotations.some((ann) => ann.status === "open" && ann.comment.toLowerCase().includes(q))
+          meta.annotations.some(
+            (ann) =>
+              ann.status === "open" &&
+              (ann.comment.toLowerCase().includes(q) ||
+                (ann.tag && ann.tag.toLowerCase().includes(q)) ||
+                (ann.timecodeLabel && ann.timecodeLabel.toLowerCase().includes(q)) ||
+                (ann.decisionChoice && ann.decisionChoice.optionLabel.toLowerCase().includes(q))),
+          )
         ) {
           metas.push(meta);
         }
