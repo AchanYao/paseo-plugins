@@ -69,6 +69,7 @@ export function CanvasTimelineCard({
   } | null>(null);
   const [clearDraftNonce, setClearDraftNonce] = useState(0);
   const [pinTimecodeNonce, setPinTimecodeNonce] = useState(0);
+  const [assetRetryNonce, setAssetRetryNonce] = useState(0);
   const [frameHasMedia, setFrameHasMedia] = useState(false);
   const [actionError, setActionError] = useState("");
 
@@ -104,6 +105,7 @@ export function CanvasTimelineCard({
   useEffect(() => {
     if (shouldRefetchOnSubscriptionStatus(prevSubStatusRef.current, subState.status)) {
       void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, cardId] });
+      setAssetRetryNonce((n) => n + 1);
     }
     prevSubStatusRef.current = subState.status;
   }, [subState.status, queryClient, workspaceId, cardId]);
@@ -445,9 +447,11 @@ export function CanvasTimelineCard({
           <>
             <CanvasStage
               cardId={card.cardId}
+              workspaceId={workspaceId}
               activeVersion={card.activeVersion}
               totalVersions={card.versions.length}
               html={card.html}
+              assets={card.assets}
               mode={mode}
               theme={theme}
               badges={badges}
@@ -459,6 +463,7 @@ export function CanvasTimelineCard({
               scrollToSignal={scrollToSignal}
               clearDraftNonce={clearDraftNonce}
               pinTimecodeNonce={pinTimecodeNonce}
+              retryAssetNonce={assetRetryNonce}
               minHeight={layout.compact ? 180 : 220}
               maxHeight={layout.compact ? 420 : 540}
               onSelectTarget={handleSelectTarget}

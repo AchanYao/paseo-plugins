@@ -53,10 +53,35 @@ export const MAX_VERSIONS_PER_CARD = 200;
 export const MAX_ANNOTATIONS_PER_CARD = 500;
 export const MAX_EDITS_PER_PATCH = 50;
 export const MAX_RESOLVED_IDS_PER_PATCH = 100;
+export const MAX_ASSET_BYTES = 8 * 1024 * 1024;
+export const MAX_CARD_ASSETS_TOTAL_BYTES = 24 * 1024 * 1024;
+export const MAX_ASSETS_PER_CARD = 8;
+export const ASSET_CHUNK_MAX_BASE64_CHARS = 1024 * 1024;
 export const CARD_ID_REGEX = /^crd_[a-zA-Z0-9_-]{4,48}$/;
+export const ASSET_ID_REGEX = /^ast_[a-f0-9]{12}$/;
+
+export const ALLOWED_IMAGE_MIME_TYPES = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+] as const;
+export const canvasAssetMimeTypeSchema = z.enum(ALLOWED_IMAGE_MIME_TYPES);
+export type CanvasAssetMimeType = z.infer<typeof canvasAssetMimeTypeSchema>;
 
 export const cardIdSchema = z.string().regex(CARD_ID_REGEX, "无效的画布编号");
+export const assetIdSchema = z.string().regex(ASSET_ID_REGEX, "无效的画布资产编号");
 export const workspaceIdSchema = z.string().trim().min(1).max(200);
+
+export const canvasCardAssetSchema = z.object({
+  assetId: assetIdSchema,
+  mimeType: canvasAssetMimeTypeSchema,
+  byteLength: z.number().int().positive().max(MAX_ASSET_BYTES),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+});
+export type CanvasCardAsset = z.infer<typeof canvasCardAssetSchema>;
 
 export const canvasSettings = defineSettings({
   id: CANVAS_SETTINGS_ID,
@@ -64,6 +89,7 @@ export const canvasSettings = defineSettings({
   version: 1,
   schema: z.object({
     enableAgentTools: z.boolean().default(true),
+    allowFolioStageAgents: z.boolean().default(true),
     storageDir: z.string().default(""),
   }),
 });
@@ -177,6 +203,7 @@ export const canvasCardDetailSchema = z.object({
   latestVersion: z.number().int().positive(),
   activeVersion: z.number().int().positive(),
   html: z.string(),
+  assets: z.array(canvasCardAssetSchema).optional(),
   versions: z.array(canvasVersionSummarySchema),
   annotations: z.array(canvasAnnotationSchema),
   createdAt: z.string(),
@@ -211,6 +238,16 @@ export const canvasGetCardRpc = defineRpc({
     found: z.boolean(),
     card: canvasCardDetailSchema.nullable(),
   }),
+});
+
+export const canvasGetAssetRpc = defineRpc({
+  name: "canvas.asset.get",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    cardId: cardIdSchema,
+    assetId: assetIdSchema,
+  }),
+  output: z.instanceof(Uint8Array),
 });
 
 export const canvasListCardsRpc = defineRpc({

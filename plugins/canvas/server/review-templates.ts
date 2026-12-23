@@ -1,30 +1,81 @@
 import { z } from "zod";
+import {
+  MAX_ASSET_BYTES,
+  MAX_ASSETS_PER_CARD,
+  type CanvasCardAsset,
+} from "../shared/contract.js";
 
 export const MAX_HTTP_MEDIA_URL_CHARS = 2048;
 export const MAX_DATA_MEDIA_URL_CHARS = 512 * 1024;
+export const MAX_DATA_IMAGE_URL_CHARS = Math.ceil(MAX_ASSET_BYTES / 3) * 4 + 64;
 
 export const reviewMediaKindSchema = z.enum(["image", "video", "audio"]);
 export type ReviewMediaKind = z.infer<typeof reviewMediaKindSchema>;
 
-export const reviewMediaItemSchema = z.object({
-  id: z.string().trim().min(1).max(80).optional().describe("可选稳定标识"),
-  label: z.string().trim().min(1).max(120).describe("媒体项标题，例如「方案 A 封面」或「30s 样片」"),
-  kind: reviewMediaKindSchema.describe("媒体类型：image、video 或 audio"),
-  url: z
-    .string()
-    .trim()
-    .min(1)
-    .max(MAX_DATA_MEDIA_URL_CHARS)
-    .describe("仅允许 http(s)://（最长 2048 字符）或安全的 base64 data:image/*（不含 SVG）、data:video/*、data:audio/* URL"),
-  poster: z
-    .string()
-    .trim()
-    .min(1)
-    .max(MAX_DATA_MEDIA_URL_CHARS)
-    .optional()
-    .describe("视频可选封面图 URL"),
-  caption: z.string().trim().max(400).optional().describe("可选说明文字"),
-});
+export const reviewMediaItemSchema = z
+  .object({
+    id: z.string().trim().min(1).max(80).optional().describe("可选稳定标识"),
+    label: z.string().trim().min(1).max(120).describe("媒体项标题，例如「方案 A 封面」或「30s 样片」"),
+    kind: reviewMediaKindSchema.describe("媒体类型：image、video 或 audio"),
+    url: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_DATA_IMAGE_URL_CHARS)
+      .optional()
+      .describe(
+        "与 filePath 二选一：http(s)://（最长 2048 字符）或安全的 base64 data:image/*（单图解码上限 8 MiB，不含 SVG）、data:video/*、data:audio/*（512 KiB 上限）URL",
+      ),
+    filePath: z
+      .string()
+      .min(1)
+      .max(2048)
+      .refine((v) => v.trim().length > 0, "图片文件路径不能为空。")
+      .optional()
+      .describe(
+        "与 url 二选一（仅限 kind: image）：当前工作区 cwd 内的本机截图路径，安全复制托管至卡片私有目录，之后可清理原临时文件",
+      ),
+    poster: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MAX_DATA_MEDIA_URL_CHARS)
+      .optional()
+      .describe("视频可选封面图 URL"),
+    caption: z.string().trim().max(400).optional().describe("可选说明文字"),
+  })
+  .superRefine((item, ctx) => {
+    const hasUrl = typeof item.url === "string" && item.url.length > 0;
+    const hasFilePath = typeof item.filePath === "string" && item.filePath.length > 0;
+    if (hasUrl === hasFilePath) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "媒体项必须且只能提供 url 或 filePath 之一。",
+      });
+      return;
+    }
+    if (hasFilePath && item.kind !== "image") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "filePath 仅支持 image 类型的高清截图。",
+      });
+      return;
+    }
+    if (hasUrl && item.url) {
+      const isDataUrl = item.url.toLowerCase().startsWith("data:");
+      if (!isDataUrl && item.url.length > MAX_HTTP_MEDIA_URL_CHARS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `媒体 URL 长度超出上限（http(s) URL 最多 ${MAX_HTTP_MEDIA_URL_CHARS} 字符）。`,
+        });
+      } else if (isDataUrl && item.kind !== "image" && item.url.length > MAX_DATA_MEDIA_URL_CHARS) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `内嵌 data: ${item.kind} 体积超出上限（最多 ${MAX_DATA_MEDIA_URL_CHARS} 字符）。`,
+        });
+      }
+    }
+  });
 export type ReviewMediaItem = z.infer<typeof reviewMediaItemSchema>;
 
 export const reviewDecisionRiskSchema = z.enum(["low", "medium", "high"]);
@@ -48,7 +99,7 @@ export const createReviewCardInputSchema = z.object({
   summary: z.string().max(240).optional().describe("v1 版本简要说明"),
   media: z
     .array(reviewMediaItemSchema)
-    .max(8)
+    .max(MAX_ASSETS_PER_CARD)
     .optional()
     .describe("待审阅的图片/视频/音频列表（2 项及以上自动提供 A/B 切换与并排对比）"),
   decisions: z
@@ -163,36 +214,37 @@ function renderMediaItemHtml(
   item: ReviewMediaItem,
   index: number,
   usedSemanticIds: Set<string>,
+  resolvedAsset?: CanvasCardAsset,
 ): string {
-  const safeUrl = sanitizeMediaUrl(item.url, item.kind);
   const safePoster = item.poster ? sanitizeMediaUrl(item.poster, "image") : undefined;
   const domId = `pc-media-${safeSlug(item.id, String(index + 1))}-${index + 1}`;
   const semanticId = allocateUniqueSemanticId(usedSemanticIds, "media", item.id, index);
   const slotLetter = String.fromCharCode(65 + (index % 26));
   const escapedLabel = escapeHtml(item.label);
-  const escapedUrl = escapeHtml(safeUrl);
   const escapedCaption = item.caption ? escapeHtml(item.caption) : "";
   const metaJson = escapeHtml(JSON.stringify({ kind: item.kind, slot: slotLetter }));
 
   let mediaEl = "";
   let scrubberHtml = "";
 
-  if (item.kind === "image") {
-    mediaEl = `<div class="rv-media-frame"><img class="rv-img" src="${escapedUrl}" alt="${escapedLabel}" loading="lazy" /></div>`;
-  } else if (item.kind === "video") {
-    const posterAttr = safePoster ? ` poster="${escapeHtml(safePoster)}"` : "";
-    mediaEl = `<div class="rv-media-frame"><video id="${escapeHtml(domId)}" class="rv-video" src="${escapedUrl}"${posterAttr} controls playsinline preload="metadata"></video></div>`;
-    scrubberHtml = `
-      <div class="rv-scrubber" data-scrubber-for="${escapeHtml(domId)}">
-        <button type="button" class="rv-step-btn" data-step-for="${escapeHtml(domId)}" data-step-delta="-1">-1s</button>
-        <input type="range" class="rv-range" min="0" max="100" step="0.1" value="0" aria-label="时间轴进度" data-range-for="${escapeHtml(domId)}" />
-        <button type="button" class="rv-step-btn" data-step-for="${escapeHtml(domId)}" data-step-delta="1">+1s</button>
-        <span class="rv-tc-readout" data-tc-for="${escapeHtml(domId)}">00:00.0</span>
-        <button type="button" class="rv-pin-btn" data-canvas-pin-timecode="true" data-canvas-media-for="${escapeHtml(domId)}">📌 打点当前时间码</button>
-      </div>`;
+  if (item.kind === "image" && resolvedAsset) {
+    const dimAttrs =
+      resolvedAsset.width && resolvedAsset.height
+        ? ` width="${resolvedAsset.width}" height="${resolvedAsset.height}"`
+        : "";
+    mediaEl = `<div class="rv-media-frame"><img class="rv-img" data-canvas-asset="${escapeHtml(resolvedAsset.assetId)}" data-canvas-mime="${escapeHtml(resolvedAsset.mimeType)}" alt="${escapedLabel}" loading="lazy"${dimAttrs} /></div>`;
   } else {
-    mediaEl = `<div class="rv-audio-wrap"><audio id="${escapeHtml(domId)}" class="rv-audio" src="${escapedUrl}" controls preload="metadata"></audio></div>`;
-    scrubberHtml = `
+    if (!item.url) {
+      throw new Error("媒体项缺少有效的 url 或已托管资产。");
+    }
+    const safeUrl = sanitizeMediaUrl(item.url, item.kind);
+    const escapedUrl = escapeHtml(safeUrl);
+    if (item.kind === "image") {
+      mediaEl = `<div class="rv-media-frame"><img class="rv-img" src="${escapedUrl}" alt="${escapedLabel}" loading="lazy" /></div>`;
+    } else if (item.kind === "video") {
+      const posterAttr = safePoster ? ` poster="${escapeHtml(safePoster)}"` : "";
+      mediaEl = `<div class="rv-media-frame"><video id="${escapeHtml(domId)}" class="rv-video" src="${escapedUrl}"${posterAttr} controls playsinline preload="metadata"></video></div>`;
+      scrubberHtml = `
       <div class="rv-scrubber" data-scrubber-for="${escapeHtml(domId)}">
         <button type="button" class="rv-step-btn" data-step-for="${escapeHtml(domId)}" data-step-delta="-1">-1s</button>
         <input type="range" class="rv-range" min="0" max="100" step="0.1" value="0" aria-label="时间轴进度" data-range-for="${escapeHtml(domId)}" />
@@ -200,6 +252,17 @@ function renderMediaItemHtml(
         <span class="rv-tc-readout" data-tc-for="${escapeHtml(domId)}">00:00.0</span>
         <button type="button" class="rv-pin-btn" data-canvas-pin-timecode="true" data-canvas-media-for="${escapeHtml(domId)}">📌 打点当前时间码</button>
       </div>`;
+    } else {
+      mediaEl = `<div class="rv-audio-wrap"><audio id="${escapeHtml(domId)}" class="rv-audio" src="${escapedUrl}" controls preload="metadata"></audio></div>`;
+      scrubberHtml = `
+      <div class="rv-scrubber" data-scrubber-for="${escapeHtml(domId)}">
+        <button type="button" class="rv-step-btn" data-step-for="${escapeHtml(domId)}" data-step-delta="-1">-1s</button>
+        <input type="range" class="rv-range" min="0" max="100" step="0.1" value="0" aria-label="时间轴进度" data-range-for="${escapeHtml(domId)}" />
+        <button type="button" class="rv-step-btn" data-step-for="${escapeHtml(domId)}" data-step-delta="1">+1s</button>
+        <span class="rv-tc-readout" data-tc-for="${escapeHtml(domId)}">00:00.0</span>
+        <button type="button" class="rv-pin-btn" data-canvas-pin-timecode="true" data-canvas-media-for="${escapeHtml(domId)}">📌 打点当前时间码</button>
+      </div>`;
+    }
   }
 
   return `
@@ -284,7 +347,10 @@ function renderDecisionOptionHtml(
  * Generates clean, self-contained HTML for multimodal media review and/or structured decision cards.
  * Uses only Paseo CSS variables (`--paseo-*`), escapes all user/agent strings, and strictly validates URLs.
  */
-export function buildReviewCardHtml(input: CreateReviewCardInput): string {
+export function buildReviewCardHtml(
+  input: CreateReviewCardInput,
+  options?: { resolvedAssets?: ReadonlyMap<number, CanvasCardAsset> },
+): string {
   const media = input.media ?? [];
   const decisions = input.decisions ?? [];
   if (media.length === 0 && decisions.length === 0) {
@@ -305,7 +371,9 @@ export function buildReviewCardHtml(input: CreateReviewCardInput): string {
     "review-media-section",
     "review-decisions-section",
   ]);
-  const mediaCardsHtml = media.map((item, idx) => renderMediaItemHtml(item, idx, usedSemanticIds)).join("\n");
+  const mediaCardsHtml = media
+    .map((item, idx) => renderMediaItemHtml(item, idx, usedSemanticIds, options?.resolvedAssets?.get(idx)))
+    .join("\n");
   const decisionCardsHtml = decisions
     .map((opt, idx) => renderDecisionOptionHtml(opt, idx, usedSemanticIds))
     .join("\n");
@@ -502,10 +570,20 @@ export function buildReviewCardHtml(input: CreateReviewCardInput): string {
   }
   .rv-img, .rv-video {
     display: block;
-    width: 100%;
-    max-height: 360px;
     object-fit: contain;
     background: var(--paseo-surface-2);
+  }
+  .rv-img {
+    width: auto;
+    max-width: 100%;
+    height: auto;
+  }
+  .rv-img[data-canvas-asset]:not([data-asset-loaded="true"]) {
+    min-height: 120px;
+  }
+  .rv-video {
+    width: 100%;
+    max-height: 360px;
   }
   .rv-audio-wrap {
     padding: 10px;

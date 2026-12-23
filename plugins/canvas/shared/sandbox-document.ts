@@ -324,6 +324,28 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
   .pc-media-pin-float:hover {
     filter: brightness(1.06);
   }
+  .pc-asset-error {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 12px;
+    border-radius: 6px;
+    border: 1px solid var(--paseo-status-danger);
+    background: var(--paseo-surface-2);
+    color: var(--paseo-status-danger);
+    font-size: 12px;
+  }
+  .pc-asset-error-btn {
+    border: 1px solid var(--paseo-accent);
+    background: var(--paseo-surface-1);
+    color: var(--paseo-accent);
+    border-radius: 6px;
+    padding: 4px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
 </style>
 </head>
 <body data-mode="${input.mode}">
@@ -1476,6 +1498,225 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
   window.addEventListener("touchend", endBox);
   window.addEventListener("touchcancel", cancelBox);
 
+  var ALLOWED_ASSET_ID_RE = /^ast_[a-f0-9]{12}$/;
+  var ALLOWED_ASSET_MIMES = {
+    "image/png": 1,
+    "image/jpeg": 1,
+    "image/webp": 1,
+    "image/gif": 1,
+    "image/avif": 1
+  };
+  var MAX_ASSET_CHUNKS = 64;
+  var MAX_ASSET_TOTAL_BYTES = 8 * 1024 * 1024;
+  var assetAssemblies = Object.create(null);
+  var assetCompleted = Object.create(null);
+  var assetObjectUrls = [];
+  var assetUrlsRevoked = false;
+
+  function revokeAssetUrls() {
+    if (assetObjectUrls.length > 0) {
+      if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+        for (var i = 0; i < assetObjectUrls.length; i += 1) {
+          try { URL.revokeObjectURL(assetObjectUrls[i]); } catch (e) {}
+        }
+      }
+      assetObjectUrls = [];
+      assetUrlsRevoked = true;
+    }
+  }
+  window.addEventListener("pagehide", function (ev) {
+    // Keep Blob URLs alive when entering bfcache (ev.persisted === true).
+    if (ev && ev.persisted) return;
+    revokeAssetUrls();
+  });
+  window.addEventListener("beforeunload", revokeAssetUrls);
+  window.addEventListener("pageshow", function () {
+    if (!assetUrlsRevoked) return;
+    assetUrlsRevoked = false;
+    assetAssemblies = Object.create(null);
+    assetCompleted = Object.create(null);
+    var imgs = stageContainer.querySelectorAll("img[data-canvas-asset]");
+    for (var i = 0; i < imgs.length; i += 1) {
+      imgs[i].removeAttribute("data-asset-loaded");
+    }
+    postToHost({ type: "canvas:ready" });
+  });
+
+  function decodeBase64ToBytes(b64) {
+    if (typeof atob === "function") {
+      var bin = atob(b64);
+      var out = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i += 1) {
+        out[i] = bin.charCodeAt(i) & 0xff;
+      }
+      return out;
+    }
+    var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var clean = String(b64).replace(/=+$/, "");
+    var outLen = Math.floor((clean.length * 3) / 4);
+    var res = new Uint8Array(outLen);
+    var buf = 0;
+    var bits = 0;
+    var pos = 0;
+    for (var j = 0; j < clean.length; j += 1) {
+      var idx = alphabet.indexOf(clean.charAt(j));
+      if (idx < 0) throw new Error("invalid base64");
+      buf = (buf << 6) | idx;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        res[pos++] = (buf >>> bits) & 0xff;
+      }
+    }
+    return pos === outLen ? res : res.subarray(0, pos);
+  }
+
+  function applyHydratedAsset(assetId, mimeType, bytes, rawChunks) {
+    var src = "";
+    var usedBlob = false;
+    if (typeof Blob === "function" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      try {
+        var blob = new Blob([bytes], { type: mimeType });
+        var objUrl = URL.createObjectURL(blob);
+        if (typeof objUrl === "string" && objUrl.indexOf("blob:") === 0) {
+          src = objUrl;
+          usedBlob = true;
+          assetObjectUrls.push(objUrl);
+        }
+      } catch (e) {}
+    }
+    if (!usedBlob) {
+      src = "data:" + mimeType + ";base64," + rawChunks.join("");
+    }
+    var imgs = stageContainer.querySelectorAll("img[data-canvas-asset]");
+    for (var i = 0; i < imgs.length; i += 1) {
+      var img = imgs[i];
+      if (img.getAttribute("data-canvas-asset") !== assetId) continue;
+      if (img.parentNode) {
+        var staleErrs = img.parentNode.querySelectorAll('[data-asset-error-for="' + assetId + '"]');
+        for (var e = 0; e < staleErrs.length; e += 1) {
+          if (staleErrs[e].parentNode) staleErrs[e].parentNode.removeChild(staleErrs[e]);
+        }
+      }
+      img.removeAttribute("data-asset-error");
+      img.style.display = "";
+      (function (targetImg) {
+        function onAssetLoad() {
+          targetImg.removeEventListener("load", onAssetLoad);
+          targetImg.removeEventListener("error", onAssetError);
+          targetImg.removeAttribute("data-asset-error");
+          targetImg.setAttribute("data-asset-loaded", "true");
+          renderBadges();
+        }
+        function onAssetError() {
+          targetImg.removeEventListener("load", onAssetLoad);
+          targetImg.removeEventListener("error", onAssetError);
+          targetImg.removeAttribute("data-asset-loaded");
+          targetImg.setAttribute("data-asset-error", "true");
+          targetImg.removeAttribute("src");
+          targetImg.style.display = "none";
+          delete assetCompleted[assetId];
+          if (targetImg.parentNode) {
+            var existing = targetImg.parentNode.querySelector('[data-asset-error-for="' + assetId + '"]');
+            if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+            var errWrap = document.createElement("div");
+            errWrap.className = "pc-asset-error";
+            errWrap.setAttribute("data-asset-error-for", assetId);
+            var errText = document.createElement("span");
+            errText.textContent = "图片解码失败，无法显示";
+            var retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.className = "pc-asset-error-btn";
+            retryBtn.textContent = "重试";
+            retryBtn.addEventListener("click", function () {
+              if (errWrap.parentNode) errWrap.parentNode.removeChild(errWrap);
+              targetImg.removeAttribute("data-asset-error");
+              targetImg.style.display = "";
+              delete assetCompleted[assetId];
+              postToHost({ type: "canvas:ready" });
+            });
+            errWrap.appendChild(errText);
+            errWrap.appendChild(retryBtn);
+            targetImg.parentNode.appendChild(errWrap);
+          }
+          postToHost({
+            type: "canvas:asset-error",
+            assetId: assetId,
+            message: "图片解码失败或文件已损坏"
+          });
+          renderBadges();
+        }
+        targetImg.addEventListener("load", onAssetLoad);
+        targetImg.addEventListener("error", onAssetError);
+      })(img);
+      img.setAttribute("src", src);
+    }
+    renderBadges();
+  }
+
+  function handleAssetChunk(msg) {
+    var assetId = msg.assetId;
+    var mimeType = msg.mimeType;
+    var chunkIndex = msg.chunkIndex;
+    var totalChunks = msg.totalChunks;
+    var dataBase64 = msg.dataBase64;
+    if (typeof assetId !== "string" || !ALLOWED_ASSET_ID_RE.test(assetId)) return;
+    if (typeof mimeType !== "string" || !ALLOWED_ASSET_MIMES[mimeType]) return;
+    if (typeof totalChunks !== "number" || !Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_ASSET_CHUNKS) return;
+    if (typeof chunkIndex !== "number" || !Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= totalChunks) return;
+    if (typeof dataBase64 !== "string" || dataBase64.length === 0 || dataBase64.length > 1024 * 1024) return;
+    if (assetCompleted[assetId]) return;
+
+    var chunkBytes;
+    try {
+      chunkBytes = decodeBase64ToBytes(dataBase64);
+    } catch (e) {
+      return;
+    }
+
+    var entry = assetAssemblies[assetId];
+    if (!entry) {
+      entry = {
+        mimeType: mimeType,
+        totalChunks: totalChunks,
+        receivedCount: 0,
+        totalBytes: 0,
+        chunks: new Array(totalChunks),
+        rawChunks: new Array(totalChunks)
+      };
+      assetAssemblies[assetId] = entry;
+    } else if (entry.mimeType !== mimeType || entry.totalChunks !== totalChunks) {
+      delete assetAssemblies[assetId];
+      return;
+    }
+
+    if (entry.chunks[chunkIndex]) return;
+    if (entry.totalBytes + chunkBytes.byteLength > MAX_ASSET_TOTAL_BYTES) {
+      delete assetAssemblies[assetId];
+      return;
+    }
+
+    entry.chunks[chunkIndex] = chunkBytes;
+    entry.rawChunks[chunkIndex] = dataBase64;
+    entry.receivedCount += 1;
+    entry.totalBytes += chunkBytes.byteLength;
+
+    if (entry.receivedCount === entry.totalChunks) {
+      var merged = new Uint8Array(entry.totalBytes);
+      var offset = 0;
+      for (var k = 0; k < entry.totalChunks; k += 1) {
+        var part = entry.chunks[k];
+        if (!part) return;
+        merged.set(part, offset);
+        offset += part.byteLength;
+      }
+      var raw = entry.rawChunks;
+      delete assetAssemblies[assetId];
+      assetCompleted[assetId] = 1;
+      applyHydratedAsset(assetId, mimeType, merged, raw);
+    }
+  }
+
   window.addEventListener("message", function (ev) {
     if (ev.source !== hostParent) return;
     var msg = ev.data;
@@ -1488,6 +1729,8 @@ export function buildSandboxDocument(input: SandboxDocumentInput): string {
       if ("draftRect" in msg) state.draftRect = msg.draftRect;
       if ("viewportWidth" in msg) state.viewportWidth = msg.viewportWidth;
       syncUi();
+    } else if (msg.type === "canvas:asset-chunk") {
+      handleAssetChunk(msg);
     } else if (msg.type === "canvas:scroll-to" && typeof msg.annotationId === "string") {
       state.selectedAnnotationId = msg.annotationId;
       renderBadges();

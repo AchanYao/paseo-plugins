@@ -2,13 +2,17 @@ import crypto from "node:crypto";
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  MAX_ASSET_BYTES,
+  MAX_CARD_ASSETS_TOTAL_BYTES,
   MAX_EDITS_PER_PATCH,
   MAX_RESOLVED_IDS_PER_PATCH,
   cardIdSchema,
+  type CanvasCardAsset,
 } from "../shared/contract.js";
+import { decodeDataImageToBytes, resolveAndReadWorkspaceImage } from "./assets.js";
 import type { CanvasEventBus } from "./events.js";
 import { buildReviewCardHtml, createReviewCardInputSchema } from "./review-templates.js";
-import type { CanvasStore } from "./storage.js";
+import type { CanvasStore, CreateCardAssetInput } from "./storage.js";
 import { appendCanvasCard } from "./timeline.js";
 
 export const FOLIO_STAGE_LABELS = [
@@ -22,7 +26,7 @@ export const CANVAS_SYSTEM_PROMPT = [
   "你拥有 Paseo Canvas 可视化画布工具（canvas_create / canvas_create_review / canvas_read / canvas_patch / canvas_get_annotations），用于在对话流内渲染可交互 UI 原型、卡片与可视化图表，并接收用户的语义点选/框选批注。",
   "使用约定：",
   "1. 仅在用户希望查看可视化原型、交互界面、卡片、表格或图表时调用 canvas_create；生成自包含 HTML/CSS/JS（避免依赖外网 CDN），可使用 CSS 变量 var(--paseo-surface-0/1/2)、var(--paseo-border)、var(--paseo-foreground)、var(--paseo-foreground-muted)、var(--paseo-accent) 自动适配深浅主题。",
-  "2. 需要对比图片/视频样片（支持时间码打点与 A/B 切换）或展示结构化方案决策卡时，优先调用 canvas_create_review；自定义 HTML 中也可使用 data-canvas-decision-option=\"<id>\" 声明可提交决策项。",
+  "2. 需要对比图片/视频样片（支持时间码打点与 A/B 切换）或展示结构化方案决策卡时，优先调用 canvas_create_review；本地工作区高清截图优先通过 filePath 传入（仅支持 cwd 内的 PNG/JPEG/WebP/GIF/AVIF，单图上限 8 MiB / 单卡总上限 24 MiB），插件会安全复制托管到卡片私有目录，随后即可清理工作区临时截图而不影响卡片查看。自定义 HTML 中也可使用 data-canvas-decision-option=\"<id>\" 声明可提交决策项。",
   "3. 为主要逻辑组件添加语义属性：data-canvas-id（唯一稳定标识）、data-canvas-label（简洁中文/语义名称）、data-canvas-role（可选角色如 card/cta-button/chart）及可选 data-canvas-meta（JSON 对象），方便用户点选吸附整个逻辑对象。",
   "4. 收到画布批注反馈时：若消息已列出待处理批注，直接依据消息处理，无需重复调用 canvas_get_annotations；纯方案拍板或媒体时间码审片反馈应直接推进对应工作，无需重读或改写画布 HTML；需要修改画布时，若上下文已有当前版本 HTML 源码则直接乐观调用 canvas_patch（局部 edits + resolvedAnnotationIds），仅当上下文缺少源码（如模板生成/跨会话/压缩后）或 patch 匹配失败时再调用 canvas_read 补读。",
 ].join("\n");
@@ -38,24 +42,58 @@ export type SessionOpenLike = {
   };
 };
 
-export function shouldAttachCanvasTools(request: SessionOpenLike): boolean {
+export interface CanvasToolPolicy {
+  enableAgentTools: boolean;
+  allowFolioStageAgents: boolean;
+}
+
+export function isFolioStageSession(request: Pick<SessionOpenLike, "labels">): boolean {
+  for (const label of FOLIO_STAGE_LABELS) {
+    const value = request.labels[label];
+    if (typeof value === "string" && value.trim().length > 0) return true;
+  }
+  return false;
+}
+
+export function shouldAttachCanvasTools(
+  request: SessionOpenLike,
+  options?: { allowFolioStageAgents?: boolean },
+): boolean {
   if (request.purpose !== "interactive") return false;
   if (request.background) return false;
   if (request.capabilities?.tools === false) return false;
-  for (const label of FOLIO_STAGE_LABELS) {
-    const value = request.labels[label];
-    if (typeof value === "string" && value.trim().length > 0) return false;
+  if (isFolioStageSession(request) && options?.allowFolioStageAgents !== true) {
+    return false;
   }
   return true;
 }
 
 export async function toolsAndPromptForSession(input: {
   request: SessionOpenLike;
-  readEnabled: () => Promise<boolean>;
+  readPolicy?: () => Promise<CanvasToolPolicy>;
+  readEnabled?: () => Promise<boolean>;
   tools: readonly AgentToolDefinition[];
 }): Promise<{ tools: AgentToolDefinition[]; systemPrompt: string | null } | null> {
-  if (!shouldAttachCanvasTools(input.request)) return null;
-  if (!(await input.readEnabled())) return null;
+  if (input.request.purpose !== "interactive") return null;
+  if (input.request.background) return null;
+  if (input.request.capabilities?.tools === false) return null;
+
+  let policy: CanvasToolPolicy;
+  if (input.readPolicy) {
+    policy = await input.readPolicy();
+  } else if (input.readEnabled) {
+    policy = {
+      enableAgentTools: await input.readEnabled(),
+      allowFolioStageAgents: false,
+    };
+  } else {
+    return null;
+  }
+
+  if (policy.enableAgentTools !== true) return null;
+  if (!shouldAttachCanvasTools(input.request, { allowFolioStageAgents: policy.allowFolioStageAgents })) {
+    return null;
+  }
   const disabled = new Set(input.request.capabilities?.disabledTools ?? []);
   const filteredTools = input.tools.filter((tool) => !disabled.has(tool.name));
   if (filteredTools.length === 0) return null;
@@ -146,8 +184,53 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     async execute(input, context) {
       const workspaceId = resolveAgentWorkspaceId(context);
       try {
-        const html = buildReviewCardHtml(input);
-        const mediaCount = input.media?.length ?? 0;
+        const media = input.media ?? [];
+        const stagedAssets: CreateCardAssetInput[] = [];
+        const resolvedAssets = new Map<number, CanvasCardAsset>();
+        let totalAssetBytes = 0;
+
+        for (let idx = 0; idx < media.length; idx += 1) {
+          const item = media[idx]!;
+          let loaded:
+            | { bytes: Uint8Array; mimeType: CanvasCardAsset["mimeType"]; byteLength: number; width?: number; height?: number }
+            | null = null;
+          if (item.filePath) {
+            loaded = await resolveAndReadWorkspaceImage({
+              cwd: context.agent.cwd,
+              filePath: item.filePath,
+              maxBytes: MAX_ASSET_BYTES,
+            });
+          } else if (item.kind === "image" && item.url && item.url.toLowerCase().startsWith("data:")) {
+            loaded = decodeDataImageToBytes(item.url, MAX_ASSET_BYTES);
+          }
+
+          if (loaded) {
+            totalAssetBytes += loaded.byteLength;
+            if (totalAssetBytes > MAX_CARD_ASSETS_TOTAL_BYTES) {
+              throw new Error(
+                `单张审阅卡片图片总体积超出上限（最多 ${Math.round(MAX_CARD_ASSETS_TOTAL_BYTES / (1024 * 1024))} MiB）。`,
+              );
+            }
+            const assetId = `ast_${crypto.randomBytes(6).toString("hex")}`;
+            stagedAssets.push({
+              assetId,
+              mimeType: loaded.mimeType,
+              bytes: loaded.bytes,
+              ...(loaded.width !== undefined ? { width: loaded.width } : {}),
+              ...(loaded.height !== undefined ? { height: loaded.height } : {}),
+            });
+            resolvedAssets.set(idx, {
+              assetId,
+              mimeType: loaded.mimeType,
+              byteLength: loaded.byteLength,
+              ...(loaded.width !== undefined ? { width: loaded.width } : {}),
+              ...(loaded.height !== undefined ? { height: loaded.height } : {}),
+            });
+          }
+        }
+
+        const html = buildReviewCardHtml(input, { resolvedAssets });
+        const mediaCount = media.length;
         const decisionCount = input.decisions?.length ?? 0;
         const defaultSummaryParts: string[] = [];
         if (mediaCount > 0) defaultSummaryParts.push(`${mediaCount} 项媒体`);
@@ -158,6 +241,7 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
           title: input.title,
           html,
           summary: input.summary?.trim() || `审阅卡片（${defaultSummaryParts.join("，")}）`,
+          ...(stagedAssets.length > 0 ? { assets: stagedAssets } : {}),
         });
         const timelineWarning = await appendCanvasCard(
           (item) => context.paseo.agents.ref(context.agent.id).timeline.append(item),
@@ -177,7 +261,7 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
           updatedAt: card.updatedAt,
         });
         const lines = [
-          `已创建审阅画布「${card.title}」（${card.cardId}，v${card.latestVersion}，${defaultSummaryParts.join(" / ")}）`,
+          `已创建审阅画布「${card.title}」（${card.cardId}，v${card.latestVersion}，${defaultSummaryParts.join(" / ")}${stagedAssets.length > 0 ? `，已托管 ${stagedAssets.length} 张高清图片` : ""}）`,
           timelineWarning
             ? `注意：${timelineWarning}`
             : "已推送到当前对话时间线，用户可直接时间码打点、A/B 切换或点选方案提交反馈。",
@@ -191,6 +275,9 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
             version: card.latestVersion,
             mediaCount,
             decisionCount,
+            ...(stagedAssets.length > 0
+              ? { assetCount: stagedAssets.length, totalAssetBytes }
+              : {}),
             byteLength: card.versions[0]?.byteLength ?? 0,
             ...(timelineWarning ? { timelineWarning } : {}),
           },

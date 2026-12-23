@@ -1,7 +1,10 @@
 import { z } from "zod";
 import {
+  ASSET_CHUNK_MAX_BASE64_CHARS,
   annotationRectSchema,
   annotationTargetSchema,
+  assetIdSchema,
+  canvasAssetMimeTypeSchema,
   canvasModeSchema,
   decisionChoiceSchema,
 } from "./contract.js";
@@ -62,6 +65,11 @@ export const sandboxToHostMessageSchema = z.discriminatedUnion("type", [
     annotationId: z.string().min(1),
   }),
   z.object({
+    type: z.literal("canvas:asset-error"),
+    assetId: assetIdSchema,
+    message: z.string().max(400),
+  }),
+  z.object({
     type: z.literal("canvas:error"),
     message: z.string().max(1000),
   }),
@@ -88,6 +96,14 @@ export const hostToSandboxMessageSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("canvas:clear-draft"),
+  }),
+  z.object({
+    type: z.literal("canvas:asset-chunk"),
+    assetId: assetIdSchema,
+    mimeType: canvasAssetMimeTypeSchema,
+    chunkIndex: z.number().int().min(0).max(63),
+    totalChunks: z.number().int().min(1).max(64),
+    dataBase64: z.string().max(ASSET_CHUNK_MAX_BASE64_CHARS),
   }),
 ]);
 export type HostToSandboxMessage = z.infer<typeof hostToSandboxMessageSchema>;

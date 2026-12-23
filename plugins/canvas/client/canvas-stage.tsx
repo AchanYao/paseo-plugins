@@ -1,20 +1,137 @@
 import type { PluginTheme } from "@getpaseo/plugin";
+import { useRpc } from "@getpaseo/plugin/client";
 import { HtmlFrame, type HtmlFrameErrorEvent, type HtmlFrameHandle } from "@getpaseo/plugin/client/ui";
+import { useQueries } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   parseSandboxMessage,
   type HostToSandboxMessage,
   type SandboxBadgeItem,
 } from "../shared/bridge.js";
-import type {
-  AnnotationRect,
-  AnnotationTarget,
-  CanvasMode,
-  DecisionChoice,
+import {
+  ASSET_CHUNK_MAX_BASE64_CHARS,
+  canvasGetAssetRpc,
+  type AnnotationRect,
+  type AnnotationTarget,
+  type CanvasCardAsset,
+  type CanvasMode,
+  type DecisionChoice,
 } from "../shared/contract.js";
 import { buildSandboxDocument } from "../shared/sandbox-document.js";
-import { extractThemeTokens, isHtmlFrameSupported } from "./logic.js";
+import {
+  bytesToBase64Chunks,
+  extractReferencedAssetIds,
+  extractThemeTokens,
+  isHtmlFrameSupported,
+} from "./logic.js";
+
+function CanvasAssetBridge({
+  workspaceId,
+  cardId,
+  assets,
+  isReady,
+  readyCount,
+  retryNonce,
+  frameRef,
+  onAssetStatusChange,
+}: {
+  workspaceId: string;
+  cardId: string;
+  assets: readonly CanvasCardAsset[];
+  isReady: boolean;
+  readyCount: number;
+  retryNonce: number;
+  frameRef: React.RefObject<HtmlFrameHandle | null>;
+  onAssetStatusChange: (status: { failedCount: number; lastError: string; retryFailed: () => void }) => void;
+}) {
+  const getAsset = useRpc(canvasGetAssetRpc);
+  const sentForReadyCountRef = useRef<number>(-1);
+  const sentAssetIdsRef = useRef<Set<string>>(new Set());
+  const prevRetryNonceRef = useRef<number>(retryNonce);
+  const onAssetStatusChangeRef = useRef(onAssetStatusChange);
+  onAssetStatusChangeRef.current = onAssetStatusChange;
+
+  const queries = useQueries({
+    queries: assets.map((asset) => ({
+      queryKey: ["canvas", "asset", workspaceId, cardId, asset.assetId] as const,
+      queryFn: () => getAsset({ workspaceId, cardId, assetId: asset.assetId }),
+      staleTime: Infinity,
+      gcTime: 10 * 60 * 1000,
+    })),
+  });
+
+  const queriesRef = useRef(queries);
+  queriesRef.current = queries;
+
+  const retryFailed = useCallback(() => {
+    for (const q of queriesRef.current) {
+      if (q.isError) {
+        void q.refetch();
+      }
+    }
+  }, []);
+
+  // Retry ONLY failed asset queries when retryNonce increments (e.g. subscription error -> live).
+  useEffect(() => {
+    if (retryNonce === prevRetryNonceRef.current) return;
+    prevRetryNonceRef.current = retryNonce;
+    retryFailed();
+  }, [retryNonce, retryFailed]);
+
+  // Surface failed asset count and retry callback to CanvasStage (primitives only as deps to avoid render loops).
+  let failedCount = 0;
+  let lastError = "";
+  for (const q of queries) {
+    if (q.isError) {
+      failedCount += 1;
+      if (!lastError) {
+        lastError = q.error instanceof Error ? q.error.message : String(q.error ?? "");
+      }
+    }
+  }
+  useEffect(() => {
+    onAssetStatusChangeRef.current({ failedCount, lastError, retryFailed });
+  }, [failedCount, lastError, retryFailed]);
+
+  useEffect(() => {
+    return () => {
+      onAssetStatusChangeRef.current({ failedCount: 0, lastError: "", retryFailed: () => undefined });
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isReady || readyCount <= 0) return;
+    if (sentForReadyCountRef.current !== readyCount) {
+      sentForReadyCountRef.current = readyCount;
+      sentAssetIdsRef.current = new Set();
+    }
+    const handle = frameRef.current;
+    if (!handle) return;
+
+    for (let i = 0; i < assets.length; i += 1) {
+      const asset = assets[i]!;
+      if (sentAssetIdsRef.current.has(asset.assetId)) continue;
+      const bytes = queries[i]?.data;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) continue;
+
+      const chunks = bytesToBase64Chunks(bytes, ASSET_CHUNK_MAX_BASE64_CHARS);
+      for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+        handle.postMessage({
+          type: "canvas:asset-chunk",
+          assetId: asset.assetId,
+          mimeType: asset.mimeType,
+          chunkIndex,
+          totalChunks: chunks.length,
+          dataBase64: chunks[chunkIndex]!,
+        } satisfies HostToSandboxMessage);
+      }
+      sentAssetIdsRef.current.add(asset.assetId);
+    }
+  }, [assets, frameRef, isReady, queries, readyCount]);
+
+  return null;
+}
 
 export interface CanvasSelectionMeta {
   timecodeSec?: number;
@@ -24,9 +141,11 @@ export interface CanvasSelectionMeta {
 
 export interface CanvasStageProps {
   cardId: string;
+  workspaceId?: string;
   activeVersion: number;
   totalVersions: number;
   html: string;
+  assets?: readonly CanvasCardAsset[];
   mode: CanvasMode;
   theme: PluginTheme;
   badges: readonly SandboxBadgeItem[];
@@ -38,6 +157,7 @@ export interface CanvasStageProps {
   scrollToSignal: { annotationId: string; timecodeSec?: number; nonce: number } | null;
   clearDraftNonce: number;
   pinTimecodeNonce?: number;
+  retryAssetNonce?: number;
   minHeight?: number;
   maxHeight?: number;
   onSelectTarget: (target: AnnotationTarget, meta?: CanvasSelectionMeta) => void;
@@ -47,9 +167,11 @@ export interface CanvasStageProps {
 
 export function CanvasStage({
   cardId,
+  workspaceId,
   activeVersion,
   totalVersions,
   html,
+  assets,
   mode,
   theme,
   badges,
@@ -61,6 +183,7 @@ export function CanvasStage({
   scrollToSignal,
   clearDraftNonce,
   pinTimecodeNonce = 0,
+  retryAssetNonce = 0,
   minHeight = 220,
   maxHeight = 560,
   onSelectTarget,
@@ -75,8 +198,36 @@ export function CanvasStage({
   const onMediaStateChangeRef = useRef(onMediaStateChange);
   onMediaStateChangeRef.current = onMediaStateChange;
   const [frameError, setFrameError] = useState<string>("");
+  const [decodeErrorIds, setDecodeErrorIds] = useState<Record<string, string>>({});
+  const [readyState, setReadyState] = useState<{ docKey: string; count: number }>({ docKey: "", count: 0 });
+  const [assetStatus, setAssetStatus] = useState<{
+    failedCount: number;
+    lastError: string;
+    retryFailed: () => void;
+  }>({ failedCount: 0, lastError: "", retryFailed: () => undefined });
+  const docInstanceRef = useRef(0);
+  const prevDocDepsRef = useRef({ cardId, activeVersion, html });
+  if (
+    prevDocDepsRef.current.cardId !== cardId ||
+    prevDocDepsRef.current.activeVersion !== activeVersion ||
+    prevDocDepsRef.current.html !== html
+  ) {
+    prevDocDepsRef.current = { cardId, activeVersion, html };
+    docInstanceRef.current += 1;
+  }
+  const docInstanceKey = `${cardId}:v${activeVersion}:${docInstanceRef.current}`;
+  const docInstanceKeyRef = useRef(docInstanceKey);
+  docInstanceKeyRef.current = docInstanceKey;
+  const isDocReady = readyState.docKey === docInstanceKey;
+
   const themeTokens = useMemo(() => extractThemeTokens(theme), [theme]);
   const supported = isHtmlFrameSupported(HtmlFrame);
+  const referencedAssets = useMemo(() => {
+    if (!assets || assets.length === 0) return [];
+    const referencedIds = new Set(extractReferencedAssetIds(html));
+    if (referencedIds.size === 0) return [];
+    return assets.filter((asset) => referencedIds.has(asset.assetId));
+  }, [assets, html]);
 
   const initialThemeRef = useRef(themeTokens);
   const initialModeRef = useRef(mode);
@@ -108,8 +259,9 @@ export function CanvasStage({
     pendingScrollRef.current = null;
     pendingPinRef.current = false;
     setFrameError("");
+    setDecodeErrorIds({});
     onMediaStateChangeRef.current?.({ hasMedia: false, mediaCount: 0 });
-  }, [cardId, activeVersion, html]);
+  }, [docInstanceKey]);
 
   const latestSyncPayload = useMemo<HostToSandboxMessage>(
     () => ({
@@ -179,6 +331,12 @@ export function CanvasStage({
       if (msg.type === "canvas:ready") {
         readyRef.current = true;
         setFrameError("");
+        setDecodeErrorIds({});
+        const currentDocKey = docInstanceKeyRef.current;
+        setReadyState((prev) => ({
+          docKey: currentDocKey,
+          count: prev.count + 1,
+        }));
         frameRef.current?.postMessage(latestSyncRef.current);
         if (pendingScrollRef.current) {
           const queued = pendingScrollRef.current;
@@ -211,12 +369,44 @@ export function CanvasStage({
         onSelectTarget(msg.target, { decisionChoice: msg.decisionChoice });
       } else if (msg.type === "canvas:badge-click") {
         onBadgeClick(msg.annotationId);
+      } else if (msg.type === "canvas:asset-error") {
+        setDecodeErrorIds((prev) =>
+          prev[msg.assetId] === msg.message ? prev : { ...prev, [msg.assetId]: msg.message },
+        );
       } else if (msg.type === "canvas:error") {
         setFrameError(msg.message);
       }
     },
     [onBadgeClick, onMediaStateChange, onSelectTarget],
   );
+
+  const handleAssetStatusChange = useCallback(
+    (next: { failedCount: number; lastError: string; retryFailed: () => void }) => {
+      setAssetStatus((prev) =>
+        prev.failedCount === next.failedCount &&
+        prev.lastError === next.lastError &&
+        prev.retryFailed === next.retryFailed
+          ? prev
+          : next,
+      );
+    },
+    [],
+  );
+
+  const decodeErrorEntries = Object.entries(decodeErrorIds);
+  const totalFailedAssets = assetStatus.failedCount + decodeErrorEntries.length;
+  const assetErrorMessage = assetStatus.lastError || decodeErrorEntries[0]?.[1] || "";
+
+  const handleRetryAssets = useCallback(() => {
+    setDecodeErrorIds({});
+    assetStatus.retryFailed();
+    if (decodeErrorEntries.length > 0 && readyRef.current) {
+      setReadyState((prev) => ({
+        docKey: docInstanceKeyRef.current,
+        count: prev.count + 1,
+      }));
+    }
+  }, [assetStatus, decodeErrorEntries.length]);
 
   const handleFrameError = useCallback((event: HtmlFrameErrorEvent) => {
     setFrameError(event.message);
@@ -266,14 +456,69 @@ export function CanvasStage({
 
   return (
     <View style={{ width: "100%" }}>
+      {workspaceId && referencedAssets.length > 0 ? (
+        <CanvasAssetBridge
+          key={`assets:${docInstanceKey}`}
+          workspaceId={workspaceId}
+          cardId={cardId}
+          assets={referencedAssets}
+          isReady={isDocReady}
+          readyCount={isDocReady ? readyState.count : 0}
+          retryNonce={retryAssetNonce}
+          frameRef={frameRef}
+          onAssetStatusChange={handleAssetStatusChange}
+        />
+      ) : null}
       <HtmlFrame
-        key={`${cardId}:v${activeVersion}`}
+        key={`frame:${docInstanceKey}`}
         ref={frameRef}
         html={documentHtml}
         autoHeight={{ min: minHeight, max: maxHeight }}
         onMessage={handleMessage}
         onError={handleFrameError}
       />
+      {totalFailedAssets > 0 ? (
+        <View
+          style={{
+            marginTop: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderRadius: 6,
+            backgroundColor: theme.colors.surface2,
+            borderWidth: 1,
+            borderColor: theme.colors.statusDanger,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            flexWrap: "wrap",
+          }}
+        >
+          <Text style={{ color: theme.colors.statusDanger, fontSize: 12, flexShrink: 1 }}>
+            图片加载失败（{totalFailedAssets} 张）{assetErrorMessage ? `：${assetErrorMessage}` : ""}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重试加载图片"
+            onPress={handleRetryAssets}
+            style={{
+              minHeight: 28,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 6,
+              borderWidth: 1,
+              borderColor: theme.colors.accent,
+              backgroundColor: theme.colors.surface1,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+              重试
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
       {frameError ? (
         <View
           style={{

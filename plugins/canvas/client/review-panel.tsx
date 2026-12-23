@@ -82,6 +82,7 @@ export function CanvasReviewPanel({
   } | null>(null);
   const [clearDraftNonce, setClearDraftNonce] = useState(0);
   const [pinTimecodeNonce, setPinTimecodeNonce] = useState(0);
+  const [assetRetryNonce, setAssetRetryNonce] = useState(0);
   const [frameHasMedia, setFrameHasMedia] = useState(false);
   const [actionError, setActionError] = useState("");
   const previousLatestRef = useRef<number | null>(null);
@@ -146,6 +147,7 @@ export function CanvasReviewPanel({
       if (activeCardId) {
         void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, activeCardId] });
       }
+      setAssetRetryNonce((n) => n + 1);
     }
     prevSubStatusRef.current = subState.status;
   }, [subState.status, queryClient, workspaceId, activeCardId]);
@@ -618,9 +620,11 @@ export function CanvasReviewPanel({
             <View style={{ display: compactTab === "preview" ? "flex" : "none", gap: 10 }}>
               <CanvasStage
                 cardId={card.cardId}
+                workspaceId={workspaceId}
                 activeVersion={card.activeVersion}
                 totalVersions={card.versions.length}
                 html={card.html}
+                assets={card.assets}
                 mode={mode}
                 theme={theme}
                 badges={badges}
@@ -632,6 +636,7 @@ export function CanvasReviewPanel({
                 scrollToSignal={scrollToSignal}
                 clearDraftNonce={clearDraftNonce}
                 pinTimecodeNonce={pinTimecodeNonce}
+                retryAssetNonce={assetRetryNonce}
                 minHeight={260}
                 maxHeight={760}
                 onSelectTarget={handleSelectTarget}
@@ -746,9 +751,11 @@ export function CanvasReviewPanel({
 
             <CanvasStage
               cardId={card.cardId}
+              workspaceId={workspaceId}
               activeVersion={card.activeVersion}
               totalVersions={card.versions.length}
               html={card.html}
+              assets={card.assets}
               mode={mode}
               theme={theme}
               badges={badges}
@@ -760,6 +767,7 @@ export function CanvasReviewPanel({
               scrollToSignal={scrollToSignal}
               clearDraftNonce={clearDraftNonce}
               pinTimecodeNonce={pinTimecodeNonce}
+              retryAssetNonce={assetRetryNonce}
               minHeight={360}
               maxHeight={1100}
               onSelectTarget={handleSelectTarget}

@@ -5,6 +5,7 @@ import { CanvasStore, resolveCanvasBaseDir } from "./server/storage.js";
 import {
   canvasAddAnnotationRpc,
   canvasDeleteAnnotationRpc,
+  canvasGetAssetRpc,
   canvasGetCardRpc,
   canvasListCardsRpc,
   canvasSearchAttachmentsRpc,
@@ -31,6 +32,14 @@ export default function contribute(server: PluginServerContext) {
   server.handle(canvasGetCardRpc, async (input) => {
     const card = await store.getCard(input.workspaceId, input.cardId, input.version);
     return { found: card !== null, card };
+  });
+
+  server.handle(canvasGetAssetRpc, async (input) => {
+    const asset = await store.getAsset(input.workspaceId, input.cardId, input.assetId);
+    if (!asset) {
+      throw new Error(`未找到画布资产 ${input.assetId}。`);
+    }
+    return asset.bytes;
   });
 
   server.handle(canvasListCardsRpc, async (input) => {
@@ -98,23 +107,30 @@ export default function contribute(server: PluginServerContext) {
   const offHook = server.addHook("agent.open.before", async ({ request }, context) => {
     const attached = await toolsAndPromptForSession({
       request,
-      readEnabled: async () => {
-        if (context?.signal?.aborted) return false;
+      readPolicy: async () => {
+        const closed = { enableAgentTools: false, allowFolioStageAgents: false };
+        if (context?.signal?.aborted) return closed;
         try {
           const read = await settings.read();
+          // Re-check abort right after async read so an in-flight cancel never returns tools/prompt.
+          if (context?.signal?.aborted) return closed;
           // Fail closed when settings are invalid/unreadable so a user who disabled tools is never overridden.
-          return read.status === "ready" ? read.values.enableAgentTools : false;
+          if (read.status !== "ready") return closed;
+          return {
+            enableAgentTools: read.values.enableAgentTools === true,
+            allowFolioStageAgents: read.values.allowFolioStageAgents === true,
+          };
         } catch (err) {
           console.error(
             "[canvas] failed to read settings in agent.open.before; skipping tool injection:",
             err instanceof Error ? err.message : String(err),
           );
-          return false;
+          return closed;
         }
       },
       tools,
     });
-    if (!attached) return;
+    if (!attached || context?.signal?.aborted) return;
     return {
       ...request,
       tools: [...request.tools, ...attached.tools],

@@ -66,7 +66,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   usePaseo: () => ({ agents: { ref: () => ({ send: vi.fn() }) } }),
   useRpc: () => vi.fn(),
   useSubscription: () => ({ status: "live" }),
-  useSettings: () => ({ status: "ready", values: { enableAgentTools: true, storageDir: "" }, revision: "r1" }),
+  useSettings: () => ({ status: "ready", values: { enableAgentTools: true, allowFolioStageAgents: true, storageDir: "" }, revision: "r1" }),
   useWorkspaceLayout: () => ({ open: vi.fn() }),
 }));
 

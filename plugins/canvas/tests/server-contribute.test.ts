@@ -27,7 +27,7 @@ describe("index.server.ts plugin registration, RPCs, subscriptions, and settings
   });
 
   it("handles full RPC + subscription lifecycle and enforces enableAgentTools toggle", async () => {
-    let settingsValues = { enableAgentTools: true, storageDir: tmpDir };
+    let settingsValues = { enableAgentTools: true, allowFolioStageAgents: true, storageDir: tmpDir };
     const handlers = new Map<string, (...args: unknown[]) => unknown>();
     let openHook: ((input: { request: Record<string, unknown> }) => Promise<Record<string, unknown> | undefined>) | null = null;
 

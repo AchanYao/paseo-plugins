@@ -4,16 +4,23 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
+  ASSET_ID_REGEX,
   CARD_ID_REGEX,
   MAX_ANNOTATIONS_PER_CARD,
+  MAX_ASSETS_PER_CARD,
+  MAX_ASSET_BYTES,
+  MAX_CARD_ASSETS_TOTAL_BYTES,
   MAX_HTML_BYTES,
   MAX_VERSIONS_PER_CARD,
   canvasAnnotationSchema,
+  canvasCardAssetSchema,
   canvasVersionSummarySchema,
   type AnnotationStatus,
   type AnnotationTarget,
   type CanvasAnnotation,
+  type CanvasAssetMimeType,
   type CanvasAttachmentItem,
+  type CanvasCardAsset,
   type CanvasCardDetail,
   type CanvasCardSummary,
   type CanvasVersionSummary,
@@ -25,6 +32,7 @@ import {
   validateStorageDir,
   type StoragePlatform,
 } from "../shared/format.js";
+import { assetExtensionForMime, openVerifiedRegularFileInsideRoot } from "./assets.js";
 import { applyCanvasPatch, type CanvasPatchEdit } from "./patch.js";
 
 const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -36,6 +44,7 @@ const storedCardMetaSchema = z.object({
   title: z.string(),
   sourceType: z.enum(["html"]).default("html"),
   boardId: z.string().optional(),
+  assets: z.array(canvasCardAssetSchema).optional(),
   latestVersion: z.number().int().positive(),
   nextAnnotationNumber: z.number().int().positive().default(1),
   versions: z.array(canvasVersionSummarySchema),
@@ -43,6 +52,14 @@ const storedCardMetaSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
 });
+
+export interface CreateCardAssetInput {
+  assetId: string;
+  mimeType: CanvasAssetMimeType;
+  bytes: Uint8Array;
+  width?: number;
+  height?: number;
+}
 
 type StoredCardMeta = z.infer<typeof storedCardMetaSchema>;
 
@@ -106,6 +123,12 @@ function assertCardId(cardId: string): void {
   }
 }
 
+function assertAssetId(assetId: string): void {
+  if (!ASSET_ID_REGEX.test(assetId)) {
+    throw new Error(`无效的画布资产编号：${assetId}`);
+  }
+}
+
 function generateId(prefix: "crd" | "ann"): string {
   return `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
 }
@@ -156,7 +179,7 @@ async function assertNoSymlinkPath(baseDir: string, targetPath: string, createBa
   }
 }
 
-async function atomicWriteFile(baseDir: string, targetPath: string, content: string): Promise<void> {
+async function atomicWriteFile(baseDir: string, targetPath: string, content: string | Uint8Array): Promise<void> {
   const parentDir = path.dirname(targetPath);
   await assertNoSymlinkPath(baseDir, parentDir, true);
   await fs.mkdir(parentDir, { recursive: true, mode: 0o700 });
@@ -166,7 +189,11 @@ async function atomicWriteFile(baseDir: string, targetPath: string, content: str
   let handle: fs.FileHandle | null = null;
   try {
     handle = await fs.open(tempPath, "wx", 0o600);
-    await handle.writeFile(content, "utf8");
+    if (typeof content === "string") {
+      await handle.writeFile(content, "utf8");
+    } else {
+      await handle.writeFile(content);
+    }
     await handle.sync();
     await handle.close();
     handle = null;
@@ -252,6 +279,17 @@ export class CanvasStore {
     return path.join(this.cardDir(workspaceRoot, cardId), "versions", `v${version}.html`);
   }
 
+  private assetPath(
+    workspaceRoot: string,
+    cardId: string,
+    assetId: string,
+    mimeType: CanvasAssetMimeType,
+  ): string {
+    assertAssetId(assetId);
+    const ext = assetExtensionForMime(mimeType);
+    return path.join(this.cardDir(workspaceRoot, cardId), "assets", `${assetId}.${ext}`);
+  }
+
   private async readMeta(
     baseDir: string,
     workspaceRoot: string,
@@ -314,6 +352,7 @@ export class CanvasStore {
       latestVersion: meta.latestVersion,
       activeVersion,
       html,
+      ...(meta.assets && meta.assets.length > 0 ? { assets: meta.assets } : {}),
       versions: meta.versions,
       annotations: meta.annotations,
       createdAt: meta.createdAt,
@@ -346,6 +385,7 @@ export class CanvasStore {
     html: string;
     summary?: string;
     boardId?: string;
+    assets?: readonly CreateCardAssetInput[];
   }): Promise<CanvasCardDetail> {
     const title = input.title.trim();
     if (!title) throw new Error("画布标题不能为空。");
@@ -353,6 +393,35 @@ export class CanvasStore {
     const byteLength = Buffer.byteLength(input.html, "utf8");
     if (byteLength > MAX_HTML_BYTES) {
       throw new Error(`画布 HTML 大小 (${byteLength} 字节) 超出上限 (${MAX_HTML_BYTES} 字节)。`);
+    }
+
+    const incomingAssets = input.assets ?? [];
+    if (incomingAssets.length > MAX_ASSETS_PER_CARD) {
+      throw new Error(`单张画布卡片托管图片数量超出上限（最多 ${MAX_ASSETS_PER_CARD} 张）。`);
+    }
+    const seenAssetIds = new Set<string>();
+    let totalAssetBytes = 0;
+    const assetMetas: CanvasCardAsset[] = [];
+    for (const asset of incomingAssets) {
+      assertAssetId(asset.assetId);
+      if (seenAssetIds.has(asset.assetId)) {
+        throw new Error(`重复的画布资产编号：${asset.assetId}`);
+      }
+      seenAssetIds.add(asset.assetId);
+      if (asset.bytes.byteLength <= 0 || asset.bytes.byteLength > MAX_ASSET_BYTES) {
+        throw new Error(`托管图片 ${asset.assetId} 体积超出单图上限（最多 ${MAX_ASSET_BYTES} 字节）。`);
+      }
+      totalAssetBytes += asset.bytes.byteLength;
+      if (totalAssetBytes > MAX_CARD_ASSETS_TOTAL_BYTES) {
+        throw new Error(`单张画布卡片托管图片总体积超出上限（最多 ${MAX_CARD_ASSETS_TOTAL_BYTES} 字节）。`);
+      }
+      assetMetas.push({
+        assetId: asset.assetId,
+        mimeType: asset.mimeType,
+        byteLength: asset.bytes.byteLength,
+        ...(asset.width !== undefined ? { width: asset.width } : {}),
+        ...(asset.height !== undefined ? { height: asset.height } : {}),
+      });
     }
 
     const baseDir = await this.requireValidBaseDir();
@@ -372,6 +441,7 @@ export class CanvasStore {
       title,
       sourceType: "html",
       ...(input.boardId ? { boardId: input.boardId } : {}),
+      ...(assetMetas.length > 0 ? { assets: assetMetas } : {}),
       latestVersion: 1,
       nextAnnotationNumber: 1,
       versions: [versionSummary],
@@ -381,12 +451,21 @@ export class CanvasStore {
     };
 
     return this.withLock(input.workspaceId, cardId, async () => {
-      const vPath = this.versionPath(wsRoot, cardId, 1);
-      await atomicWriteFile(baseDir, vPath, input.html);
+      const writtenPaths: string[] = [];
       try {
+        for (const asset of incomingAssets) {
+          const aPath = this.assetPath(wsRoot, cardId, asset.assetId, asset.mimeType);
+          await atomicWriteFile(baseDir, aPath, asset.bytes);
+          writtenPaths.push(aPath);
+        }
+        const vPath = this.versionPath(wsRoot, cardId, 1);
+        await atomicWriteFile(baseDir, vPath, input.html);
+        writtenPaths.push(vPath);
         await atomicWriteFile(baseDir, this.metaPath(wsRoot, cardId), JSON.stringify(meta, null, 2));
       } catch (error) {
-        await fs.rm(vPath, { force: true }).catch(() => undefined);
+        for (const written of writtenPaths) {
+          await fs.rm(written, { force: true }).catch(() => undefined);
+        }
         throw error;
       }
       return {
@@ -399,12 +478,63 @@ export class CanvasStore {
         latestVersion: 1,
         activeVersion: 1,
         html: input.html,
+        ...(assetMetas.length > 0 ? { assets: assetMetas } : {}),
         versions: meta.versions,
         annotations: meta.annotations,
         createdAt: meta.createdAt,
         updatedAt: meta.updatedAt,
       };
     });
+  }
+
+  async getAsset(
+    workspaceId: string,
+    cardId: string,
+    assetId: string,
+  ): Promise<{ bytes: Uint8Array; asset: CanvasCardAsset } | null> {
+    const baseDir = await this.requireValidBaseDir();
+    const wsRoot = this.workspaceRootFrom(baseDir, workspaceId);
+    assertCardId(cardId);
+    assertAssetId(assetId);
+
+    const read = await this.readMeta(baseDir, wsRoot, cardId, workspaceId);
+    if (read.status !== "ok") {
+      return null;
+    }
+    const asset = read.meta.assets?.find((item) => item.assetId === assetId);
+    if (!asset) {
+      return null;
+    }
+
+    const aPath = this.assetPath(wsRoot, cardId, asset.assetId, asset.mimeType);
+    let baseReal: string;
+    try {
+      const baseStat = await fs.lstat(baseDir);
+      if (baseStat.isSymbolicLink()) {
+        throw new Error("安全拦截：画布存储根目录不能是符号链接。");
+      }
+      baseReal = await fs.realpath(baseDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+      throw error;
+    }
+    const relAssetPath = path.relative(path.resolve(baseDir), path.resolve(aPath));
+    if (!relAssetPath || relAssetPath.startsWith("..") || path.isAbsolute(relAssetPath)) {
+      throw new Error("安全拦截：画布资产路径超出存储根目录范围。");
+    }
+    try {
+      const bytes = await openVerifiedRegularFileInsideRoot({
+        rootReal: baseReal,
+        relativePath: relAssetPath,
+        maxBytes: MAX_ASSET_BYTES,
+        missingMessage: `__ASSET_MISSING__`,
+        tooLargeMessage: `画布资产 ${assetId} 体积超出上限。`,
+      });
+      return { bytes, asset };
+    } catch (error) {
+      if (error instanceof Error && error.message === "__ASSET_MISSING__") return null;
+      throw error;
+    }
   }
 
   async getCard(workspaceId: string, cardId: string, version?: number): Promise<CanvasCardDetail | null> {

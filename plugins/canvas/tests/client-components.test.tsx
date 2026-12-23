@@ -35,7 +35,7 @@ const mockState = {
   subStatus: { status: "connecting" as "connecting" | "live" | "closed" | "error", error: new Error("net down") },
   settingsState: {
     status: "ready" as "ready" | "invalid" | "loading" | "error",
-    values: { enableAgentTools: true, storageDir: "" },
+    values: { enableAgentTools: true, allowFolioStageAgents: true, storageDir: "" },
     revision: "rev-1",
     saving: false,
     saveError: null as string | null,
@@ -253,7 +253,7 @@ describe("Client React component regressions", () => {
     mockState.subStatus = { status: "live", error: new Error("net down") };
     mockState.settingsState = {
       status: "ready",
-      values: { enableAgentTools: true, storageDir: "" },
+      values: { enableAgentTools: true, allowFolioStageAgents: true, storageDir: "" },
       revision: "rev-1",
       saving: false,
       saveError: null,
@@ -494,6 +494,113 @@ describe("Client React component regressions", () => {
     });
     await flushMicrotasks();
     expect(listCalls).toBeGreaterThan(beforeReconnect);
+  });
+
+  it("CanvasReviewPanel retries failed card B asset on subscription error -> live without remounting or refetching healthy assets", async () => {
+    const okAssetId = "ast_aaaaaaaa1111";
+    const badAssetId = "ast_bbbbbbbb2222";
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const cardB: CanvasCardDetail = {
+      cardId: "crd_cardb_ast",
+      workspaceId: "wks_1",
+      agentId: "agent_B",
+      title: "卡片 B 高清图",
+      sourceType: "html",
+      latestVersion: 1,
+      activeVersion: 1,
+      html: `<div><img data-canvas-asset="${okAssetId}" /><img data-canvas-asset="${badAssetId}" /></div>`,
+      assets: [
+        { assetId: okAssetId, mimeType: "image/png", byteLength: pngBytes.byteLength },
+        { assetId: badAssetId, mimeType: "image/png", byteLength: pngBytes.byteLength },
+      ],
+      versions: [{ version: 1, summary: "v1", createdAt: "2026-12-21T08:00:00.000Z", byteLength: 80 }],
+      annotations: [],
+      createdAt: "2026-12-21T08:00:00.000Z",
+      updatedAt: "2026-12-21T08:00:00.000Z",
+    };
+
+    let listCalls = 0;
+    let okCalls = 0;
+    let badCalls = 0;
+    let rpcOffline = true;
+
+    mockState.rpcHandlers.set("canvas.card.list", async () => {
+      listCalls += 1;
+      return {
+        cards: [
+          {
+            cardId: cardB.cardId,
+            workspaceId: "wks_1",
+            agentId: "agent_B",
+            title: cardB.title,
+            sourceType: "html",
+            latestVersion: 1,
+            openAnnotationCount: 0,
+            resolvedAnnotationCount: 0,
+            createdAt: cardB.createdAt,
+            updatedAt: cardB.updatedAt,
+          },
+        ],
+      };
+    });
+    mockState.rpcHandlers.set("canvas.card.get", async () => ({ found: true, card: cardB }));
+    mockState.rpcHandlers.set("canvas.storage.info", async () => ({
+      baseDir: "/tmp/canvas-data",
+      resolvedWorkspaceDir: "/tmp/canvas-data/wks_1",
+      isCustom: false,
+    }));
+    mockState.rpcHandlers.set("canvas.asset.get", async (input) => {
+      const { assetId } = input as { assetId: string };
+      if (assetId === okAssetId) {
+        okCalls += 1;
+        return pngBytes;
+      }
+      badCalls += 1;
+      if (rpcOffline) throw new Error("asset offline");
+      return pngBytes;
+    });
+
+    mockState.subStatus = { status: "error", error: new Error("daemon disconnected") };
+
+    const renderPanel = () => (
+      <QueryClientProvider client={queryClient}>
+        <CanvasReviewPanel
+          context="workspace"
+          workspaceId="wks_1"
+          params={{ cardId: cardB.cardId, agentId: "agent_B" }}
+          revision={1}
+          tab={{ id: "tab-ast", state: undefined, setState: vi.fn(), setModified: vi.fn(), setTitle: vi.fn() }}
+          theme={THEME}
+          host={{ id: "h1", label: "Mac" }}
+          layout={{ compact: false, platform: "web" }}
+          openScreen={vi.fn()}
+        />
+      </QueryClientProvider>
+    );
+
+    await act(async () => {
+      root.render(renderPanel());
+    });
+    await flushMicrotasks();
+
+    expect(listCalls).toBe(1);
+    expect(okCalls).toBe(1);
+    expect(badCalls).toBe(1);
+    expect(container.textContent).toContain("图片加载失败");
+    expect(container.textContent).toContain("重试");
+
+    // Subscription reconnects (error -> live) without remounting panel
+    rpcOffline = false;
+    mockState.subStatus = { status: "live", error: new Error("unused") };
+    await act(async () => {
+      root.render(renderPanel());
+    });
+    await flushMicrotasks();
+
+    expect(listCalls).toBeGreaterThan(1);
+    expect(okCalls).toBe(1); // healthy asset NOT refetched
+    expect(badCalls).toBe(2); // failed asset retried automatically
+    expect(container.textContent).not.toContain("图片加载失败");
   });
 
   it("CanvasSettingsScreen preserves saved notice after revision bumps on save", async () => {

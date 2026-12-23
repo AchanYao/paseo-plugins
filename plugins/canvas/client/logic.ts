@@ -1,8 +1,90 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { SandboxBadgeItem, SandboxThemeTokens } from "../shared/bridge.js";
-import type { CanvasAnnotation, CanvasCardDetail, DecisionChoice } from "../shared/contract.js";
+import {
+  ASSET_CHUNK_MAX_BASE64_CHARS,
+  ASSET_ID_REGEX,
+  type CanvasAnnotation,
+  type CanvasCardDetail,
+  type DecisionChoice,
+} from "../shared/contract.js";
 
 const HTML_MEDIA_TAG_RE = /<(?:video|audio)\b/i;
+const DATA_CANVAS_ASSET_ATTR_RE = /data-canvas-asset=["'](ast_[a-f0-9]{12})["']/gi;
+const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+export function extractReferencedAssetIds(html: string): string[] {
+  if (!html) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  DATA_CANVAS_ASSET_ATTR_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DATA_CANVAS_ASSET_ATTR_RE.exec(html)) !== null) {
+    const id = match[1];
+    if (id && ASSET_ID_REGEX.test(id) && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function encodeBase64Pure(bytes: Uint8Array): string {
+  const len = bytes.byteLength;
+  if (len === 0) return "";
+  const parts: string[] = [];
+  // Build in bounded segments to avoid excessive string concatenation churn on large images.
+  const segmentBytes = 24 * 1024;
+  for (let start = 0; start < len; start += segmentBytes) {
+    const end = Math.min(len, start + segmentBytes);
+    let out = "";
+    let i = start;
+    while (i + 2 < end) {
+      const triple = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+      out +=
+        BASE64_ALPHABET[(triple >>> 18) & 63]! +
+        BASE64_ALPHABET[(triple >>> 12) & 63]! +
+        BASE64_ALPHABET[(triple >>> 6) & 63]! +
+        BASE64_ALPHABET[triple & 63]!;
+      i += 3;
+    }
+    const rem = end - i;
+    if (rem === 1) {
+      const b0 = bytes[i]!;
+      out +=
+        BASE64_ALPHABET[(b0 >>> 2) & 63]! +
+        BASE64_ALPHABET[(b0 << 4) & 63]! +
+        "==";
+    } else if (rem === 2) {
+      const pair = (bytes[i]! << 8) | bytes[i + 1]!;
+      out +=
+        BASE64_ALPHABET[(pair >>> 10) & 63]! +
+        BASE64_ALPHABET[(pair >>> 4) & 63]! +
+        BASE64_ALPHABET[(pair << 2) & 63]! +
+        "=";
+    }
+    parts.push(out);
+  }
+  return parts.join("");
+}
+
+/**
+ * Splits raw binary image bytes into standalone base64 chunks, each strictly within
+ * `maxChunkBase64Chars` (default 1 MiB) so postMessage stays well below Paseo's 4 MB cap.
+ */
+export function bytesToBase64Chunks(
+  bytes: Uint8Array,
+  maxChunkBase64Chars: number = ASSET_CHUNK_MAX_BASE64_CHARS,
+): string[] {
+  if (bytes.byteLength === 0) return [];
+  const safeMaxChars = Math.max(4, Math.floor(maxChunkBase64Chars / 4) * 4);
+  const maxRawBytes = Math.max(3, Math.floor(safeMaxChars / 4) * 3);
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.byteLength; offset += maxRawBytes) {
+    const end = Math.min(bytes.byteLength, offset + maxRawBytes);
+    chunks.push(encodeBase64Pure(bytes.subarray(offset, end)));
+  }
+  return chunks;
+}
 
 export function hasHtmlMediaElements(html: string): boolean {
   return HTML_MEDIA_TAG_RE.test(html);

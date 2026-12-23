@@ -36,6 +36,7 @@ const DOUBLE_UNDERSCORE_RE = /^([A-Za-z0-9._:-]+)__(canvas_(?:create_review|crea
 const MCP_SINGLE_UNDERSCORE_RE = /^mcp_([A-Za-z0-9._-]+)_(canvas_(?:create_review|create|read|patch|get_annotations))$/;
 const SEPARATOR_PREFIX_RE = /^([A-Za-z0-9_-]+)[.:/](canvas_(?:create_review|create|read|patch|get_annotations))$/;
 const HTML_START_RE = /(?:<!doctype\s+html|<html\b|<head\b|<body\b|<style\b|<script\b|<div\b|<section\b|<svg\b)/i;
+const DATA_IMAGE_URI_RE = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]*)$/i;
 
 const MAX_CALL_ID_CHARS = 200;
 const MAX_RAW_NAME_CHARS = 240;
@@ -225,6 +226,16 @@ function sanitizeTextWithHtml(text: string, maxChars: number): string {
   return truncateText(text, maxChars);
 }
 
+function formatDataImagePlaceholder(value: string): string | null {
+  const match = DATA_IMAGE_URI_RE.exec(value.trim());
+  if (!match) return null;
+  const mime = (match[1] ?? "image/*").toLowerCase();
+  const base64 = match[2] ?? "";
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0;
+  const estimatedBytes = Math.max(0, Math.floor((base64.length * 3) / 4) - padding);
+  return `[Image ${mime}, ${formatByteSize(estimatedBytes)}]`;
+}
+
 function sanitizeJsonValue(
   value: unknown,
   keyHint: string | undefined,
@@ -237,6 +248,10 @@ function sanitizeJsonValue(
   if (typeof value === "string") {
     if (keyHint && keyHint.toLowerCase() === "html") {
       return formatHtmlPlaceholder(value);
+    }
+    if (value.length > MAX_STRING_LEAF_CHARS || value.toLowerCase().startsWith("data:image/")) {
+      const imgPlaceholder = formatDataImagePlaceholder(value);
+      if (imgPlaceholder) return imgPlaceholder;
     }
     return value.length > MAX_STRING_LEAF_CHARS
       ? sanitizeTextWithHtml(value, MAX_STRING_LEAF_CHARS)
@@ -431,6 +446,14 @@ function buildTargetSummaryAndFields(input: {
     if (decisionCount !== undefined && decisionCount > 0) {
       summaryParts.push(`${decisionCount} 个方案`);
       pushField(fields, "决策方案", `${decisionCount} 个`);
+    }
+    const assetCount = readFiniteNumber(outputObj, "assetCount");
+    if (assetCount !== undefined && assetCount > 0) {
+      pushField(fields, "托管图片", `${assetCount} 张`);
+    }
+    const totalAssetBytes = readFiniteNumber(outputObj, "totalAssetBytes");
+    if (totalAssetBytes !== undefined && totalAssetBytes > 0) {
+      pushField(fields, "图片体积", formatByteSize(totalAssetBytes));
     }
     if (byteLength !== undefined) pushField(fields, "HTML 大小", `[HTML ${formatByteSize(byteLength)}]`);
     pushField(fields, "说明", readString(inputObj, "summary"));
