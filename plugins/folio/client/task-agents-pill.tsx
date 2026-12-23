@@ -10,7 +10,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon, ProviderIcon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   FOLIO_TASK_ID_LABEL,
@@ -23,6 +23,7 @@ import {
   type StatusTone,
   canOpenTaskAgent,
   computeEffectiveCounts,
+  executeTaskAgentOpenAction,
   formatPillAccessibilityTitle,
   formatPopoverSummaryLine,
   formatTaskAgentsPillLabel,
@@ -222,6 +223,7 @@ function ActiveFolioTaskAgentsPopover({
   workspaceId,
   agentId,
   taskId,
+  host,
   close,
   theme,
   layout,
@@ -229,6 +231,13 @@ function ActiveFolioTaskAgentsPopover({
   const loadTaskAgents = useRpc(folioTaskAgentsRpc);
   const workspaceLayout = useWorkspaceLayout(workspaceId);
   const [notice, setNotice] = useState("");
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const baseFont = theme.fontSize?.base ?? 14;
   const smFont = theme.fontSize?.sm ?? 12;
 
@@ -251,28 +260,20 @@ function ActiveFolioTaskAgentsPopover({
 
   const handleRowPress = useCallback(
     (item: FolioTaskAgentItem) => {
-      if (item.isCurrent) {
-        close();
-        return;
-      }
-      if (item.availability !== "local") {
-        setNotice(
-          item.unavailableReason ||
-            (item.availability === "remote"
-              ? "该会话位于其他主机，无法在当前主机打开。"
-              : "当前主机未找到该会话，无法打开。"),
-        );
-        return;
-      }
-      setNotice("");
-      try {
-        workspaceLayout.open({ panelId: "paseo/agent", params: { agentId: item.agentId } });
-        close();
-      } catch (error) {
-        setNotice(error instanceof Error ? error.message : "无法在当前工作区打开该会话。");
-      }
+      void executeTaskAgentOpenAction({
+        item,
+        currentWorkspaceId: workspaceId,
+        hostId: host.id,
+        openWorkspaceAgent: (targetAgentId) => {
+          workspaceLayout.open({ panelId: "paseo/agent", params: { agentId: targetAgentId } });
+        },
+        openUrl: (url) => openExternalUrl(url),
+        close,
+        setNotice,
+        isMounted: () => mountedRef.current,
+      });
     },
-    [close, workspaceLayout],
+    [close, host.id, workspaceId, workspaceLayout],
   );
 
   const data = query.data;

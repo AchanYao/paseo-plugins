@@ -182,6 +182,141 @@ export function canOpenTaskAgent(item: FolioTaskAgentItem): boolean {
   return item.availability === "local" && !item.isCurrent;
 }
 
+const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const UNSAFE_PASEO_SEGMENT_RE = /[\s/\\?#]/;
+
+export type PaseoAgentUrlResult =
+  | { ok: true; url: string }
+  | { ok: false; message: string };
+
+export type TaskAgentOpenAction =
+  | { kind: "close" }
+  | { kind: "notice"; message: string }
+  | { kind: "workspace-layout"; agentId: string }
+  | { kind: "internal-url"; url: string };
+
+function validatePaseoSegment(
+  raw: string,
+  label: string,
+): { ok: true; value: string } | { ok: false; message: string } {
+  if (ASCII_CONTROL_RE.test(raw)) {
+    return { ok: false, message: `${label}格式非法，无法跳转。` };
+  }
+  const value = raw.trim();
+  if (!value) {
+    return { ok: false, message: `缺少有效的${label}，无法跳转。` };
+  }
+  if (value === "." || value === ".." || UNSAFE_PASEO_SEGMENT_RE.test(value)) {
+    return { ok: false, message: `${label}格式非法，无法跳转。` };
+  }
+  return { ok: true, value };
+}
+
+export function buildPaseoAgentInternalUrl(
+  hostId: string,
+  agentId: string,
+): PaseoAgentUrlResult {
+  const validHost = validatePaseoSegment(hostId, "主机标识");
+  if (!validHost.ok) return validHost;
+  const validAgent = validatePaseoSegment(agentId, "会话编号");
+  if (!validAgent.ok) return validAgent;
+  return {
+    ok: true,
+    url: `paseo://h/${encodeURIComponent(validHost.value)}/agent/${encodeURIComponent(validAgent.value)}`,
+  };
+}
+
+export function resolveTaskAgentOpenAction(input: {
+  item: FolioTaskAgentItem;
+  currentWorkspaceId: string;
+  hostId: string;
+}): TaskAgentOpenAction {
+  const { item, currentWorkspaceId, hostId } = input;
+  if (item.isCurrent) {
+    return { kind: "close" };
+  }
+  if (item.availability !== "local") {
+    return {
+      kind: "notice",
+      message:
+        item.unavailableReason ||
+        (item.availability === "remote"
+          ? "该会话位于其他主机，无法在当前主机打开。"
+          : "当前主机未找到该会话，无法打开。"),
+    };
+  }
+  const validAgent = validatePaseoSegment(item.agentId, "会话编号");
+  if (!validAgent.ok) {
+    return { kind: "notice", message: validAgent.message };
+  }
+  const itemWorkspaceId = item.workspaceId.trim();
+  const activeWorkspaceId = currentWorkspaceId.trim();
+  const isArchived = item.archivedAt.trim() !== "";
+  if (!isArchived && itemWorkspaceId && activeWorkspaceId && itemWorkspaceId === activeWorkspaceId) {
+    return { kind: "workspace-layout", agentId: validAgent.value };
+  }
+  const internalUrl = buildPaseoAgentInternalUrl(hostId, validAgent.value);
+  if (internalUrl.ok) {
+    return { kind: "internal-url", url: internalUrl.url };
+  }
+  return { kind: "notice", message: internalUrl.message };
+}
+
+function formatOpenError(error: unknown, fallback: string): string {
+  if (error instanceof Error) {
+    const message = error.message.trim();
+    if (message) return message;
+  }
+  return fallback;
+}
+
+export async function executeTaskAgentOpenAction(input: {
+  item: FolioTaskAgentItem;
+  currentWorkspaceId: string;
+  hostId: string;
+  openWorkspaceAgent: (agentId: string) => void;
+  openUrl: (url: string) => Promise<void>;
+  close: () => void;
+  setNotice: (message: string) => void;
+  isMounted: () => boolean;
+}): Promise<void> {
+  const action = resolveTaskAgentOpenAction({
+    item: input.item,
+    currentWorkspaceId: input.currentWorkspaceId,
+    hostId: input.hostId,
+  });
+  if (action.kind === "close") {
+    input.close();
+    return;
+  }
+  if (action.kind === "notice") {
+    input.setNotice(action.message);
+    return;
+  }
+  input.setNotice("");
+  if (action.kind === "workspace-layout") {
+    try {
+      input.openWorkspaceAgent(action.agentId);
+      input.close();
+    } catch (error) {
+      if (input.isMounted()) {
+        input.setNotice(formatOpenError(error, "无法在当前工作区打开该会话。"));
+      }
+    }
+    return;
+  }
+  try {
+    await input.openUrl(action.url);
+    if (input.isMounted()) {
+      input.close();
+    }
+  } catch (error) {
+    if (input.isMounted()) {
+      input.setNotice(formatOpenError(error, "无法跳转到目标工作区的会话。"));
+    }
+  }
+}
+
 export function overlayLiveAgentSnapshot(
   item: FolioTaskAgentItem,
   live: LiveAgentOverlay | null | undefined,
