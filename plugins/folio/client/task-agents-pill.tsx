@@ -2,6 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import {
   type PluginComposerPillItemProps,
   type PluginComposerPillPopoverProps,
+  openExternalUrl,
   useAgent,
   useAgents,
   useRpc,
@@ -16,6 +17,7 @@ import {
   folioTaskAgentsRpc,
   type FolioTaskAgentItem,
 } from "../shared/task-agents.js";
+import { buildFolioTaskUrl } from "../shared/url.js";
 import {
   type LiveGroupCounts,
   type StatusTone,
@@ -275,6 +277,21 @@ function ActiveFolioTaskAgentsPopover({
 
   const data = query.data;
   const items = data?.items ?? [];
+  const taskLink = buildFolioTaskUrl(data?.folioUrl ?? "", taskId);
+  const handleOpenTask = useCallback(() => {
+    if (!taskLink.ok) {
+      setNotice(
+        !query.isPending
+          ? `未配置或非法 Folio 站点地址：${taskLink.message}`
+          : "正在读取 Folio 站点地址…",
+      );
+      return;
+    }
+    setNotice("");
+    openExternalUrl(taskLink.url).catch((error: unknown) => {
+      setNotice(error instanceof Error ? error.message : "无法打开 Folio 任务详情。");
+    });
+  }, [query.isPending, taskLink]);
 
   return (
     <View
@@ -310,23 +327,39 @@ function ActiveFolioTaskAgentsPopover({
               {data?.taskTitle || `任务 ${taskId}`}
             </Text>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="刷新同任务会话"
-            disabled={query.isFetching}
-            onPress={() => {
-              setNotice("");
-              void query.refetch();
-            }}
-            style={({ pressed }) => ({
-              padding: 4,
-              borderRadius: 6,
-              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-              opacity: query.isFetching ? 0.5 : 1,
-            })}
-          >
-            <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
-          </Pressable>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="在浏览器打开 Folio 任务"
+              disabled={!taskLink.ok && !query.isPending}
+              onPress={handleOpenTask}
+              style={({ pressed }) => ({
+                padding: 4,
+                borderRadius: 6,
+                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                opacity: taskLink.ok ? 1 : 0.45,
+              })}
+            >
+              <Icon name="ExternalLink" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="刷新同任务会话"
+              disabled={query.isFetching}
+              onPress={() => {
+                setNotice("");
+                void query.refetch();
+              }}
+              style={({ pressed }) => ({
+                padding: 4,
+                borderRadius: 6,
+                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                opacity: query.isFetching ? 0.5 : 1,
+              })}
+            >
+              <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
         </View>
         <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5 }}>
           {effectiveCounts

@@ -80,6 +80,8 @@ export function parseTaskBoard(tasksBody: unknown, inboxBody: unknown): { ok: tr
     }
     if (seen.has(id)) return { ok: false };
     seen.add(id);
+    const currentStageName = typeof record.currentStageName === "string" ? record.currentStageName.trim() : "";
+    const currentStageKind = typeof record.currentStageKind === "string" ? record.currentStageKind.trim() : "";
     items.push({
       id,
       title,
@@ -89,6 +91,8 @@ export function parseTaskBoard(tasksBody: unknown, inboxBody: unknown): { ok: tr
       nextAction,
       updatedAt,
       attention: attention.get(id) ?? null,
+      ...(currentStageName ? { currentStageName } : {}),
+      ...(currentStageKind ? { currentStageKind } : {}),
     });
   }
   return { ok: true, items };

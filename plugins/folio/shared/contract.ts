@@ -56,6 +56,8 @@ export const folioBoardTaskSchema = z.object({
     stageName: z.string(),
     stageKind: z.string(),
   }).nullable(),
+  currentStageName: z.string().nullable().optional(),
+  currentStageKind: z.string().nullable().optional(),
 });
 
 export type FolioBoardTask = z.infer<typeof folioBoardTaskSchema>;

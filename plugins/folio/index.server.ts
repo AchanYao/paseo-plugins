@@ -11,6 +11,7 @@ import { appendTaskCard } from "./server/timeline.js";
 import { collectLocalTaskAgents, loadFolioTaskAgents, mergeTaskAgents } from "./server/task-agents.js";
 import { createWakeService } from "./server/wake-service.js";
 import { createWakeStore } from "./server/wake-store.js";
+import { createWorkspaceStatesHub } from "./server/workspace-states.js";
 import {
   folioBoardRpc,
   folioCreateMetaRpc,
@@ -23,9 +24,25 @@ import {
 import { buildSlashCommandSnapshots } from "./shared/template-shortcuts.js";
 import { folioTaskAgentsRpc } from "./shared/task-agents.js";
 import { taskCardData } from "./shared/create.js";
+import { folioWorkspaceStatesSub } from "./shared/workspace-states.js";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(folioSettings);
+  const workspaceStatesHub = createWorkspaceStatesHub({
+    readSettings: async () => {
+      const read = await settings.read();
+      if (read.status !== "ready") return { status: "invalid", error: read.error };
+      return {
+        status: "ready",
+        values: {
+          url: read.values.url,
+          healthUrl: read.values.healthUrl,
+          token: read.values.token,
+        },
+      };
+    },
+    env: process.env,
+  });
   const wakeStore = createWakeStore({ env: process.env });
   const wakeService = createWakeService({
     store: wakeStore,
@@ -196,6 +213,23 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
+  server.handle(folioWorkspaceStatesSub, (_input, { paseo, push, signal }) => {
+    wakeService.capturePaseo(paseo);
+    const offSettings = settings.subscribe(() => {
+      workspaceStatesHub.triggerRefresh({ debounced: true });
+    });
+    const unsubscribe = workspaceStatesHub.subscribe(paseo, (event) => {
+      if (signal.aborted) return;
+      void push(event).catch(() => {
+        // Subscriber may have disconnected concurrently.
+      });
+    });
+    return () => {
+      offSettings();
+      unsubscribe();
+    };
+  });
+
   server.handle(folioTemplateShortcutsSub, async (_input, { paseo, push, signal }) => {
     wakeService.capturePaseo(paseo);
     let lastSignature = "";
@@ -278,19 +312,38 @@ export default function contribute(server: PluginServerContext) {
   });
   const offCreate = server.addHook("agent.create.after", async (_payload, context) => {
     wakeService.capturePaseo(context?.paseo);
+    workspaceStatesHub.capturePaseo(context?.paseo);
+    workspaceStatesHub.triggerRefresh({ debounced: true });
   });
   const offTurnBefore = server.addHook("agent.turn.before", async (_payload, context) => {
     wakeService.capturePaseo(context?.paseo);
+    workspaceStatesHub.capturePaseo(context?.paseo);
   });
   const offTurnAfter = server.addHook("agent.turn.after", async (_payload, context) => {
     wakeService.capturePaseo(context?.paseo);
+    workspaceStatesHub.capturePaseo(context?.paseo);
+    workspaceStatesHub.triggerRefresh({ debounced: true });
   });
   const offArchive = server.addHook("agent.archive.after", async (payload, context) => {
     wakeService.capturePaseo(context?.paseo);
+    workspaceStatesHub.capturePaseo(context?.paseo);
+    workspaceStatesHub.triggerRefresh({ debounced: true });
     await wakeService.onAgentArchived(payload.agent.id);
   });
   const offClose = server.addHook("agent.close.after", async (_payload, context) => {
     wakeService.capturePaseo(context?.paseo);
+    workspaceStatesHub.capturePaseo(context?.paseo);
+    workspaceStatesHub.triggerRefresh({ debounced: true });
+  });
+  const offWorkspaceCreate = server.addHook("workspace.create.after", async (_payload, context) => {
+    wakeService.capturePaseo(context?.paseo);
+    workspaceStatesHub.capturePaseo(context?.paseo);
+    workspaceStatesHub.triggerRefresh({ debounced: true });
+  });
+  const offWorkspaceArchive = server.addHook("workspace.archive.after", async (_payload, context) => {
+    wakeService.capturePaseo(context?.paseo);
+    workspaceStatesHub.capturePaseo(context?.paseo);
+    workspaceStatesHub.triggerRefresh({ debounced: true });
   });
   return () => {
     offOpen();
@@ -299,6 +352,9 @@ export default function contribute(server: PluginServerContext) {
     offTurnAfter();
     offArchive();
     offClose();
+    offWorkspaceCreate();
+    offWorkspaceArchive();
+    workspaceStatesHub.stop();
     wakeService.stop();
   };
 }

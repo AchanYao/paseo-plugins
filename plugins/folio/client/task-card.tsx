@@ -2,7 +2,7 @@ import { type PluginTimelineItemProps, openExternalUrl } from "@getpaseo/plugin/
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { FolioTaskCard } from "../shared/contract.js";
-import { canOpenFolio } from "../shared/url.js";
+import { resolveFolioTaskLink } from "../shared/url.js";
 import { startOutcome, wakeOutcome } from "../shared/create.js";
 
 export type CardTheme = {
@@ -30,11 +30,12 @@ export function FolioTaskCardView({
   const [openError, setOpenError] = useState("");
   const outcome = startOutcome({ started: data.started, startError: data.startError, autoStart: data.autoStart });
   const toneColor = theme.colors[outcome.tone === "success" ? "statusSuccess" : outcome.tone === "danger" ? "statusDanger" : "statusWarning"];
-  const canOpen = canOpenFolio(data.folioUrl);
+  const target = resolveFolioTaskLink(data.folioUrl, data.taskId);
+  const buttonLabel = target.ok && target.kind === "task" ? "打开任务" : "打开 Folio";
   const open = () => {
-    if (!canOpen) return;
+    if (!target.ok) return;
     setOpenError("");
-    openExternalUrl(data.folioUrl).catch((error: unknown) => {
+    openExternalUrl(target.url).catch((error: unknown) => {
       setOpenError(error instanceof Error ? error.message : "无法打开 Folio。");
     });
   };
@@ -69,10 +70,10 @@ export function FolioTaskCardView({
           </Text>
         );
       })() : null}
-      {canOpen ? (
+      {target.ok ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="打开 Folio"
+          accessibilityLabel={buttonLabel}
           onPress={open}
           style={{
             alignSelf: "flex-start",
@@ -83,9 +84,15 @@ export function FolioTaskCardView({
             backgroundColor: theme.colors.accent,
           }}
         >
-          <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>打开 Folio</Text>
+          <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>{buttonLabel}</Text>
         </Pressable>
-      ) : null}
+      ) : (
+        <Text style={{ color: theme.colors.statusWarning, fontSize: 12, marginTop: 4 }}>
+          {target.reason === "unconfigured"
+            ? "未配置 Folio 站点地址，无法跳转任务详情。"
+            : `Folio 站点地址非法，无法跳转任务详情：${target.message}`}
+        </Text>
+      )}
       {openError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{openError}</Text> : null}
     </View>
   );

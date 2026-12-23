@@ -38,6 +38,50 @@ export function canOpenFolio(url: string): boolean {
   return normalizeFolioUrl(url, "Folio 地址").ok;
 }
 
+export function buildFolioTaskUrl(folioUrl: string, taskId: string): UrlResult {
+  const base = normalizeFolioUrl(folioUrl, "Folio 地址");
+  if (!base.ok) return base;
+  if (/[\u0000-\u001f\u007f]/.test(taskId)) {
+    return { ok: false, message: "任务编号格式非法。" };
+  }
+  const trimmed = taskId.trim();
+  if (!trimmed) return { ok: false, message: "任务编号不能为空。" };
+  if (
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.includes("..") ||
+    /[/\\?#\s]/.test(trimmed)
+  ) {
+    return { ok: false, message: "任务编号格式非法。" };
+  }
+  return { ok: true, url: `${base.url}/tasks/${encodeURIComponent(trimmed)}` };
+}
+
+export type FolioTaskLinkResult =
+  | { ok: true; url: string; kind: "task" | "site" }
+  | { ok: false; reason: "unconfigured" | "invalid"; message: string };
+
+/** Resolves a task detail link, falling back to the site root when only taskId is missing/unsafe. */
+export function resolveFolioTaskLink(folioUrl: string, taskId: string): FolioTaskLinkResult {
+  const base = normalizeFolioUrl(folioUrl, "Folio 地址");
+  if (!base.ok) {
+    return {
+      ok: false,
+      reason: folioUrl.trim() ? "invalid" : "unconfigured",
+      message: base.message,
+    };
+  }
+  const trimmed = taskId.trim();
+  if (!trimmed) {
+    return { ok: true, url: base.url, kind: "site" };
+  }
+  const taskResult = buildFolioTaskUrl(base.url, trimmed);
+  if (!taskResult.ok) {
+    return { ok: true, url: base.url, kind: "site" };
+  }
+  return { ok: true, url: taskResult.url, kind: "task" };
+}
+
 function present(value: string | undefined): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();

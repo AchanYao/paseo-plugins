@@ -41,6 +41,7 @@ export type LocalAgentSnapshot = {
 export type ParsedFolioStage = {
   id: string;
   name: string;
+  kind?: string;
   position: number | null;
   archived: boolean;
 };
@@ -134,9 +135,11 @@ function parseStages(raw: unknown, archived: boolean): ParsedFolioStage[] | null
     if (!record) return null;
     const id = asTrimmedString(record.id);
     if (!id) continue;
+    const kind = asTrimmedString(record.kind);
     stages.push({
       id,
       name: asTrimmedString(record.name),
+      ...(kind ? { kind } : {}),
       position: asFiniteNumber(record.position),
       archived,
     });
@@ -286,9 +289,15 @@ export async function fetchFolioTaskDetail(input: {
   taskId: string;
   fetchImpl?: FetchLike;
   timeoutMs?: number;
-}): Promise<{ ok: true; detail: ParsedFolioTaskDetail } | { ok: false; message: string }> {
+  signal?: AbortSignal;
+}): Promise<{ ok: true; detail: ParsedFolioTaskDetail } | { ok: false; message: string; aborted?: boolean }> {
+  if (input.signal?.aborted) {
+    return { ok: false, message: TIMEOUT_DETAIL, aborted: true };
+  }
   const timeoutMs = input.timeoutMs ?? 8_000;
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  input.signal?.addEventListener("abort", onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const fetchImpl = input.fetchImpl ?? fetch;
   try {
@@ -305,7 +314,12 @@ export async function fetchFolioTaskDetail(input: {
         },
       );
     } catch (error) {
-      return { ok: false, message: isAbort(error, controller.signal) ? TIMEOUT_DETAIL : NETWORK_DETAIL };
+      const externallyAborted = Boolean(input.signal?.aborted);
+      return {
+        ok: false,
+        message: isAbort(error, controller.signal) ? TIMEOUT_DETAIL : NETWORK_DETAIL,
+        ...(externallyAborted ? { aborted: true } : {}),
+      };
     }
     if (
       response.type === "opaqueredirect" ||
@@ -318,7 +332,10 @@ export async function fetchFolioTaskDetail(input: {
     try {
       body = await response.json();
     } catch (error) {
-      if (isAbort(error, controller.signal)) return { ok: false, message: TIMEOUT_DETAIL };
+      if (isAbort(error, controller.signal)) {
+        const externallyAborted = Boolean(input.signal?.aborted);
+        return { ok: false, message: TIMEOUT_DETAIL, ...(externallyAborted ? { aborted: true } : {}) };
+      }
       if (error instanceof SyntaxError) {
         if (response.status === 200) return { ok: false, message: UNEXPECTED_DETAIL };
         return { ok: false, message: classifyStatus(response.status, "") };
@@ -333,6 +350,7 @@ export async function fetchFolioTaskDetail(input: {
     return parsed;
   } finally {
     clearTimeout(timer);
+    input.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 

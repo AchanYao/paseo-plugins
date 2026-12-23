@@ -1,11 +1,17 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { type PluginClientContext, openExternalUrl } from "@getpaseo/plugin/client";
 import { FolioCreatePanel } from "./client/create-panel.js";
 import { parseSlashArgs, slashSourceFields } from "./client/create-logic.js";
+import { folioMessages } from "./client/i18n.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
 import { FolioSettingsScreen } from "./client/settings.js";
 import { FolioTaskCardTimeline } from "./client/task-card.js";
 import { FolioTaskAgentsPill } from "./client/task-agents-pill.js";
 import { createSlashCommandSync } from "./client/template-shortcuts-logic.js";
+import { createFolioWorkspaceStageBadge } from "./client/workspace-stage-badge.js";
+import {
+  createHeaderButtonSync,
+  createWorkspaceStatesStore,
+} from "./client/workspace-states-store.js";
 import {
   FOLIO_TASK_CARD_KIND,
   FOLIO_TASK_CARD_VERSION,
@@ -15,6 +21,7 @@ import {
   folioTemplateShortcutsSub,
   folioWakeAttachRpc,
 } from "./shared/contract.js";
+import { folioWorkspaceStatesSub } from "./shared/workspace-states.js";
 
 export default function contribute(client: PluginClientContext) {
   // Lightweight cold-start handshake so the plugin subprocess captures PaseoApi on client connect.
@@ -100,7 +107,60 @@ export default function contribute(client: PluginClientContext) {
           Component: FolioTaskAgentsPill,
         })
       : () => {};
+
+  const workspaceStatesStore = createWorkspaceStatesStore();
+  const maybeAddHeaderButton = (client as Partial<PluginClientContext>).addHeaderButton;
+  const headerButtonSync =
+    typeof maybeAddHeaderButton === "function"
+      ? createHeaderButtonSync({
+          addHeaderButton: (contribution) => maybeAddHeaderButton.call(client, contribution),
+          openUrl: (url) => openExternalUrl(url),
+          title: folioMessages.message("header.openTask"),
+          label: folioMessages.message("header.shortLabel"),
+          formatError: (kind, detail) => {
+            const key =
+              kind === "unconfigured"
+                ? "error.siteUnconfigured"
+                : kind === "invalid"
+                  ? "error.siteInvalid"
+                  : "error.openFailed";
+            return client.i18n.t(folioMessages, key, { detail });
+          },
+        })
+      : null;
+  const maybeAddBadge = (client as Partial<PluginClientContext>).addWorkspaceRowBadgeItem;
+  const stopBadge =
+    typeof maybeAddBadge === "function"
+      ? maybeAddBadge.call(client, {
+          id: "folio-stage",
+          title: folioMessages.message("badge.toggleTitle"),
+          icon: "Workflow",
+          Component: createFolioWorkspaceStageBadge(workspaceStatesStore),
+        })
+      : () => {};
+  const stopWorkspaceStatesSub =
+    (headerButtonSync !== null || typeof maybeAddBadge === "function") &&
+    typeof (client as Partial<PluginClientContext>).subscribe === "function"
+      ? client.subscribe(
+          folioWorkspaceStatesSub,
+          {},
+          (event) => {
+            workspaceStatesStore.apply(event);
+            headerButtonSync?.apply(event.items);
+          },
+          {
+            onClosed: () => {
+              workspaceStatesStore.clear();
+            },
+          },
+        )
+      : () => {};
+
   return () => {
+    stopWorkspaceStatesSub();
+    stopBadge();
+    headerButtonSync?.dispose();
+    workspaceStatesStore.clear();
     stopShortcutsSub();
     slashSync.dispose();
     stopPill();

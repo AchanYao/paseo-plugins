@@ -9,6 +9,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { folioBoardRpc } from "../shared/contract.js";
+import { buildFolioTaskUrl } from "../shared/url.js";
 import { openEnabledForStatus, siteModeLabel, statusColor, statusLabel, urlSourceLabel } from "./presentation.js";
 import { SiteForm } from "./site-form.js";
 import {
@@ -90,6 +91,18 @@ export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps &
       setOpenError(error instanceof Error ? error.message : "无法打开 Folio。");
     });
   };
+  const openTask = (taskId: string) => {
+    if (!site) return;
+    const target = buildFolioTaskUrl(site.url, taskId);
+    if (!target.ok) {
+      setOpenError(`无法打开任务：${target.message}`);
+      return;
+    }
+    setOpenError("");
+    openExternalUrl(target.url).catch((error: unknown) => {
+      setOpenError(error instanceof Error ? error.message : "无法打开 Folio 任务。");
+    });
+  };
   const copy = () => {
     if (!site || !canOpen) return;
     setCopyError("");
@@ -141,20 +154,34 @@ export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps &
           {presented.showTasks && presented.tasks.length === 0 ? (
             <Text style={styles.hint}>{emptyTasksMessage(view)}</Text>
           ) : null}
-          {presented.tasks.map((task) => (
-            <View key={task.id} style={styles.card}>
-              <Text style={styles.taskTitle} selectable>{task.title}</Text>
-              <Text style={styles.meta}>{task.projectName || "未命名项目"}</Text>
-              <Text style={styles.meta}>任务状态 {statusText(task.status)} · 流程 {workflowText(task.workflowState)}</Text>
-              {task.attention ? (
-                <Text style={styles.attention}>
-                  关注 {attentionText(task.attention)} · 当前阶段 {task.attention.stageName || "—"}
-                </Text>
-              ) : null}
-              <Text style={styles.meta} selectable>下一步 {task.nextAction || "—"}</Text>
-              <Text style={styles.meta}>更新 {formatUpdatedAt(task.updatedAt)}</Text>
-            </View>
-          ))}
+          {presented.tasks.map((task) => {
+            const taskTarget = buildFolioTaskUrl(site.url, task.id);
+            return (
+              <View key={task.id} style={styles.card}>
+                <Text style={styles.taskTitle} selectable>{task.title}</Text>
+                <Text style={styles.meta}>{task.projectName || "未命名项目"}</Text>
+                <Text style={styles.meta}>任务状态 {statusText(task.status)} · 流程 {workflowText(task.workflowState)}</Text>
+                {task.attention ? (
+                  <Text style={styles.attention}>
+                    关注 {attentionText(task.attention)} · 当前阶段 {task.attention.stageName || "—"}
+                  </Text>
+                ) : null}
+                <Text style={styles.meta} selectable>下一步 {task.nextAction || "—"}</Text>
+                <Text style={styles.meta}>更新 {formatUpdatedAt(task.updatedAt)}</Text>
+                <View style={styles.actions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`打开任务 ${task.title}`}
+                    disabled={!taskTarget.ok}
+                    onPress={() => openTask(task.id)}
+                    style={[styles.button, !taskTarget.ok ? { opacity: 0.5 } : null]}
+                  >
+                    <Text style={styles.buttonText}>打开任务</Text>
+                  </Pressable>
+                </View>
+              </View>
+            );
+          })}
           <View style={styles.row}>
             <Text style={styles.label}>Folio 地址</Text>
             <Text style={styles.value} selectable>
