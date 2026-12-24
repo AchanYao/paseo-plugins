@@ -291,7 +291,7 @@ describe("createFolioTask verifyTemplateExists", () => {
         if (url.endsWith("/api/agent/v1/projects")) {
           return new Response(JSON.stringify({ projects: [{ id: "prj_1", name: "主项目" }] }), { status: 200 });
         }
-        if (url.endsWith("/api/agent/v1/templates")) {
+        if (url.startsWith("https://folio.example/api/agent/v1/templates")) {
           return new Response(JSON.stringify({ templates: [{ id: "tpl_other", name: "其他模板" }] }), { status: 200 });
         }
         if (init.method === "POST") posted = true;

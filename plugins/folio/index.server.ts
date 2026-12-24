@@ -23,7 +23,7 @@ import {
 } from "./shared/contract.js";
 import { buildSlashCommandSnapshots } from "./shared/template-shortcuts.js";
 import { folioTaskAgentsRpc } from "./shared/task-agents.js";
-import { taskCardData } from "./shared/create.js";
+import { pickAttachFields, taskCardData } from "./shared/create.js";
 import { folioWorkspaceStatesSub } from "./shared/workspace-states.js";
 
 export default function contribute(server: PluginServerContext) {
@@ -170,6 +170,7 @@ export default function contribute(server: PluginServerContext) {
       folioUrl: outcome.site.url,
       ...(outcome.result.wakeRegistered !== undefined ? { wakeEnabled: outcome.result.wakeRegistered } : {}),
       ...(outcome.result.wakeNote !== undefined ? { wakeNote: outcome.result.wakeNote } : {}),
+      ...pickAttachFields(outcome.result),
     });
     const agentId = enrichedInput.agentId.trim();
     const timelineWarning = await appendTaskCard(

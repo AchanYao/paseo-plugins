@@ -92,6 +92,32 @@ const folioProblemOptions = [
 export const folioProblemSchema = z.discriminatedUnion("state", [...folioProblemOptions]);
 export type FolioProblem = z.infer<typeof folioProblemSchema>;
 
+export const folioStageSummarySchema = z.object({
+  id: z.string(),
+  position: z.number(),
+  name: z.string(),
+  kind: z.string(),
+  isolateWorkspace: z.boolean(),
+  autoAdvance: z.boolean(),
+  allowAgentDispatch: z.boolean().optional(),
+});
+export type FolioStageSummary = z.infer<typeof folioStageSummarySchema>;
+
+export const folioAttachModeSchema = z.enum(["adopt", "deliver"]);
+export type FolioAttachMode = z.infer<typeof folioAttachModeSchema>;
+
+export const folioAttachSessionInputSchema = z.object({
+  agentId: z.string().optional(),
+  serverId: z.string().optional(),
+  connectionId: z.string().optional(),
+  workspaceId: z.string().optional(),
+  templateStageId: z.string().optional(),
+  mode: folioAttachModeSchema.optional(),
+  summary: z.string().optional(),
+  nextAction: z.string().optional(),
+});
+export type FolioAttachSessionInput = z.infer<typeof folioAttachSessionInputSchema>;
+
 export const folioProjectSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -99,12 +125,14 @@ export const folioProjectSchema = z.object({
   isDefault: z.boolean(),
   defaultTemplateId: z.string().nullable(),
   defaultCwd: z.string(),
+  defaultTemplateStages: z.array(folioStageSummarySchema).optional(),
 });
 export type FolioProject = z.infer<typeof folioProjectSchema>;
 
 export const folioTemplateSchema = z.object({
   id: z.string(),
   name: z.string(),
+  stages: z.array(folioStageSummarySchema).optional(),
 });
 export type FolioTemplate = z.infer<typeof folioTemplateSchema>;
 
@@ -113,6 +141,7 @@ export const folioCreateMetaResultSchema = z.discriminatedUnion("state", [
     state: z.literal("ready"),
     projects: z.array(folioProjectSchema),
     templates: z.array(folioTemplateSchema),
+    supportsAttachSession: z.boolean().optional(),
   }),
   ...folioProblemOptions,
 ]);
@@ -146,6 +175,14 @@ export const folioCreateTaskResultSchema = z.discriminatedUnion("state", [
     timelineWarning: z.string(),
     wakeRegistered: z.boolean().optional(),
     wakeNote: z.string().optional(),
+    attachedStageId: z.string().optional(),
+    attachedStageName: z.string().optional(),
+    attachMode: folioAttachModeSchema.optional(),
+    attachedAgentId: z.string().optional(),
+    skippedStageCount: z.number().optional(),
+    workflowState: z.string().optional(),
+    currentStageName: z.string().optional(),
+    labelSyncWarning: z.string().optional(),
   }),
   ...folioProblemOptions,
 ]);
@@ -163,6 +200,7 @@ export const folioCreateTaskInputSchema = z.object({
   verifyTemplateExists: z.boolean().optional(),
   shortcutLabel: z.string().optional(),
   wakeOnComplete: z.boolean().optional(),
+  attachSession: folioAttachSessionInputSchema.optional(),
   workspacePath: z.string().optional(),
   agentId: z.string().optional(),
   agentTitle: z.string().optional(),
@@ -197,6 +235,14 @@ export const folioTaskCardSchema = z.object({
   folioUrl: z.string(),
   wakeEnabled: z.boolean().optional(),
   wakeNote: z.string().optional(),
+  attachedStageId: z.string().optional(),
+  attachedStageName: z.string().optional(),
+  attachMode: folioAttachModeSchema.optional(),
+  attachedAgentId: z.string().optional(),
+  skippedStageCount: z.number().optional(),
+  workflowState: z.string().optional(),
+  currentStageName: z.string().optional(),
+  labelSyncWarning: z.string().optional(),
 });
 export type FolioTaskCard = z.infer<typeof folioTaskCardSchema>;
 

@@ -6,7 +6,7 @@ import type {
   FolioCreateTaskResult,
   FolioStatus,
 } from "../shared/contract.js";
-import { startOutcome, taskCardData, wakeOutcome } from "../shared/create.js";
+import { attachOutcome, pickAttachFields, startOutcome, taskCardData, wakeOutcome } from "../shared/create.js";
 import {
   buildShortcutsSystemPrompt,
   filterValidToolShortcuts,
@@ -93,6 +93,41 @@ export async function sessionInjectionForOpen(input: {
   return { tools, systemPrompt };
 }
 
+const attachSessionToolInput = z
+  .object({
+    agentId: z
+      .string()
+      .optional()
+      .describe(
+        "待关联的已有 Paseo 会话 ID；省略时默认绑定当前对话会话。若要关联派生的 worktree 子代理，请显式传入该子代理的 agentId",
+      ),
+    workspaceId: z
+      .string()
+      .optional()
+      .describe(
+        "可选，目标会话所属工作区 ID（用于 Folio 在线校验）。关联其他子代理时切勿填入父会话工作区 ID；省略时仅自关联当前会话自动填充当前工作区",
+      ),
+    connectionId: z.string().optional().describe("可选，显式指定 Folio 主机连接 ID"),
+    templateStageId: z
+      .string()
+      .optional()
+      .describe(
+        "目标模板中的普通 Agent 阶段 ID（取自 folio_list_projects 的 stages，排除 allowAgentDispatch=true 的分发阶段）；省略时默认模板首阶段",
+      ),
+    mode: z
+      .enum(["adopt", "deliver"])
+      .optional()
+      .describe(
+        "关联模式：adopt=接管继续（默认，会话仍在推进或待接入当前阶段）；deliver=已交付推进（直接将该阶段标记为已交付并推进至后续阶段）",
+      ),
+    summary: z.string().max(20000).optional().describe("交付摘要（0–20000 字），仅 mode='deliver' 时允许非空"),
+    nextAction: z.string().max(500).optional().describe("可选的下一步说明（0–500 字）"),
+  })
+  .optional()
+  .describe(
+    "可选：一步将已有 Paseo 会话关联到指定流程阶段（需模板支持且 autoStart=true）。先用 folio_list_projects 检查 supportsAttachSession 与有序阶段清单。",
+  );
+
 const createTaskToolInput = z.object({
   title: z.string().min(1).max(160).describe("任务标题，1 到 160 字，用简洁的结果描述"),
   projectId: z.string().optional().describe("所属项目 id；不确定时先调用 folio_list_projects。省略则按当前工作区目录匹配，未命中用默认或第一个项目"),
@@ -106,6 +141,7 @@ const createTaskToolInput = z.object({
     .boolean()
     .optional()
     .describe("任务到达终态（已完成/已关闭/已失败/已阻塞）后是否自动排队唤醒当前对话，默认 true；用户要求不要唤醒时传 false"),
+  attachSession: attachSessionToolInput,
 });
 
 export type FolioToolDeps = {
@@ -134,7 +170,28 @@ const shortcutToolInput = z.object({
     .boolean()
     .optional()
     .describe("任务到达终态（已完成/已关闭/已失败/已阻塞）后是否自动排队唤醒当前对话，默认 true；用户要求不要唤醒时传 false"),
+  attachSession: attachSessionToolInput,
 });
+
+function formatAttachSummaryLines(fields: ReturnType<typeof pickAttachFields>): string[] {
+  const attach = attachOutcome(fields);
+  if (!attach) return [];
+  const headParts = [attach.stageText, attach.modeLabel, attach.skippedText].filter(Boolean);
+  return [
+    headParts.length > 0 ? `阶段关联：${headParts.join(" · ")}` : "",
+    attach.workflowText ? `流程状态：${attach.workflowText}` : "",
+    attach.warningText ? `标签同步告警：${attach.warningText}` : "",
+  ].filter(Boolean);
+}
+
+function isMissingTemplateError(message: string): boolean {
+  const trimmed = message.trim();
+  if (!trimmed || trimmed.includes("快捷映射")) return false;
+  if (/阶段|attach|bad_stage|no_template|templateStageId/i.test(trimmed)) return false;
+  return /template\s+not\s*found|bad_template|unknown\s+template|流程模板.*(?:不存在|已删除)|模板不存在|模板已删除/i.test(
+    trimmed,
+  );
+}
 
 export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioToolDeps): AgentToolDefinition {
   const displayName = shortcut.templateName || shortcut.templateId;
@@ -166,6 +223,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
           templateId: shortcut.templateId,
           autoStart,
           wakeOnComplete,
+          ...(input.attachSession ? { attachSession: input.attachSession } : {}),
           verifyTemplateExists: true,
           shortcutLabel: shortcut.toolName,
           workspacePath: context.agent.cwd,
@@ -180,13 +238,14 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
       );
       if (result.state !== "created") {
         const message =
-          result.state === "invalid_input" && /template|模板/i.test(result.message) && !result.message.includes("快捷映射")
+          result.state === "invalid_input" && isMissingTemplateError(result.message)
             ? missingTemplateMessage(shortcut.templateId, shortcut.toolName)
             : result.message;
         return { text: message, isError: true, structuredContent: { state: result.state, message } };
       }
       const wakeEnabled = result.wakeRegistered;
       const wakeNote = result.wakeNote;
+      const attachFields = pickAttachFields(result);
       const card = taskCardData({
         task: result.task,
         started: result.started,
@@ -195,6 +254,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
         folioUrl: site.url,
         ...(wakeEnabled !== undefined ? { wakeEnabled } : {}),
         ...(wakeNote !== undefined ? { wakeNote } : {}),
+        ...attachFields,
       });
       const timelineWarning = await appendTaskCard(
         async (item) => {
@@ -218,6 +278,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
         `流程模板：${displayName}`,
         `项目：${card.projectName || "未命名项目"}`,
         `启动状态：${outcome.label}，${outcome.detail}`,
+        ...formatAttachSummaryLines(attachFields),
         wakeInfo ? `完成唤醒：${wakeInfo.label}，${wakeInfo.detail}` : "",
         card.folioUrl ? `站点：${card.folioUrl}` : "",
         timelineWarning ? `提示：${timelineWarning}` : "",
@@ -238,6 +299,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
           startDetail: outcome.detail,
           folioUrl: card.folioUrl,
           timelineWarning,
+          ...attachFields,
           ...(wakeEnabled !== undefined ? { wakeRegistered: wakeEnabled } : {}),
           ...(wakeNote !== undefined ? { wakeNote } : {}),
           ...(wakeInfo ? { wakeLabel: wakeInfo.label } : {}),
@@ -262,6 +324,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
       }
       const payload = {
         siteUrl: site.url,
+        supportsAttachSession: meta.supportsAttachSession ?? false,
         projects: meta.projects.map((project) => ({
           id: project.id,
           name: project.name,
@@ -269,8 +332,15 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           isDefault: project.isDefault,
           defaultTemplateId: project.defaultTemplateId,
           defaultCwd: project.defaultCwd,
+          ...(project.defaultTemplateStages !== undefined
+            ? { defaultTemplateStages: project.defaultTemplateStages }
+            : {}),
         })),
-        templates: meta.templates,
+        templates: meta.templates.map((template) => ({
+          id: template.id,
+          name: template.name,
+          ...(template.stages !== undefined ? { stages: template.stages } : {}),
+        })),
       };
       return { text: JSON.stringify(payload), structuredContent: payload };
     },
@@ -298,6 +368,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           templateId: input.templateId,
           autoStart,
           wakeOnComplete,
+          ...(input.attachSession ? { attachSession: input.attachSession } : {}),
           workspacePath: context.agent.cwd,
           agentId: context.agent.id,
           agentTitle: context.agent.title ?? undefined,
@@ -313,6 +384,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
       }
       const wakeEnabled = result.wakeRegistered;
       const wakeNote = result.wakeNote;
+      const attachFields = pickAttachFields(result);
       const card = taskCardData({
         task: result.task,
         started: result.started,
@@ -321,6 +393,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
         folioUrl: site.url,
         ...(wakeEnabled !== undefined ? { wakeEnabled } : {}),
         ...(wakeNote !== undefined ? { wakeNote } : {}),
+        ...attachFields,
       });
       const outcome = startOutcome(card);
       const wakeInfo =
@@ -331,6 +404,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
         `已创建 Folio 任务 ${card.taskId}：${card.title}`,
         `项目：${card.projectName || "未命名项目"}`,
         `启动状态：${outcome.label}，${outcome.detail}`,
+        ...formatAttachSummaryLines(attachFields),
         wakeInfo ? `完成唤醒：${wakeInfo.label}，${wakeInfo.detail}` : "",
         card.folioUrl ? `站点：${card.folioUrl}` : "",
       ].filter(Boolean);
@@ -347,6 +421,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           startLabel: outcome.label,
           startDetail: outcome.detail,
           folioUrl: card.folioUrl,
+          ...attachFields,
           ...(wakeEnabled !== undefined ? { wakeRegistered: wakeEnabled } : {}),
           ...(wakeNote !== undefined ? { wakeNote } : {}),
           ...(wakeInfo ? { wakeLabel: wakeInfo.label } : {}),

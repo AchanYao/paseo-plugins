@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { FolioTaskCard } from "../shared/contract.js";
 import { resolveFolioTaskLink } from "../shared/url.js";
-import { startOutcome, wakeOutcome } from "../shared/create.js";
+import { attachOutcome, startOutcome, wakeOutcome } from "../shared/create.js";
 
 export type CardTheme = {
   colors: {
@@ -29,6 +29,7 @@ export function FolioTaskCardView({
 }) {
   const [openError, setOpenError] = useState("");
   const outcome = startOutcome({ started: data.started, startError: data.startError, autoStart: data.autoStart });
+  const attach = attachOutcome(data);
   const toneColor = theme.colors[outcome.tone === "success" ? "statusSuccess" : outcome.tone === "danger" ? "statusDanger" : "statusWarning"];
   const target = resolveFolioTaskLink(data.folioUrl, data.taskId);
   const buttonLabel = target.ok && target.kind === "task" ? "打开任务" : "打开 Folio";
@@ -61,6 +62,23 @@ export function FolioTaskCardView({
       <Text style={{ color: toneColor, fontSize: 13 }}>
         启动状态：{outcome.label} · {outcome.detail}
       </Text>
+      {attach ? (
+        <>
+          <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+            阶段关联：{[attach.stageText, attach.modeLabel, attach.skippedText].filter(Boolean).join(" · ")}
+          </Text>
+          {attach.workflowText ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+              流程状态：{attach.workflowText}
+            </Text>
+          ) : null}
+          {attach.warningText ? (
+            <Text style={{ color: theme.colors.statusWarning, fontSize: 12 }}>
+              标签同步告警：{attach.warningText}
+            </Text>
+          ) : null}
+        </>
+      ) : null}
       {data.wakeEnabled !== undefined || data.wakeNote ? (() => {
         const wake = wakeOutcome({ wakeEnabled: data.wakeEnabled, wakeNote: data.wakeNote });
         const wakeColor = wake.tone === "success" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;

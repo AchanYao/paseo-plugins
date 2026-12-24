@@ -8,15 +8,25 @@ import {
 } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
+  type FolioAttachMode,
   type FolioCreatePanelParams,
   type FolioTaskCard,
   folioCreateMetaRpc,
   folioCreateTaskRpc,
 } from "../shared/contract.js";
-import { taskCardData } from "../shared/create.js";
+import { pickAttachFields, taskCardData } from "../shared/create.js";
+import { hasFolioStageLabel } from "../shared/wake.js";
+import {
+  ATTACH_MODE_OPTIONS,
+  buildCreateAttachPayload,
+  resolveAttachTargetState,
+  resolveSelectedTemplateStages,
+  shortAgentId,
+  validateAttachDraft,
+} from "./attach-logic.js";
 import {
   findConversationAgentId,
   isAgentEligibleForWake,
@@ -27,6 +37,42 @@ import {
   validateCreateDraft,
 } from "./create-logic.js";
 import { FolioTaskCardView } from "./task-card.js";
+
+function AttachCandidateChip({
+  agentId,
+  isCurrent,
+  selected,
+  onPress,
+  styles,
+}: {
+  agentId: string;
+  isCurrent: boolean;
+  selected: boolean;
+  onPress: () => void;
+  styles: {
+    chip: object;
+    chipOn: object;
+    chipText: object;
+    chipOnText: object;
+  };
+}) {
+  const title = useAgent(agentId, (agent) => agent.title);
+  const labelBase = (title ?? "").trim() || shortAgentId(agentId);
+  const label = isCurrent ? `${labelBase}（当前对话）` : labelBase;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`关联会话 ${label}`}
+      accessibilityState={{ selected }}
+      onPress={onPress}
+      style={[styles.chip, selected ? styles.chipOn : null]}
+    >
+      <Text numberOfLines={1} style={selected ? styles.chipOnText : styles.chipText}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
 
 export function FolioCreatePanel({
   workspaceId,
@@ -44,6 +90,10 @@ export function FolioCreatePanel({
   const layoutAgentId = useWorkspaceLayout(workspaceId, (state) => findConversationAgentId(state));
   const agentRefs = useAgents({
     where: (agent) => agent.workspaceId === workspaceId && !agent.background,
+    orderBy: ["updatedAt", "desc"] as const,
+  });
+  const attachCandidateRefs = useAgents({
+    where: (agent) => agent.workspaceId === workspaceId && !agent.background && !hasFolioStageLabel(agent.labels),
     orderBy: ["updatedAt", "desc"] as const,
   });
   const conversationAgentId = layoutAgentId ?? agentRefs[0]?.id ?? null;
@@ -71,10 +121,21 @@ export function FolioCreatePanel({
   const [priority, setPriority] = useState("");
   const [autoStart, setAutoStart] = useState(true);
   const [wakeChoice, setWakeChoice] = useState<boolean | null>(null);
+  const [attachEnabledDraft, setAttachEnabledDraft] = useState(false);
+  const [attachAgentIdDraft, setAttachAgentIdDraft] = useState("");
+  const [attachManualAgentId, setAttachManualAgentId] = useState("");
+  const [attachStageIdDraft, setAttachStageIdDraft] = useState("");
+  const [attachMode, setAttachMode] = useState<FolioAttachMode>("deliver");
+  const [attachSummary, setAttachSummary] = useState("");
   const [saving, setSaving] = useState(false);
 
+  const lastConversationIdRef = useRef<string | null>(conversationAgentId);
   useEffect(() => {
     setWakeChoice(null);
+    if (conversationAgentId && lastConversationIdRef.current !== conversationAgentId) {
+      lastConversationIdRef.current = conversationAgentId;
+      setAttachAgentIdDraft("");
+    }
   }, [conversationAgentId]);
   const [submitError, setSubmitError] = useState("");
   const [created, setCreated] = useState<FolioTaskCard | null>(null);
@@ -98,6 +159,7 @@ export function FolioCreatePanel({
       multiline: { minHeight: layout.compact ? 64 : 76 },
       chips: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8 },
       chip: {
+        maxWidth: "100%" as const,
         paddingVertical: 6,
         paddingHorizontal: 12,
         borderRadius: 8,
@@ -130,6 +192,14 @@ export function FolioCreatePanel({
       secondaryText: { color: theme.colors.foreground, fontSize: 14, fontWeight: "600" as const },
       error: { color: theme.colors.statusDanger, fontSize: 13, lineHeight: 19 },
       warning: { color: theme.colors.statusWarning, fontSize: 13, lineHeight: 19 },
+      attachCard: {
+        gap: layout.compact ? 8 : 10,
+        padding: layout.compact ? 10 : 12,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+      },
     }),
     [theme, layout.compact],
   );
@@ -150,7 +220,28 @@ export function FolioCreatePanel({
   const templateId = selection.selectedTemplateId;
   const missingPreselectedTemplateId = selection.missingPreselectedTemplateId;
 
-  const wakeEligible = isAgentEligibleForWake(conversationAgent);
+  const supportsAttachSession = readyMeta?.supportsAttachSession === true;
+  const templateStages = resolveSelectedTemplateStages({
+    projects,
+    templates,
+    selectedProjectId,
+    selectedTemplateId: templateId,
+  });
+  const conversationEligible = isAgentEligibleForWake(conversationAgent);
+  const attachState = resolveAttachTargetState({
+    supportsAttachSession,
+    templateId,
+    templateStages,
+    enabledDraft: attachEnabledDraft,
+    conversationAgentId,
+    conversationAgentEligible: conversationEligible,
+    selectedAgentIdDraft: attachAgentIdDraft,
+    candidateAgentIds: attachCandidateRefs.map((ref) => ref.id),
+    manualAgentIdDraft: attachManualAgentId,
+    selectedStageIdDraft: attachStageIdDraft,
+  });
+  const effectiveAutoStart = attachState.enabled ? true : autoStart;
+  const wakeEligible = conversationEligible && !attachState.isSelfAttach;
   const wakeOnComplete = resolvePanelWakeOnComplete({ eligible: wakeEligible, userChoice: wakeChoice });
 
   const submit = async () => {
@@ -164,10 +255,23 @@ export function FolioCreatePanel({
       acceptanceCriteria,
       priority,
       templateId,
-      autoStart,
+      autoStart: effectiveAutoStart,
     });
     if (!parsed.ok) {
       setSubmitError(parsed.message);
+      return;
+    }
+    const attachCheck = validateAttachDraft({
+      enabled: attachState.enabled,
+      supportsAttachSession,
+      templateId: parsed.values.templateId,
+      effectiveAgentId: attachState.effectiveAgentId,
+      effectiveStageId: attachState.effectiveStageId,
+      mode: attachMode,
+      summary: attachSummary,
+    });
+    if (!attachCheck.ok) {
+      setSubmitError(attachCheck.message);
       return;
     }
     setSaving(true);
@@ -181,6 +285,16 @@ export function FolioCreatePanel({
         templateId: parsed.values.templateId,
         autoStart: parsed.values.autoStart,
         wakeOnComplete,
+        ...(attachState.enabled
+          ? {
+              attachSession: buildCreateAttachPayload({
+                agentId: attachState.effectiveAgentId,
+                templateStageId: attachState.effectiveStageId,
+                mode: attachMode,
+                summary: attachSummary,
+              }),
+            }
+          : {}),
         ...panelSourceFields({
           host,
           workspace,
@@ -201,12 +315,17 @@ export function FolioCreatePanel({
           folioUrl: response.site.url,
           ...(response.result.wakeRegistered !== undefined ? { wakeEnabled: response.result.wakeRegistered } : {}),
           ...(response.result.wakeNote !== undefined ? { wakeNote: response.result.wakeNote } : {}),
+          ...pickAttachFields(response.result),
         }),
       );
       setTimelineWarning(response.result.timelineWarning);
       setTitle("");
       setDescription("");
       setAcceptanceCriteria("");
+      setAttachSummary("");
+      setAttachManualAgentId("");
+      setAttachAgentIdDraft("");
+      setAttachEnabledDraft(false);
       void queryClient.invalidateQueries({ queryKey: ["folio", "board"] });
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : "提交失败。");
@@ -353,18 +472,140 @@ export function FolioCreatePanel({
             })}
           </View>
 
+          <View style={styles.attachCard}>
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityLabel="关联已有会话到指定阶段"
+              accessibilityState={{ checked: attachState.enabled, disabled: !attachState.canEnable }}
+              disabled={!attachState.canEnable}
+              onPress={() => setAttachEnabledDraft((value) => !value)}
+              style={[styles.checkboxRow, !attachState.canEnable ? { opacity: 0.55 } : null]}
+            >
+              <View style={[styles.checkbox, attachState.enabled ? styles.checkboxOn : null]}>
+                {attachState.enabled ? <Text style={styles.checkboxMark}>✓</Text> : null}
+              </View>
+              <Text style={[styles.chipText, { flexShrink: 1 }]}>关联已有会话到指定阶段</Text>
+            </Pressable>
+            {!attachState.canEnable ? (
+              <Text style={styles.hint}>{attachState.disabledReason}</Text>
+            ) : null}
+
+            {attachState.enabled ? (
+              <>
+                <Text style={styles.label}>目标会话</Text>
+                {attachCandidateRefs.length > 0 ? (
+                  <View style={styles.chips}>
+                    {attachCandidateRefs.map((ref) => {
+                      const isCurrent = ref.id === conversationAgentId;
+                      const selected =
+                        attachManualAgentId.trim() === "" && attachState.effectiveAgentId === ref.id;
+                      return (
+                        <AttachCandidateChip
+                          key={ref.id}
+                          agentId={ref.id}
+                          isCurrent={isCurrent}
+                          selected={selected}
+                          onPress={() => {
+                            setAttachManualAgentId("");
+                            setAttachAgentIdDraft(ref.id);
+                          }}
+                          styles={styles}
+                        />
+                      );
+                    })}
+                  </View>
+                ) : (
+                  <Text style={styles.hint}>当前工作区没有可选的游离会话，请在下方手动输入会话 ID。</Text>
+                )}
+                <TextInput
+                  value={attachManualAgentId}
+                  onChangeText={setAttachManualAgentId}
+                  placeholder="可选：手动粘贴其他会话 ID（如跨工作区子代理）"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={styles.field}
+                />
+
+                <Text style={styles.label}>目标阶段</Text>
+                <View style={styles.chips}>
+                  {attachState.eligibleStages.map((stage) => {
+                    const selected = attachState.effectiveStageId === stage.id;
+                    return (
+                      <Pressable
+                        key={stage.id}
+                        accessibilityRole="button"
+                        accessibilityLabel={`目标阶段 ${stage.name}`}
+                        accessibilityState={{ selected }}
+                        onPress={() => setAttachStageIdDraft(stage.id)}
+                        style={[styles.chip, selected ? styles.chipOn : null]}
+                      >
+                        <Text numberOfLines={1} style={selected ? styles.chipOnText : styles.chipText}>
+                          {stage.name}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <Text style={styles.hint}>
+                  {attachState.skippedCount > 0
+                    ? `将自动跳过前 ${attachState.skippedCount} 个阶段，直接接入所选阶段。`
+                    : "将直接接入模板的首个可关联阶段。"}
+                </Text>
+
+                <Text style={styles.label}>关联模式</Text>
+                <View style={styles.chips}>
+                  {ATTACH_MODE_OPTIONS.map((option) => {
+                    const selected = attachMode === option.value;
+                    return (
+                      <Pressable
+                        key={option.value}
+                        accessibilityRole="button"
+                        accessibilityLabel={`关联模式 ${option.label}`}
+                        accessibilityState={{ selected }}
+                        onPress={() => setAttachMode(option.value)}
+                        style={[styles.chip, selected ? styles.chipOn : null]}
+                      >
+                        <Text style={selected ? styles.chipOnText : styles.chipText}>{option.label}</Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <Text style={styles.hint}>
+                  {ATTACH_MODE_OPTIONS.find((item) => item.value === attachMode)?.hint ?? ""}
+                </Text>
+
+                {attachMode === "deliver" ? (
+                  <>
+                    <Text style={styles.label}>交付摘要（可选）</Text>
+                    <TextInput
+                      value={attachSummary}
+                      onChangeText={setAttachSummary}
+                      placeholder="简述该会话已完成的产出与检查结果"
+                      placeholderTextColor={theme.colors.foregroundMuted}
+                      multiline
+                      style={[styles.field, styles.multiline]}
+                    />
+                  </>
+                ) : null}
+              </>
+            ) : null}
+          </View>
+
           <Pressable
             accessibilityRole="checkbox"
             accessibilityLabel="创建后立即启动流程"
-            accessibilityState={{ checked: autoStart }}
+            accessibilityState={{ checked: effectiveAutoStart, disabled: attachState.enabled }}
+            disabled={attachState.enabled}
             onPress={() => setAutoStart((value) => !value)}
-            style={styles.checkboxRow}
+            style={[styles.checkboxRow, attachState.enabled ? { opacity: 0.55 } : null]}
           >
-            <View style={[styles.checkbox, autoStart ? styles.checkboxOn : null]}>
-              {autoStart ? <Text style={styles.checkboxMark}>✓</Text> : null}
+            <View style={[styles.checkbox, effectiveAutoStart ? styles.checkboxOn : null]}>
+              {effectiveAutoStart ? <Text style={styles.checkboxMark}>✓</Text> : null}
             </View>
             <Text style={styles.chipText}>创建后立即启动流程</Text>
           </Pressable>
+          {attachState.enabled ? (
+            <Text style={styles.hint}>关联已有会话时将自动立即启动流程。</Text>
+          ) : null}
 
           <Pressable
             accessibilityRole="checkbox"
@@ -379,7 +620,9 @@ export function FolioCreatePanel({
             </View>
             <Text style={[styles.chipText, { flexShrink: 1 }]}>任务完成后自动唤醒当前对话</Text>
           </Pressable>
-          {!wakeEligible ? (
+          {attachState.isSelfAttach ? (
+            <Text style={styles.hint}>当前会话将直接关联到任务阶段，不再注册游离完成唤醒。</Text>
+          ) : !conversationEligible ? (
             <Text style={styles.hint}>当前无可用的游离交互式对话（或为流程阶段会话），不会注册自动唤醒。</Text>
           ) : null}
 

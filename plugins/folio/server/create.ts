@@ -4,6 +4,7 @@ import type {
   FolioCreateTaskResult,
   FolioCreatedTask,
   FolioProject,
+  FolioStageSummary,
   FolioStatus,
   FolioTemplate,
 } from "../shared/contract.js";
@@ -11,6 +12,14 @@ import { defaultProjectForWorkspace } from "../shared/create.js";
 import { composeTaskDescription, sourceFromCreateInput } from "../shared/source.js";
 import { missingTemplateMessage } from "../shared/template-shortcuts.js";
 import { resolveFolioAccess } from "./access.js";
+import {
+  buildAttachSessionPayload,
+  isKnownAttachCode,
+  isUnavailableAttachCode,
+  mapAttachSessionError,
+  MISSING_RUN_MESSAGE,
+  validateAttachPrecheck,
+} from "./attach-session.js";
 import type { FetchLike } from "./probe.js";
 
 const TIMEOUT_META = "读取 Folio 项目超时。";
@@ -180,6 +189,37 @@ function classifyFailure(call: Exclude<CallResult, { kind: "ok" }>, context: "me
   return problem("unexpected", `${context === "meta" ? UNEXPECTED_META : UNEXPECTED_CREATE}${suffix}`);
 }
 
+function parseStageSummaries(value: unknown): FolioStageSummary[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const stages: FolioStageSummary[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry = jsonRecord(value[index]);
+    if (!entry) return undefined;
+    const id = requiredString(entry.id);
+    const name = requiredString(entry.name);
+    const kind = requiredString(entry.kind);
+    if (!id || !name || !kind) return undefined;
+    const position = typeof entry.position === "number" && Number.isFinite(entry.position) ? entry.position : index;
+    const isolateWorkspace = typeof entry.isolateWorkspace === "boolean" ? entry.isolateWorkspace : false;
+    const autoAdvance = typeof entry.autoAdvance === "boolean" ? entry.autoAdvance : false;
+    const stage: FolioStageSummary = { id, position, name, kind, isolateWorkspace, autoAdvance };
+    if (typeof entry.allowAgentDispatch === "boolean") stage.allowAgentDispatch = entry.allowAgentDispatch;
+    stages.push(stage);
+  }
+  stages.sort((left, right) => left.position - right.position);
+  return stages;
+}
+
+export function detectSupportsAttachSession(body: unknown): boolean {
+  const record = jsonRecord(body);
+  const items = record && Array.isArray(record.projects) ? record.projects : null;
+  if (!items) return false;
+  return items.some((item) => {
+    const entry = jsonRecord(item);
+    return Boolean(entry && Array.isArray(entry.defaultTemplateStages));
+  });
+}
+
 export function parseProjects(body: unknown): FolioProject[] | null {
   const record = jsonRecord(body);
   const items = record && Array.isArray(record.projects) ? record.projects : null;
@@ -204,7 +244,10 @@ export function parseProjects(body: unknown): FolioProject[] | null {
     }
     if (seen.has(id)) return null;
     seen.add(id);
-    projects.push({ id, name, summary, isDefault, defaultTemplateId, defaultCwd });
+    const project: FolioProject = { id, name, summary, isDefault, defaultTemplateId, defaultCwd };
+    const defaultTemplateStages = parseStageSummaries(entry.defaultTemplateStages);
+    if (defaultTemplateStages !== undefined) project.defaultTemplateStages = defaultTemplateStages;
+    projects.push(project);
   }
   return projects;
 }
@@ -222,15 +265,36 @@ export function parseTemplates(body: unknown): FolioTemplate[] | null {
     const name = requiredString(entry.name);
     if (!id || !name || seen.has(id)) return null;
     seen.add(id);
-    templates.push({ id, name });
+    const template: FolioTemplate = { id, name };
+    const stages = parseStageSummaries(entry.stages);
+    if (stages !== undefined) template.stages = stages;
+    templates.push(template);
   }
   return templates;
 }
 
+export type ParsedCreatedTask = {
+  task: FolioCreatedTask;
+  started: boolean;
+  startError: string;
+  taskStatus?: string;
+  workflowState?: string;
+  currentStageId?: string;
+  currentStageName?: string;
+  run?: {
+    id: string;
+    taskStageId: string;
+    status: string;
+    paseoAgentId: string;
+  };
+  skippedStageIds?: string[];
+  labelSync?: { synced: true } | { synced: false; error: string };
+};
+
 export function parseCreatedTask(
   body: unknown,
   fallback: { title: string; projectId: string; projectName: string },
-): { task: FolioCreatedTask; started: boolean; startError: string } | null {
+): ParsedCreatedTask | null {
   const record = jsonRecord(body);
   const task = record ? jsonRecord(record.task) : null;
   if (!record || !task) return null;
@@ -243,7 +307,7 @@ export function parseCreatedTask(
   if (!id || typeof started !== "boolean" || startError === null || title === null || projectId === null || projectName === null) {
     return null;
   }
-  return {
+  const parsed: ParsedCreatedTask = {
     task: {
       id,
       title: title || fallback.title,
@@ -253,6 +317,43 @@ export function parseCreatedTask(
     started,
     startError,
   };
+  const taskStatus = typeof task.status === "string" ? task.status.trim() : "";
+  if (taskStatus) parsed.taskStatus = taskStatus;
+  const workflowState = typeof task.workflowState === "string" ? task.workflowState.trim() : "";
+  if (workflowState) parsed.workflowState = workflowState;
+  const currentStageId = typeof task.currentStageId === "string" ? task.currentStageId.trim() : "";
+  if (currentStageId) parsed.currentStageId = currentStageId;
+  const currentStageName = typeof task.currentStageName === "string" ? task.currentStageName.trim() : "";
+  if (currentStageName) parsed.currentStageName = currentStageName;
+
+  const runRecord = jsonRecord(record.run);
+  if (runRecord) {
+    const runId = typeof runRecord.id === "string" ? runRecord.id.trim() : "";
+    if (runId) {
+      parsed.run = {
+        id: runId,
+        taskStageId: typeof runRecord.taskStageId === "string" ? runRecord.taskStageId.trim() : "",
+        status: typeof runRecord.status === "string" ? runRecord.status.trim() : "",
+        paseoAgentId: typeof runRecord.paseoAgentId === "string" ? runRecord.paseoAgentId.trim() : "",
+      };
+    }
+  }
+
+  if (Array.isArray(record.skippedStageIds)) {
+    parsed.skippedStageIds = record.skippedStageIds.filter((item): item is string => typeof item === "string");
+  }
+
+  const labelSyncRecord = jsonRecord(record.labelSync);
+  if (labelSyncRecord && typeof labelSyncRecord.synced === "boolean") {
+    if (labelSyncRecord.synced) {
+      parsed.labelSync = { synced: true };
+    } else {
+      const error = typeof labelSyncRecord.error === "string" ? labelSyncRecord.error.trim() : "标签同步失败";
+      parsed.labelSync = { synced: false, error: error || "标签同步失败" };
+    }
+  }
+
+  return parsed;
 }
 
 async function fetchMetaFromSite(input: {
@@ -261,7 +362,10 @@ async function fetchMetaFromSite(input: {
   fetchImpl: FetchLike;
   timeoutMs: number;
   signal?: AbortSignal;
-}): Promise<{ state: "ready"; projects: FolioProject[]; templates: FolioTemplate[] } | Exclude<FolioCreateMetaResult, { state: "ready" }>> {
+}): Promise<
+  | { state: "ready"; projects: FolioProject[]; templates: FolioTemplate[]; supportsAttachSession: boolean }
+  | Exclude<FolioCreateMetaResult, { state: "ready" }>
+> {
   const timing = requestSignal({ timeoutMs: input.timeoutMs, external: input.signal });
   try {
     const common = {
@@ -275,7 +379,7 @@ async function fetchMetaFromSite(input: {
     };
     const [projectsCall, templatesCall] = await Promise.all([
       callJson({ ...common, url: `${input.healthUrl}/api/agent/v1/projects` }),
-      callJson({ ...common, url: `${input.healthUrl}/api/agent/v1/templates` }),
+      callJson({ ...common, url: `${input.healthUrl}/api/agent/v1/templates?includePrompts=false` }),
     ]);
     const calls = [projectsCall, templatesCall];
     const failures = calls.filter((call): call is Exclude<CallResult, { kind: "ok" }> => call.kind !== "ok");
@@ -287,7 +391,8 @@ async function fetchMetaFromSite(input: {
     const projects = parseProjects(projectsCall.body);
     const templates = parseTemplates(templatesCall.body);
     if (!projects || !templates) return problem("unexpected", UNEXPECTED_META);
-    return { state: "ready", projects, templates };
+    const supportsAttachSession = detectSupportsAttachSession(projectsCall.body);
+    return { state: "ready", projects, templates, supportsAttachSession };
   } finally {
     timing.cleanup();
   }
@@ -325,6 +430,20 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
   if (!title) return failUnavailable(input, problem("invalid_input", "标题不能为空。"));
   if (title.length > 160) return failUnavailable(input, problem("invalid_input", "标题不能超过 160 字。"));
   const autoStart = input.input.autoStart ?? true;
+  const attachSession = input.input.attachSession;
+  let attachBuilt: Extract<ReturnType<typeof buildAttachSessionPayload>, { ok: true }> | null = null;
+  if (attachSession) {
+    if (!autoStart) {
+      return failUnavailable(input, problem("invalid_input", "关联已有会话到指定阶段时必须立即启动流程，不能选择仅记待办。"));
+    }
+    if (input.input.templateId !== undefined && input.input.templateId.trim() === "") {
+      return failUnavailable(input, problem("invalid_input", "关联已有会话到指定阶段需要选择包含 Agent 阶段的流程模板，不能选择无模板。"));
+    }
+    const built = buildAttachSessionPayload(input.input);
+    if (!built.ok) return failUnavailable(input, problem("invalid_input", built.message));
+    attachBuilt = built;
+  }
+
   const access = await resolveFolioAccess(input);
   if (!access.ok) return { site: access.site, result: access.problem };
   if (access.site.state !== "online") return { site: access.site, result: problem("unavailable", access.site.message) };
@@ -335,7 +454,9 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
   let projectName = "";
   const requestedTemplateId = input.input.templateId?.trim() ?? "";
   const shouldCheckTemplate = Boolean(input.input.verifyTemplateExists && requestedTemplateId);
-  if (!projectId || shouldCheckTemplate) {
+  let targetStage: FolioStageSummary | null = null;
+
+  if (!projectId || shouldCheckTemplate || attachBuilt) {
     const meta = await fetchMetaFromSite({
       healthUrl: access.site.healthUrl,
       token: access.token,
@@ -360,6 +481,20 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
     } else {
       projectName = meta.projects.find((project) => project.id === projectId)?.name ?? "";
     }
+    if (attachBuilt && attachSession) {
+      const precheck = validateAttachPrecheck({
+        meta,
+        projectId,
+        templateId: input.input.templateId,
+        autoStart,
+        shortcutLabel: input.input.shortcutLabel,
+        attach: attachSession,
+      });
+      if (!precheck.ok) {
+        return { site: access.site, result: problem("invalid_input", precheck.message) };
+      }
+      targetStage = precheck.targetStage;
+    }
   }
 
   const body: Record<string, unknown> = { projectId, title, autoStart };
@@ -372,6 +507,7 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
   if (nextAction) body.nextAction = nextAction;
   if (priority) body.priority = priority;
   if (input.input.templateId !== undefined) body.templateId = input.input.templateId.trim();
+  if (attachBuilt) body.attachSession = attachBuilt.payload;
 
   const timing = requestSignal({ timeoutMs, external: input.signal });
   try {
@@ -387,6 +523,21 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
       canceled: timing.canceled,
     });
     if (call.kind !== "ok") {
+      if (attachBuilt && call.kind === "status" && call.status >= 400 && call.status < 600 && call.status !== 401 && call.status !== 403) {
+        if (call.status >= 500 || call.status === 429 || isUnavailableAttachCode(call.code)) {
+          if (isKnownAttachCode(call.code) || call.message) {
+            return {
+              site: access.site,
+              result: problem("unavailable", mapAttachSessionError(call.code, call.message, call.status)),
+            };
+          }
+        } else {
+          return {
+            site: access.site,
+            result: problem("invalid_input", mapAttachSessionError(call.code, call.message, call.status)),
+          };
+        }
+      }
       const failure = classifyFailure(call, "create") as Exclude<FolioCreateTaskResult, { state: "created" }>;
       if (
         failure.state === "invalid_input" &&
@@ -403,16 +554,38 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
     }
     const parsed = parseCreatedTask(call.body, { title, projectId, projectName });
     if (!parsed) return { site: access.site, result: problem("unexpected", UNEXPECTED_CREATE) };
+    if (attachBuilt && !parsed.run) {
+      return {
+        site: access.site,
+        result: problem("unexpected", `任务 ${parsed.task.id} 已创建，但${MISSING_RUN_MESSAGE}`),
+      };
+    }
+    const result: Extract<FolioCreateTaskResult, { state: "created" }> = {
+      state: "created",
+      task: parsed.task,
+      started: parsed.started,
+      startError: parsed.startError,
+      autoStart,
+      timelineWarning: "",
+    };
+    if (attachBuilt) {
+      const stageId = targetStage?.id ?? attachSession?.templateStageId?.trim();
+      if (stageId) result.attachedStageId = stageId;
+      if (targetStage?.name) result.attachedStageName = targetStage.name;
+      result.attachMode = attachBuilt.mode;
+      result.attachedAgentId = parsed.run?.paseoAgentId || attachBuilt.effectiveAgentId;
+      if (parsed.skippedStageIds !== undefined) result.skippedStageCount = parsed.skippedStageIds.length;
+      if (parsed.workflowState) result.workflowState = parsed.workflowState;
+      const currentStageName =
+        parsed.currentStageName || (attachBuilt.mode === "adopt" ? targetStage?.name ?? "" : "");
+      if (currentStageName) result.currentStageName = currentStageName;
+      if (parsed.labelSync && !parsed.labelSync.synced) {
+        result.labelSyncWarning = parsed.labelSync.error;
+      }
+    }
     return {
       site: access.site,
-      result: {
-        state: "created",
-        task: parsed.task,
-        started: parsed.started,
-        startError: parsed.startError,
-        autoStart,
-        timelineWarning: "",
-      },
+      result,
     };
   } finally {
     timing.cleanup();

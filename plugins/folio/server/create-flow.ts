@@ -1,4 +1,5 @@
 import type { FolioCreateTaskInput, FolioCreateTaskResult, FolioStatus } from "../shared/contract.js";
+import { isSelfAttach, SELF_ATTACH_WAKE_NOTE } from "./attach-session.js";
 import type { PaseoWakeApiLike, WakeService } from "./wake-service.js";
 
 export type CreateTaskWithWakeDeps = {
@@ -32,7 +33,9 @@ export async function createTaskWithWake(
 
   let wakeRegistered = false;
   let wakeNote = "";
-  if (!wakeOnComplete) {
+  if (isSelfAttach(input)) {
+    wakeNote = SELF_ATTACH_WAKE_NOTE;
+  } else if (!wakeOnComplete) {
     wakeNote = "未开启完成后自动唤醒。";
   } else if (!sourceAgentId) {
     wakeNote = "当前无关联对话，未开启完成后自动唤醒。";

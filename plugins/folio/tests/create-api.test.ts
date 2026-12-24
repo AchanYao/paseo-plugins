@@ -60,13 +60,14 @@ describe("loadFolioCreateMeta", () => {
       });
       if (url.endsWith("/health")) return health();
       if (url.endsWith("/api/agent/v1/projects")) return json(200, { projects: PROJECTS });
-      if (url.endsWith("/api/agent/v1/templates")) return json(200, { templates: TEMPLATES });
+      if (url.endsWith("/api/agent/v1/templates?includePrompts=false")) return json(200, { templates: TEMPLATES });
       return json(404, { error: { code: "not_found", message: "missing" } });
     };
     const loaded = await loadFolioCreateMeta(input(handler));
     expect(loaded.site).toMatchObject({ state: "online", url: "https://folio.example" });
     expect(loaded.meta).toEqual({
       state: "ready",
+      supportsAttachSession: false,
       projects: [
         {
           id: "prj_main",
@@ -305,7 +306,7 @@ describe("createFolioTask", () => {
     const handler: FetchLike = async (url, init) => {
       if (url.endsWith("/health")) return health();
       if (url.endsWith("/api/agent/v1/projects")) return json(200, { projects: PROJECTS });
-      if (url.endsWith("/api/agent/v1/templates")) return json(200, { templates: TEMPLATES });
+      if (url.endsWith("/api/agent/v1/templates?includePrompts=false")) return json(200, { templates: TEMPLATES });
       if (url.endsWith("/api/agent/v1/tasks") && init.method === "POST") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         posted.push(body);
@@ -339,7 +340,7 @@ describe("createFolioTask", () => {
       ...input(async (url) => {
         if (url.endsWith("/health")) return health();
         if (url.endsWith("/projects")) return json(200, { projects: [] });
-        if (url.endsWith("/templates")) return json(200, { templates: [] });
+        if (url.includes("/templates")) return json(200, { templates: [] });
         throw new Error("unexpected task post");
       }),
       input: taskInput({ workspacePath: "/work/main" }),

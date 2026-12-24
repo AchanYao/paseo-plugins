@@ -1,4 +1,4 @@
-import type { FolioCreatedTask, FolioProject, FolioTaskCard } from "./contract.js";
+import type { FolioAttachMode, FolioCreatedTask, FolioProject, FolioTaskCard } from "./contract.js";
 
 export type StartOutcome = {
   label: "已启动" | "未启动";
@@ -62,6 +62,79 @@ export function wakeOutcome(input: { wakeEnabled?: boolean; wakeNote?: string })
   return { label: "未开启", detail: note || "未开启完成后自动唤醒。", tone: "muted" };
 }
 
+export function attachModeLabel(mode: FolioAttachMode): string {
+  return mode === "deliver" ? "已交付推进" : "接管继续";
+}
+
+const WORKFLOW_STATE_LABELS: Readonly<Record<string, string>> = {
+  idle: "未开始",
+  running: "进行中",
+  starting: "启动中",
+  waiting_human: "等待人工",
+  waiting_timer: "等待计时",
+  waiting_slot: "等待并发槽位",
+  waiting_dependencies: "等待依赖",
+  awaiting_delivery: "等待交付",
+  awaiting_review: "等待审查",
+  needs_check: "待核查",
+  completed: "已完成",
+  closed: "已关闭",
+  failed: "已失败",
+  blocked: "已阻塞",
+};
+
+export function workflowStateLabel(state: string): string {
+  const key = state.trim().toLowerCase();
+  if (!key) return "";
+  return WORKFLOW_STATE_LABELS[key] ?? state.trim();
+}
+
+export type AttachFieldsInput = {
+  attachedStageId?: string;
+  attachedStageName?: string;
+  attachMode?: FolioAttachMode;
+  attachedAgentId?: string;
+  skippedStageCount?: number;
+  workflowState?: string;
+  currentStageName?: string;
+  labelSyncWarning?: string;
+};
+
+export function pickAttachFields(input: AttachFieldsInput): AttachFieldsInput {
+  const out: AttachFieldsInput = {};
+  if (input.attachedStageId !== undefined) out.attachedStageId = input.attachedStageId;
+  if (input.attachedStageName !== undefined) out.attachedStageName = input.attachedStageName;
+  if (input.attachMode !== undefined) out.attachMode = input.attachMode;
+  if (input.attachedAgentId !== undefined) out.attachedAgentId = input.attachedAgentId;
+  if (input.skippedStageCount !== undefined) out.skippedStageCount = input.skippedStageCount;
+  if (input.workflowState !== undefined) out.workflowState = input.workflowState;
+  if (input.currentStageName !== undefined) out.currentStageName = input.currentStageName;
+  if (input.labelSyncWarning !== undefined) out.labelSyncWarning = input.labelSyncWarning;
+  return out;
+}
+
+export function attachOutcome(input: AttachFieldsInput): {
+  modeLabel: string;
+  stageText: string;
+  skippedText: string;
+  workflowText: string;
+  warningText: string;
+} | null {
+  const hasAttach = Boolean(
+    input.attachMode || input.attachedStageName || input.attachedStageId || input.attachedAgentId,
+  );
+  if (!hasAttach) return null;
+  const modeLabel = input.attachMode ? attachModeLabel(input.attachMode) : "";
+  const stageText = input.attachedStageName || input.attachedStageId || "";
+  const skipped = input.skippedStageCount ?? 0;
+  const skippedText = skipped > 0 ? `已跳过前 ${skipped} 个阶段` : "";
+  const wfLabel = input.workflowState ? workflowStateLabel(input.workflowState) : "";
+  const workflowParts = [wfLabel, input.currentStageName?.trim() || ""].filter(Boolean);
+  const workflowText = workflowParts.join(" · ");
+  const warningText = (input.labelSyncWarning ?? "").trim();
+  return { modeLabel, stageText, skippedText, workflowText, warningText };
+}
+
 export function taskCardData(input: {
   task: FolioCreatedTask;
   started: boolean;
@@ -70,7 +143,7 @@ export function taskCardData(input: {
   folioUrl: string;
   wakeEnabled?: boolean;
   wakeNote?: string;
-}): FolioTaskCard {
+} & AttachFieldsInput): FolioTaskCard {
   const card: FolioTaskCard = {
     taskId: input.task.id,
     title: input.task.title,
@@ -82,5 +155,6 @@ export function taskCardData(input: {
   };
   if (input.wakeEnabled !== undefined) card.wakeEnabled = input.wakeEnabled;
   if (input.wakeNote !== undefined) card.wakeNote = input.wakeNote;
+  Object.assign(card, pickAttachFields(input));
   return card;
 }
