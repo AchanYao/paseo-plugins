@@ -5,6 +5,8 @@ import { folioMessages } from "./client/i18n.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
 import { FolioSettingsScreen } from "./client/settings.js";
 import { FolioTaskCardTimeline } from "./client/task-card.js";
+import { FolioToolCardTimeline } from "./client/timeline-tool-card.js";
+import { transformFolioToolCall } from "./client/timeline-transform.js";
 import { FolioTaskAgentsPill } from "./client/task-agents-pill.js";
 import { createSlashCommandSync } from "./client/template-shortcuts-logic.js";
 import { createFolioWorkspaceStageBadge } from "./client/workspace-stage-badge.js";
@@ -21,6 +23,12 @@ import {
   folioTemplateShortcutsSub,
   folioWakeAttachRpc,
 } from "./shared/contract.js";
+import {
+  FOLIO_TOOL_CARD_KIND,
+  FOLIO_TOOL_CARD_TRANSFORMER_ID,
+  FOLIO_TOOL_CARD_VERSION,
+  folioToolCardDataSchema,
+} from "./shared/timeline-cards.js";
 import { folioWorkspaceStatesSub } from "./shared/workspace-states.js";
 
 export default function contribute(client: PluginClientContext) {
@@ -89,6 +97,21 @@ export default function contribute(client: PluginClientContext) {
     schema: folioTaskCardSchema,
     Component: FolioTaskCardTimeline,
   });
+  const stopToolCardRenderer = client.addTimelineRenderer({
+    kind: FOLIO_TOOL_CARD_KIND,
+    version: FOLIO_TOOL_CARD_VERSION,
+    schema: folioToolCardDataSchema,
+    Component: FolioToolCardTimeline,
+  });
+  const maybeAddTimelineTransformer = (client as Partial<PluginClientContext>).addTimelineTransformer;
+  const stopToolCardTransformer =
+    typeof maybeAddTimelineTransformer === "function"
+      ? maybeAddTimelineTransformer.call(client, {
+          id: FOLIO_TOOL_CARD_TRANSFORMER_ID,
+          query: { itemType: "tool_call" },
+          transform: transformFolioToolCall,
+        })
+      : () => {};
   const slashSync = createSlashCommandSync({
     addSlashCommand: (command) => client.addSlashCommand(command),
   });
@@ -164,5 +187,7 @@ export default function contribute(client: PluginClientContext) {
     stopShortcutsSub();
     slashSync.dispose();
     stopPill();
+    stopToolCardTransformer();
+    stopToolCardRenderer();
   };
 }
