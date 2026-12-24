@@ -211,6 +211,8 @@ export const folioCreateTaskInputSchema = z.object({
   workspaceId: z.string().optional(),
   workspaceName: z.string().optional(),
   workspaceBranch: z.string().optional(),
+  selectionRole: z.enum(["user", "assistant"]).optional(),
+  selectionMessageId: z.string().optional(),
 });
 export type FolioCreateTaskInput = z.infer<typeof folioCreateTaskInputSchema>;
 
@@ -259,6 +261,7 @@ export const folioTemplateShortcutsSub = defineSubscription({
 export const folioCreatePanelParamsSchema = z.object({
   templateId: z.string().optional(),
   projectId: z.string().optional(),
+  draftId: z.string().optional(),
 });
 export type FolioCreatePanelParams = z.infer<typeof folioCreatePanelParamsSchema>;
 

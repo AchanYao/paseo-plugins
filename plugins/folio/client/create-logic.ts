@@ -9,6 +9,8 @@ export type FolioTaskSourceFields = {
   workspaceId?: string;
   workspaceName?: string;
   workspaceBranch?: string;
+  selectionRole?: "user" | "assistant";
+  selectionMessageId?: string;
 };
 
 type AgentLike = { id: string; hostId?: string; title?: string | null };

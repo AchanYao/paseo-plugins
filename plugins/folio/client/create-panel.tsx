@@ -28,6 +28,12 @@ import {
   validateAttachDraft,
 } from "./attach-logic.js";
 import {
+  formatSelectionSourceBanner,
+  selectionDraftStore,
+  selectionSourceFields,
+  type FolioSelectionSource,
+} from "./chat-selection.js";
+import {
   findConversationAgentId,
   isAgentEligibleForWake,
   panelSourceFields,
@@ -36,6 +42,10 @@ import {
   resolvePanelWakeOnComplete,
   validateCreateDraft,
 } from "./create-logic.js";
+import {
+  resolveEffectiveConversation,
+  resolveSelectionDraftTransition,
+} from "./create-panel-state.js";
 import { FolioTaskCardView } from "./task-card.js";
 
 function AttachCandidateChip({
@@ -96,8 +106,8 @@ export function FolioCreatePanel({
     where: (agent) => agent.workspaceId === workspaceId && !agent.background && !hasFolioStageLabel(agent.labels),
     orderBy: ["updatedAt", "desc"] as const,
   });
-  const conversationAgentId = layoutAgentId ?? agentRefs[0]?.id ?? null;
-  const conversationAgent = useAgent(conversationAgentId ?? "");
+  const workspaceConversationAgentId = layoutAgentId ?? agentRefs[0]?.id ?? null;
+  const workspaceConversationAgent = useAgent(workspaceConversationAgentId ?? "");
 
   const metaQuery = useQuery({
     queryKey: ["folio", "create-meta"],
@@ -110,13 +120,23 @@ export function FolioCreatePanel({
   const [templateChoice, setTemplateChoice] = useState<string | null>(
     params?.templateId !== undefined ? params.templateId : null,
   );
-  if (revision !== seenRevision) {
-    setSeenRevision(revision);
-    setProjectId(params?.projectId ?? "");
-    setTemplateChoice(params?.templateId !== undefined ? params.templateId : null);
-  }
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(
+    () => resolveSelectionDraftTransition({ params, store: selectionDraftStore }).mode === "apply-draft"
+      ? (params?.draftId ?? null)
+      : null,
+  );
+  const [lockedSelection, setLockedSelection] = useState<FolioSelectionSource | null>(() => {
+    const initial = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
+    return initial.mode === "apply-draft" ? initial.draft.source : null;
+  });
+  const [title, setTitle] = useState(() => {
+    const initial = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
+    return initial.mode === "apply-draft" ? initial.draft.title : "";
+  });
+  const [description, setDescription] = useState(() => {
+    const initial = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
+    return initial.mode === "apply-draft" ? initial.draft.description : "";
+  });
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [priority, setPriority] = useState("");
   const [autoStart, setAutoStart] = useState(true);
@@ -128,6 +148,40 @@ export function FolioCreatePanel({
   const [attachMode, setAttachMode] = useState<FolioAttachMode>("deliver");
   const [attachSummary, setAttachSummary] = useState("");
   const [saving, setSaving] = useState(false);
+  const [submitError, setSubmitError] = useState("");
+  const [created, setCreated] = useState<FolioTaskCard | null>(null);
+  const [timelineWarning, setTimelineWarning] = useState("");
+
+  if (revision !== seenRevision) {
+    const transition = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
+    setSeenRevision(revision);
+    setProjectId(transition.projectId);
+    setTemplateChoice(transition.templateChoice);
+    if (transition.mode === "apply-draft") {
+      setActiveDraftId(transition.draft.draftId);
+      setLockedSelection(transition.draft.source);
+      setTitle(transition.draft.title);
+      setDescription(transition.draft.description);
+      setCreated(null);
+      setSubmitError("");
+      setTimelineWarning("");
+      setWakeChoice(null);
+      setAttachAgentIdDraft("");
+    } else {
+      setActiveDraftId(null);
+      setLockedSelection(null);
+    }
+  }
+
+  const lockedAgent = useAgent(lockedSelection?.agentId ?? "");
+  const effectiveConversation = resolveEffectiveConversation({
+    lockedSelection,
+    lockedAgent,
+    workspaceConversationAgentId,
+    workspaceConversationAgent,
+  });
+  const conversationAgentId = effectiveConversation.agentId;
+  const conversationAgent = effectiveConversation.agentForEligibility;
 
   const lastConversationIdRef = useRef<string | null>(conversationAgentId);
   useEffect(() => {
@@ -137,9 +191,16 @@ export function FolioCreatePanel({
       setAttachAgentIdDraft("");
     }
   }, [conversationAgentId]);
-  const [submitError, setSubmitError] = useState("");
-  const [created, setCreated] = useState<FolioTaskCard | null>(null);
-  const [timelineWarning, setTimelineWarning] = useState("");
+
+  const clearLockedSelection = () => {
+    if (activeDraftId) {
+      selectionDraftStore.consume(activeDraftId);
+    }
+    setActiveDraftId(null);
+    setLockedSelection(null);
+    setWakeChoice(null);
+    setAttachAgentIdDraft("");
+  };
 
   const styles = useMemo(
     () => ({
@@ -199,6 +260,35 @@ export function FolioCreatePanel({
         backgroundColor: theme.colors.surface1,
         borderWidth: 1,
         borderColor: theme.colors.border,
+      },
+      selectionBanner: {
+        flexDirection: layout.compact ? ("column" as const) : ("row" as const),
+        alignItems: layout.compact ? ("flex-start" as const) : ("center" as const),
+        justifyContent: "space-between" as const,
+        gap: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface1,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+      },
+      selectionBannerBody: { flex: 1, minWidth: 0, gap: 2 },
+      selectionBannerTitle: {
+        color: theme.colors.foreground,
+        fontSize: theme.fontSize?.sm ?? 12,
+        fontWeight: "600" as const,
+      },
+      selectionClearButton: {
+        paddingVertical: 5,
+        paddingHorizontal: 10,
+        borderRadius: 6,
+        backgroundColor: theme.colors.surface2,
+      },
+      selectionClearText: {
+        color: theme.colors.foreground,
+        fontSize: theme.fontSize?.sm ?? 12,
+        fontWeight: "600" as const,
       },
     }),
     [theme, layout.compact],
@@ -296,17 +386,24 @@ export function FolioCreatePanel({
               }),
             }
           : {}),
-        ...panelSourceFields({
-          host,
-          workspace,
-          conversationAgentId,
-          agentTitle: conversationAgent?.title,
-        }),
+        ...(lockedSelection
+          ? selectionSourceFields(lockedSelection, workspace)
+          : panelSourceFields({
+              host,
+              workspace,
+              conversationAgentId,
+              agentTitle: effectiveConversation.agentTitle,
+            })),
       });
       if (response.result.state !== "created") {
         setSubmitError(response.result.message);
         return;
       }
+      if (activeDraftId) {
+        selectionDraftStore.consume(activeDraftId);
+      }
+      setActiveDraftId(null);
+      setLockedSelection(null);
       setCreated(
         taskCardData({
           task: response.result.task,
@@ -341,6 +438,25 @@ export function FolioCreatePanel({
       <Text style={styles.hint}>
         提交后会在当前工作区的 Folio 看板刷新，并在相邻对话时间线写入结果卡片（如果当前工作区有打开的对话）。
       </Text>
+
+      {lockedSelection ? (
+        <View style={styles.selectionBanner}>
+          <View style={styles.selectionBannerBody}>
+            <Text style={styles.selectionBannerTitle}>已锁定划词来源</Text>
+            <Text numberOfLines={2} style={styles.hint}>
+              {formatSelectionSourceBanner(lockedSelection)}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="清除划词来源"
+            onPress={clearLockedSelection}
+            style={styles.selectionClearButton}
+          >
+            <Text style={styles.selectionClearText}>清除划词来源</Text>
+          </Pressable>
+        </View>
+      ) : null}
 
       {metaQuery.isLoading ? <Text style={styles.hint}>正在读取 Folio 项目与模板…</Text> : null}
       {metaQuery.isError ? (
@@ -627,7 +743,11 @@ export function FolioCreatePanel({
           {attachState.isSelfAttach ? (
             <Text style={styles.hint}>当前会话将直接关联到任务阶段，不再注册游离完成唤醒。</Text>
           ) : !conversationEligible ? (
-            <Text style={styles.hint}>当前无可用的游离交互式对话（或为流程阶段会话），不会注册自动唤醒。</Text>
+            <Text style={styles.hint}>
+              {effectiveConversation.isLocked
+                ? "锁定的划词来源会话不可用或为流程阶段会话，不会注册自动唤醒。"
+                : "当前无可用的游离交互式对话（或为流程阶段会话），不会注册自动唤醒。"}
+            </Text>
           ) : null}
 
           <Pressable

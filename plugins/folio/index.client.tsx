@@ -1,5 +1,10 @@
 import { type PluginClientContext, openExternalUrl } from "@getpaseo/plugin/client";
 import { FolioCreatePanel } from "./client/create-panel.js";
+import {
+  registerFolioChatSelectionAction,
+  selectionDraftStore,
+  type FolioChatSelectionActionClient,
+} from "./client/chat-selection.js";
 import { parseSlashArgs, slashSourceFields } from "./client/create-logic.js";
 import { folioMessages } from "./client/i18n.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
@@ -179,7 +184,14 @@ export default function contribute(client: PluginClientContext) {
         )
       : () => {};
 
+  const stopChatSelectionAction = registerFolioChatSelectionAction(
+    client as FolioChatSelectionActionClient,
+    selectionDraftStore,
+  );
+
   return () => {
+    stopChatSelectionAction();
+    selectionDraftStore.clear();
     stopWorkspaceStatesSub();
     stopBadge();
     headerButtonSync?.dispose();
