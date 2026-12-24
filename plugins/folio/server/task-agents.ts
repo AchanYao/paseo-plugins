@@ -1,4 +1,10 @@
 import { FOLIO_SOURCE_HEADER } from "../shared/source.js";
+import type {
+  FolioAcceptanceAction,
+  FolioReviewBriefAttachment,
+  FolioReviewBriefDetail,
+  FolioReviewBriefSummary,
+} from "../shared/review-brief.js";
 import {
   FOLIO_TASK_ID_LABEL,
   type FolioTaskAgentCounts,
@@ -8,6 +14,12 @@ import {
 import { resolveFolioAccess } from "./access.js";
 import { readHostIdentity } from "./host.js";
 import type { FetchLike } from "./probe.js";
+import {
+  parseAcceptanceAction,
+  parseReviewBriefAttachments,
+  parseReviewBriefDetail,
+  parseReviewBriefSummary,
+} from "./review-briefs.js";
 
 const MAX_LOCAL_PAGES = 10;
 const LOCAL_PAGE_SIZE = 100;
@@ -70,6 +82,7 @@ export type ParsedFolioTaskSummary = {
   workflowState: string;
   priority: string;
   currentStageId: string;
+  currentRunId?: string | null;
   nextAction: string;
   description: string;
   updatedAt: string;
@@ -84,6 +97,12 @@ export type ParsedFolioTaskDetail = {
   stages: ParsedFolioStage[];
   runs: ParsedFolioRun[];
   allRuns?: ParsedFolioRun[];
+  acceptanceAction?: FolioAcceptanceAction | null;
+  stageStopReason?: string | null;
+  paseoPermissionPending?: boolean;
+  activeBrief?: FolioReviewBriefDetail | null;
+  briefs?: FolioReviewBriefSummary[];
+  attachments?: FolioReviewBriefAttachment[];
 };
 
 export type PaseoAgentsListLike = {
@@ -212,6 +231,22 @@ export function parseFolioTaskDetail(
     if (paseoAgentId) runs.push(parsedRun);
   }
 
+  const currentRunId = typeof task.currentRunId === "string" ? task.currentRunId.trim() || null : null;
+  const acceptanceAction = parseAcceptanceAction(root.acceptanceAction);
+  const stageStopReason =
+    typeof root.stageStopReason === "string" ? root.stageStopReason.trim() || null : null;
+  const paseoPermissionPending =
+    typeof root.paseoPermissionPending === "boolean" ? root.paseoPermissionPending : undefined;
+  const activeBrief = root.activeBrief ? parseReviewBriefDetail(root.activeBrief) : null;
+  const briefs = Array.isArray(root.briefs)
+    ? root.briefs
+        .map((item) => parseReviewBriefSummary(item))
+        .filter((item): item is FolioReviewBriefSummary => item !== null)
+    : undefined;
+  const attachments = Array.isArray(root.attachments)
+    ? parseReviewBriefAttachments(root.attachments)
+    : undefined;
+
   return {
     ok: true,
     detail: {
@@ -225,6 +260,7 @@ export function parseFolioTaskDetail(
         workflowState: asTrimmedString(task.workflowState),
         priority: asTrimmedString(task.priority),
         currentStageId: asTrimmedString(task.currentStageId),
+        ...(currentRunId !== null ? { currentRunId } : {}),
         nextAction: asTrimmedString(task.nextAction),
         description: asTrimmedString(task.description),
         updatedAt: asTrimmedString(task.updatedAt),
@@ -233,6 +269,12 @@ export function parseFolioTaskDetail(
       stages: [...activeStages, ...archivedStages],
       runs,
       allRuns,
+      ...(root.acceptanceAction !== undefined ? { acceptanceAction } : {}),
+      ...(root.stageStopReason !== undefined ? { stageStopReason } : {}),
+      ...(paseoPermissionPending !== undefined ? { paseoPermissionPending } : {}),
+      ...(root.activeBrief !== undefined ? { activeBrief } : {}),
+      ...(briefs !== undefined ? { briefs } : {}),
+      ...(attachments !== undefined ? { attachments } : {}),
     },
   };
 }

@@ -9,6 +9,7 @@ import type {
 import { buildPaseoAgentInternalUrl } from "./task-agents-logic.js";
 import {
   type TaskView,
+  attentionReasonTone,
   attentionText,
   compareTasks,
   statusText,
@@ -152,14 +153,7 @@ export function emptyFilteredMessage(input: {
 
 export function taskDotTone(task: FolioBoardTask): RailDotTone {
   if (task.attention) {
-    if (
-      task.attention.reason === "workflow_failed" ||
-      task.attention.reason === "permission" ||
-      task.attention.reason === "blocked"
-    ) {
-      return "danger";
-    }
-    return "warning";
+    return attentionReasonTone(task.attention.reason);
   }
   if (task.status === "blocked" || task.workflowState === "failed") return "danger";
   if (task.status === "awaiting_review" || task.workflowState === "waiting_human") return "warning";
@@ -176,14 +170,13 @@ export function taskMetaSummary(task: FolioBoardTask): {
 } {
   const project = taskProjectLabel(task);
   if (task.attention) {
-    const reasonLabel = attentionText(task.attention);
+    const brief = task.attention.briefSummary;
+    const reasonLabel =
+      task.attention.reason === "awaiting_review" && brief && brief.status === "pending_review"
+        ? `待审简报 v${brief.latestRev}`
+        : attentionText(task.attention);
     const stageName = task.attention.stageName || task.currentStageName || "";
-    const highlightTone: RailDotTone =
-      task.attention.reason === "workflow_failed" ||
-      task.attention.reason === "permission" ||
-      task.attention.reason === "blocked"
-        ? "danger"
-        : "warning";
+    const highlightTone: RailDotTone = attentionReasonTone(task.attention.reason);
     return {
       project,
       highlight: reasonLabel,
@@ -301,11 +294,7 @@ export function stageTone(
 ): StageVisualTone {
   if (stage.archived) return "archived";
   if (stage.isCurrent && taskAttention) {
-    if (
-      taskAttention.reason === "workflow_failed" ||
-      taskAttention.reason === "permission" ||
-      taskAttention.reason === "blocked"
-    ) {
+    if (attentionReasonTone(taskAttention.reason) === "danger") {
       return "failed";
     }
     return "attention";
@@ -562,13 +551,33 @@ export function resolveSelectedTaskId(input: {
   tasks: readonly FolioBoardTask[];
   selectedTaskId: string;
   compact: boolean;
+  lockSelectedTaskId?: boolean;
 }): string {
+  if (input.lockSelectedTaskId && input.selectedTaskId) {
+    return input.selectedTaskId;
+  }
   if (input.tasks.length === 0) return "";
   if (input.selectedTaskId && input.tasks.some((task) => task.id === input.selectedTaskId)) {
     return input.selectedTaskId;
   }
   if (input.compact) return "";
   return input.tasks[0]!.id;
+}
+
+export function wouldFilterHideSelectedTask(input: {
+  allItems: readonly FolioBoardTask[];
+  currentTaskId: string;
+  nextView: TaskView;
+  nextProjectKey: string;
+  nextQuery: string;
+}): boolean {
+  if (!input.currentTaskId) return false;
+  const nextList = filterBoardTasks(input.allItems, {
+    view: input.nextView,
+    projectKey: input.nextProjectKey,
+    query: input.nextQuery,
+  });
+  return !nextList.some((task) => task.id === input.currentTaskId);
 }
 
 export function resolveInlineSiteFormOpen(input: {

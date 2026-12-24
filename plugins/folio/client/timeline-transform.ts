@@ -529,6 +529,7 @@ function buildActionCardResult(input: {
   let briefKind = "";
   let briefApprovalEffect = "";
   let briefBottomLine = "";
+  let briefRev: number | null = null;
   let briefSections: FolioBriefSection[] = [];
   let briefDecisions: FolioBriefDecision[] = [];
   let evidenceKind = "";
@@ -565,6 +566,27 @@ function buildActionCardResult(input: {
       asString(src.bottomLine) || asString(briefOut?.bottomLine) || regexExtractJsonString(rawInputStr, "bottomLine"),
       1000,
     );
+    const revOutRecord = asRecord(briefOut?.revision);
+    const revCandidates = [
+      briefOut?.rev,
+      briefOut?.latestRev,
+      revOutRecord?.rev,
+      out?.rev,
+      out?.latestRev,
+    ];
+    for (const candidate of revCandidates) {
+      if (typeof candidate === "number" && Number.isInteger(candidate) && candidate >= 1) {
+        briefRev = candidate;
+        break;
+      }
+    }
+    if (briefRev === null && entityRawOutput) {
+      const revMatch = /"(?:rev|latestRev)"\s*:\s*([1-9]\d*)/.exec(entityRawOutput);
+      if (revMatch?.[1]) {
+        const parsedRev = Number(revMatch[1]);
+        if (Number.isSafeInteger(parsedRev) && parsedRev >= 1) briefRev = parsedRev;
+      }
+    }
     briefSections = parseBriefSections(src.sections ?? briefOut?.sections);
     briefDecisions = parseBriefDecisions(src.decisions ?? src.decisionItems ?? briefOut?.decisions);
     body = briefBottomLine;
@@ -641,6 +663,7 @@ function buildActionCardResult(input: {
     briefKind,
     briefApprovalEffect,
     briefBottomLine,
+    ...(briefRev !== null ? { briefRev } : {}),
     briefSections,
     briefDecisions,
     evidenceKind,

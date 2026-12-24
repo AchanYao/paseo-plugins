@@ -253,6 +253,10 @@ function applyBriefRecord(payload: FolioTimelineHydratePayload, brief: Record<st
   payload.briefKind = asTrimmed(brief.kind) || payload.briefKind;
   payload.briefApprovalEffect = asTrimmed(brief.approvalEffect) || payload.briefApprovalEffect;
   payload.briefBottomLine = asTrimmed(brief.bottomLine) || payload.briefBottomLine;
+  const revCandidate = brief.rev ?? brief.latestRev;
+  if (typeof revCandidate === "number" && Number.isInteger(revCandidate) && revCandidate >= 1) {
+    payload.briefRev = revCandidate;
+  }
   const sections = parseBriefSections(brief.sections);
   if (sections.length > 0) payload.briefSections = sections;
   const decisions = parseBriefDecisions(brief.decisions ?? brief.decisionItems);
@@ -763,6 +767,9 @@ export async function fetchFolioAttachmentBytes(
     }
     if (response.status === 404) {
       throwProxyError(ATTACHMENT_ERROR_PREFIXES.notFound, "附件不存在或已删除");
+    }
+    if (response.status === 410) {
+      throwProxyError(ATTACHMENT_ERROR_PREFIXES.gone, "附件存储已不可访问（HTTP 410）");
     }
     if (response.status < 200 || response.status >= 300) {
       throwProxyError(ATTACHMENT_ERROR_PREFIXES.offline, `附件接口返回错误（HTTP ${response.status}）`);

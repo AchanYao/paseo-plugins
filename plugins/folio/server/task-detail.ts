@@ -1,3 +1,4 @@
+import type { FolioCapabilities } from "../shared/contract.js";
 import { FOLIO_SOURCE_HEADER } from "../shared/source.js";
 import type { FolioTaskAgentItem } from "../shared/task-agents.js";
 import type {
@@ -189,6 +190,7 @@ export function buildTaskDetailViewModel(input: {
   folioUrl: string;
   folioState: "ready" | "degraded";
   folioMessage: string;
+  capabilities?: FolioCapabilities;
   localAgents: readonly LocalAgentSnapshot[];
   extraLocalSnapshots?: ReadonlyMap<string, LocalAgentSnapshot>;
   folioDetail: ParsedFolioTaskDetail | null;
@@ -394,6 +396,9 @@ export function buildTaskDetailViewModel(input: {
         currentStageId,
         currentStageName,
         currentStageKind,
+        ...(input.folioDetail.task?.currentRunId !== undefined
+          ? { currentRunId: input.folioDetail.task.currentRunId }
+          : {}),
         nextAction: input.folioDetail.task?.nextAction ?? "",
         descriptionSummary: extractDescriptionSummary(input.folioDetail.task?.description ?? ""),
         updatedAt: input.folioDetail.task?.updatedAt ?? "",
@@ -412,6 +417,23 @@ export function buildTaskDetailViewModel(input: {
     sourceAgent,
     relatedAgents,
     counts: computeDetailCounts({ stages, sourceAgent, relatedAgents }),
+    ...(input.capabilities ? { capabilities: input.capabilities } : {}),
+    ...(input.folioDetail?.acceptanceAction !== undefined
+      ? { acceptanceAction: input.folioDetail.acceptanceAction }
+      : {}),
+    ...(input.folioDetail?.stageStopReason !== undefined
+      ? { stageStopReason: input.folioDetail.stageStopReason }
+      : {}),
+    ...(input.folioDetail?.paseoPermissionPending !== undefined
+      ? { paseoPermissionPending: input.folioDetail.paseoPermissionPending }
+      : {}),
+    ...(input.folioDetail?.activeBrief !== undefined
+      ? { activeBrief: input.folioDetail.activeBrief }
+      : {}),
+    ...(input.folioDetail?.briefs !== undefined ? { briefs: input.folioDetail.briefs } : {}),
+    ...(input.folioDetail?.attachments !== undefined
+      ? { attachments: input.folioDetail.attachments }
+      : {}),
   };
 }
 
@@ -454,6 +476,7 @@ export async function loadFolioTaskDetail(input: {
           folioState: "degraded" as const,
           folioMessage: access.problem.message,
           folioUrl: access.site.url,
+          capabilities: access.site.capabilities,
           detail: null as ParsedFolioTaskDetail | null,
         };
       }
@@ -469,6 +492,7 @@ export async function loadFolioTaskDetail(input: {
           folioState: "degraded" as const,
           folioMessage: detail.message,
           folioUrl: access.site.url,
+          capabilities: access.site.capabilities,
           detail: null as ParsedFolioTaskDetail | null,
         };
       }
@@ -476,6 +500,7 @@ export async function loadFolioTaskDetail(input: {
         folioState: "ready" as const,
         folioMessage: "",
         folioUrl: access.site.url,
+        capabilities: access.site.capabilities,
         detail: detail.detail,
       };
     })(),
@@ -511,6 +536,7 @@ export async function loadFolioTaskDetail(input: {
     folioUrl: folioOutcome.folioUrl,
     folioState: folioOutcome.folioState,
     folioMessage: folioOutcome.folioMessage,
+    ...(folioOutcome.capabilities ? { capabilities: folioOutcome.capabilities } : {}),
     localAgents,
     extraLocalSnapshots,
     folioDetail: folioOutcome.detail,

@@ -45,10 +45,36 @@ export function workflowText(state: string): string {
   return WORKFLOW_LABEL[state] ?? state;
 }
 
+const DANGER_ATTENTION_REASONS = new Set([
+  "workflow_failed",
+  "permission",
+  "blocked",
+  "paseo_unreachable",
+  "stage_timeout",
+  "execution_error",
+  "runtime_interrupted",
+]);
+
+export function attentionReasonTone(reason: string): "danger" | "warning" {
+  return DANGER_ATTENTION_REASONS.has(reason) ? "danger" : "warning";
+}
+
+export function formatAttentionBadge(count: number): string | null {
+  if (!Number.isFinite(count) || count <= 0) return null;
+  if (count > 99) return "99+";
+  return String(Math.floor(count));
+}
+
 export function attentionText(attention: { reason: string; stageKind: string }): string {
   if (attention.reason === "awaiting_delivery") return "待补交付";
   if (attention.reason === "permission") return "权限阻塞";
   if (attention.reason === "workflow_failed") return "流程失败";
+  if (attention.reason === "paseo_unreachable") return "主机离线";
+  if (attention.reason === "upstream_closed") return "前置已关闭";
+  if (attention.reason === "stage_wait_blocked") return "等待条件阻塞";
+  if (attention.reason === "stage_timeout") return "阶段超时";
+  if (attention.reason === "execution_error") return "执行异常";
+  if (attention.reason === "runtime_interrupted") return "运行中断";
   if (attention.reason === "awaiting_review" && attention.stageKind === "human_only") return "待人工审核";
   if (attention.reason === "awaiting_review") return "待验收";
   if (attention.reason === "blocked") return "受阻";

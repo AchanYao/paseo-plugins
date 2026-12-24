@@ -4,13 +4,28 @@ import { Icon, ProviderIcon, ScrollView, copyText } from "@getpaseo/plugin/clien
 import { useQuery } from "@tanstack/react-query";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { FolioBoardTask } from "../shared/contract.js";
+import type { FolioBoardTask, FolioCapabilities } from "../shared/contract.js";
 import type { FolioTaskAgentItem } from "../shared/task-agents.js";
 import {
   type FolioTaskDetailRun,
   type FolioTaskDetailStage,
   folioTaskWorkbenchRpc,
 } from "../shared/task-detail.js";
+import {
+  FolioBriefHistoryAccordion,
+  FolioLegacyCompatBanner,
+  FolioOrdinaryTaskActionCard,
+} from "./ordinary-task-panel.js";
+import {
+  FolioDecisionReceiptBanner,
+  FolioReviewBriefCard,
+} from "./review-brief-card.js";
+import {
+  type ReviewDecisionReceipt,
+  type UnsavedDraftSummary,
+  resolveOrdinaryTaskActions,
+  supportsReviewBriefs,
+} from "./review-brief-logic.js";
 import { TaskActionsPanel } from "./task-actions-panel.js";
 import { buildFolioTaskUrl } from "../shared/url.js";
 import {
@@ -281,10 +296,12 @@ export type FolioTaskDetailPaneProps = {
   platform?: "ios" | "android" | "web";
   hostId: string;
   siteUrl: string;
+  siteCapabilities?: FolioCapabilities;
   boardTask: FolioBoardTask | null;
   taskId: string;
   navigation?: ScreenNavigationLike;
   onBack?: () => void;
+  onDraftChange?: (summary: UnsavedDraftSummary | null) => void;
   /** Zero-height extension slot reserved between summary and stage timeline for future review cards. */
   reviewSlot?: ReactNode;
 };
@@ -295,10 +312,12 @@ export function FolioTaskDetailPane({
   platform = "web",
   hostId,
   siteUrl,
+  siteCapabilities,
   boardTask,
   taskId,
   navigation,
   onBack,
+  onDraftChange,
   reviewSlot,
 }: FolioTaskDetailPaneProps) {
   const loadDetail = useRpc(folioTaskWorkbenchRpc);
@@ -306,6 +325,7 @@ export function FolioTaskDetailPane({
   const [copyFeedback, setCopyFeedback] = useState("");
   const [pendingExpanded, setPendingExpanded] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
+  const [reviewReceipt, setReviewReceipt] = useState<ReviewDecisionReceipt | null>(null);
   const mountedRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -330,6 +350,7 @@ export function FolioTaskDetailPane({
     setCopyFeedback("");
     setPendingExpanded(false);
     setActionsOpen(false);
+    setReviewReceipt(null);
   }, [taskId, clearCopyTimer]);
 
   const query = useQuery({
@@ -449,6 +470,22 @@ export function FolioTaskDetailPane({
   ];
   const isDegraded = detail?.folioState === "degraded";
   const hasDetailFetchError = query.isError;
+  const effectiveCapabilities = detail?.capabilities ?? siteCapabilities;
+  const hasReviewBriefCap = supportsReviewBriefs(effectiveCapabilities);
+  const activePendingBrief =
+    hasReviewBriefCap && detail?.activeBrief?.status === "pending_review"
+      ? detail.activeBrief
+      : null;
+  const ordinaryPlan = useMemo(
+    () =>
+      activePendingBrief
+        ? null
+        : resolveOrdinaryTaskActions({ detail, boardTask, capabilities: effectiveCapabilities }),
+    [activePendingBrief, detail, boardTask, effectiveCapabilities],
+  );
+  const hasPrimaryReviewCta = Boolean(activePendingBrief || ordinaryPlan?.approveKind);
+  const isLegacySiteWithoutBriefs =
+    detail?.folioState === "ready" && !hasReviewBriefCap && Boolean(attention);
   const calloutBorderColor = attention ? theme.colors.statusWarning : theme.colors.accent;
   const calloutTitle = attention
     ? `需关注：${attentionText(attention)}${attention.stageName ? `（当前阶段：${attention.stageName}）` : ""}`
@@ -502,11 +539,19 @@ export function FolioTaskDetailPane({
               minHeight: 44,
               paddingHorizontal: 14,
               borderRadius: 6,
-              backgroundColor: theme.colors.accent,
+              backgroundColor: hasPrimaryReviewCta ? theme.colors.surface1 : theme.colors.accent,
+              borderWidth: hasPrimaryReviewCta ? 1 : 0,
+              borderColor: hasPrimaryReviewCta ? theme.colors.accent : "transparent",
               opacity: taskLink.ok ? 1 : 0.45,
             }}
           >
-            <Text style={{ color: theme.colors.accentForeground, fontSize: smFont + 0.5, fontWeight: "600" }}>
+            <Text
+              style={{
+                color: hasPrimaryReviewCta ? theme.colors.accent : theme.colors.accentForeground,
+                fontSize: smFont + 0.5,
+                fontWeight: "600",
+              }}
+            >
               打开任务 ↗
             </Text>
           </Pressable>
@@ -619,11 +664,19 @@ export function FolioTaskDetailPane({
                     minHeight: 32,
                     justifyContent: "center",
                     borderRadius: 6,
-                    backgroundColor: theme.colors.accent,
+                    backgroundColor: hasPrimaryReviewCta ? theme.colors.surface1 : theme.colors.accent,
+                    borderWidth: hasPrimaryReviewCta ? 1 : 0,
+                    borderColor: hasPrimaryReviewCta ? theme.colors.accent : "transparent",
                     opacity: !taskLink.ok ? 0.45 : pressed ? 0.88 : 1,
                   })}
                 >
-                  <Text style={{ color: theme.colors.accentForeground, fontSize: smFont + 1, fontWeight: "600" }}>
+                  <Text
+                    style={{
+                      color: hasPrimaryReviewCta ? theme.colors.accent : theme.colors.accentForeground,
+                      fontSize: smFont + 1,
+                      fontWeight: "600",
+                    }}
+                  >
                     打开任务 ↗
                   </Text>
                 </Pressable>
@@ -632,8 +685,8 @@ export function FolioTaskDetailPane({
           </View>
         </View>
 
-        {/* Next action / attention callout */}
-        {nextAction || descriptionSummary || attention ? (
+        {/* Next action / attention callout (suppressed when replaced in-place by active review brief or ordinary action card) */}
+        {!activePendingBrief && !ordinaryPlan?.showCard && (nextAction || descriptionSummary || attention) ? (
           <View
             style={{
               backgroundColor: theme.colors.surface1,
@@ -714,8 +767,65 @@ export function FolioTaskDetailPane({
           />
         ) : null}
 
-        {/* Zero-height reserved review slot for future tsk_yvLkicR3JmJi review cards */}
+        {/* Lifted honest decision receipt that survives active-brief unmount after refetch */}
+        {reviewReceipt ? (
+          <FolioDecisionReceiptBanner
+            receipt={reviewReceipt}
+            theme={theme}
+            compact={compact}
+            onDismiss={() => setReviewReceipt(null)}
+          />
+        ) : null}
+
+        {/* Review brief / ordinary task direct-action slot */}
         {reviewSlot ? <View>{reviewSlot}</View> : null}
+        {!reviewSlot && activePendingBrief ? (
+          <FolioReviewBriefCard
+            taskId={taskId}
+            brief={activePendingBrief}
+            stages={stages}
+            taskCurrentStageId={detail?.task?.currentStageId ?? null}
+            taskCurrentRunId={detail?.task?.currentRunId ?? null}
+            siteUrl={effectiveSiteUrl}
+            theme={theme}
+            compact={compact}
+            surface="workbench"
+            onDraftChange={onDraftChange}
+            onReceipt={(next) => setReviewReceipt(next)}
+          />
+        ) : !reviewSlot ? (
+          <View style={{ gap: 10 }}>
+            {isLegacySiteWithoutBriefs ? (
+              <FolioLegacyCompatBanner theme={theme} compact={compact} />
+            ) : null}
+            {ordinaryPlan?.showCard ? (
+              <FolioOrdinaryTaskActionCard
+                taskId={taskId}
+                detail={detail}
+                boardTask={boardTask}
+                capabilities={effectiveCapabilities}
+                siteUrl={effectiveSiteUrl}
+                theme={theme}
+                compact={compact}
+              />
+            ) : null}
+          </View>
+        ) : null}
+
+        {/* Collapsed historical / approved / informational review briefs above stage timeline */}
+        {hasReviewBriefCap && (detail?.briefs?.length ?? 0) > 0 ? (
+          <FolioBriefHistoryAccordion
+            taskId={taskId}
+            briefs={detail?.briefs ?? []}
+            excludeBriefId={activePendingBrief?.id ?? null}
+            taskCurrentStageId={detail?.task?.currentStageId ?? null}
+            taskCurrentRunId={detail?.task?.currentRunId ?? null}
+            siteUrl={effectiveSiteUrl}
+            theme={theme}
+            compact={compact}
+            onReceipt={(next) => setReviewReceipt(next)}
+          />
+        ) : null}
 
         {/* Degraded / error banner (State C) */}
         {isDegraded ? (

@@ -8,6 +8,7 @@ import {
 import { parseSlashArgs, slashSourceFields } from "./client/create-logic.js";
 import { folioMessages } from "./client/i18n.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
+import { FolioChatFooterItem } from "./client/chat-footer.js";
 import { FolioSettingsScreen } from "./client/settings.js";
 import { FolioTaskCardTimeline } from "./client/task-card.js";
 import { FolioToolCardTimeline } from "./client/timeline-tool-card.js";
@@ -102,12 +103,25 @@ export default function contribute(client: PluginClientContext) {
     schema: folioTaskCardSchema,
     Component: FolioTaskCardTimeline,
   });
+  const openFolioScreen = (taskId: string) => {
+    if (typeof client.openScreen === "function") {
+      client.openScreen({ screenId: "folio", params: { taskId } });
+    }
+  };
   const stopToolCardRenderer = client.addTimelineRenderer({
     kind: FOLIO_TOOL_CARD_KIND,
     version: FOLIO_TOOL_CARD_VERSION,
     schema: folioToolCardDataSchema,
-    Component: FolioToolCardTimeline,
+    Component: (props) => <FolioToolCardTimeline {...props} onOpenFolioScreen={openFolioScreen} />,
   });
+  const maybeAddChatFooterItem = (client as Partial<PluginClientContext>).addChatFooterItem;
+  const stopChatFooter =
+    typeof maybeAddChatFooterItem === "function"
+      ? maybeAddChatFooterItem.call(client, {
+          id: "folio-review-banner",
+          Component: FolioChatFooterItem,
+        })
+      : () => {};
   const maybeAddTimelineTransformer = (client as Partial<PluginClientContext>).addTimelineTransformer;
   const stopToolCardTransformer =
     typeof maybeAddTimelineTransformer === "function"
@@ -199,6 +213,7 @@ export default function contribute(client: PluginClientContext) {
     stopShortcutsSub();
     slashSync.dispose();
     stopPill();
+    stopChatFooter();
     stopToolCardTransformer();
     stopToolCardRenderer();
   };

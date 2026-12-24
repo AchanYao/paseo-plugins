@@ -10,6 +10,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 import { folioStatusRpc } from "../shared/contract.js";
+import { folioReviewBriefListRpc } from "../shared/review-brief.js";
 import { FOLIO_TASK_ID_LABEL } from "../shared/task-agents.js";
 import {
   folioAttachmentBytesRpc,
@@ -34,6 +35,15 @@ import {
   shouldTriggerHydrate,
   thumbnailGridLayout,
 } from "./timeline-card-logic.js";
+import {
+  FolioDecisionReceiptBanner,
+  FolioReviewBriefCard,
+} from "./review-brief-card.js";
+import {
+  type ReviewDecisionReceipt,
+  briefStatusBadgeMeta,
+  supportsReviewBriefs,
+} from "./review-brief-logic.js";
 import { subscribeLightboxKeys } from "./web.js";
 
 function toneColor(theme: PluginTheme, tone: CardTone): string {
@@ -895,11 +905,13 @@ export function FolioToolCardView({
   theme,
   layout,
   agentTaskId,
+  onOpenFolioScreen,
 }: {
   data: FolioToolCardData;
   theme: PluginTheme;
   layout: { compact: boolean };
   agentTaskId: string;
+  onOpenFolioScreen?: (taskId: string) => void;
 }) {
   const compact = layout.compact;
   const smFont = theme.fontSize?.sm ?? 12;
@@ -979,6 +991,220 @@ export function FolioToolCardView({
 
   const knownFolioUrl = hydrateQuery.data?.folioUrl ?? "";
   const { open: openFolio, openError } = useOpenFolioTask(knownFolioUrl, guard.effectiveTaskId);
+
+  const loadBriefList = useRpc(folioReviewBriefListRpc);
+  const canQueryLiveBrief =
+    !guard.showShellFallbackOnly &&
+    Boolean(guard.effectiveTaskId) &&
+    data.action === "submit_review_brief" &&
+    data.status === "completed";
+  const liveBriefQuery = useQuery({
+    queryKey: ["folio", "review-brief", guard.effectiveTaskId, "list"],
+    queryFn: () => loadBriefList({ taskId: guard.effectiveTaskId }),
+    enabled: canQueryLiveBrief,
+    staleTime: 5_000,
+    retry: false,
+  });
+  const [historicalBriefExpanded, setHistoricalBriefExpanded] = useState(false);
+  const [reviewReceipt, setReviewReceipt] = useState<ReviewDecisionReceipt | null>(null);
+
+  // If this timeline card is a live review brief on a capable Folio site, render the shared
+  // interactive memorial card (for the active latest revision) or a collapsed read-only row (for older revisions).
+  if (
+    canQueryLiveBrief &&
+    liveBriefQuery.data &&
+    supportsReviewBriefs(liveBriefQuery.data.site.capabilities) &&
+    liveBriefQuery.data.result.state === "ready"
+  ) {
+    const liveActive = liveBriefQuery.data.result.activeBrief;
+    const liveSiteUrl = liveBriefQuery.data.site.url || knownFolioUrl;
+    if (liveActive && liveActive.status === "pending_review") {
+      const sameBrief = !merged.entityId || merged.entityId === liveActive.id;
+      const revOlder =
+        typeof merged.briefRev === "number" && merged.briefRev < liveActive.latestRev;
+      const bottomLineMismatch = Boolean(
+        merged.briefBottomLine.trim() &&
+          liveActive.revision.bottomLine.trim() &&
+          merged.briefBottomLine.trim() !== liveActive.revision.bottomLine.trim(),
+      );
+      const runMismatch = Boolean(
+        merged.stageRunId &&
+          liveActive.revision.stageRunId &&
+          merged.stageRunId !== liveActive.revision.stageRunId,
+      );
+      const isHistoricalCall =
+        !sameBrief || revOlder || (liveActive.latestRev > 1 && (bottomLineMismatch || runMismatch));
+
+      if (!isHistoricalCall) {
+        return (
+          <View style={{ gap: 8 }}>
+            {reviewReceipt ? (
+              <FolioDecisionReceiptBanner
+                receipt={reviewReceipt}
+                theme={theme}
+                compact={compact}
+                onDismiss={() => setReviewReceipt(null)}
+              />
+            ) : null}
+            <FolioReviewBriefCard
+              taskId={guard.effectiveTaskId}
+              brief={liveActive}
+              siteUrl={liveSiteUrl}
+              theme={theme}
+              compact={compact}
+              surface="timeline"
+              onOpenFolioScreen={onOpenFolioScreen}
+              onReceipt={(next) => setReviewReceipt(next)}
+            />
+          </View>
+        );
+      }
+
+      const historicalRevLabel =
+        typeof merged.briefRev === "number"
+          ? `v${merged.briefRev}`
+          : liveActive.latestRev > 1
+            ? `v${Math.max(1, liveActive.latestRev - 1)}`
+            : "历史版";
+      return (
+        <View style={{ gap: 8 }}>
+          {reviewReceipt ? (
+            <FolioDecisionReceiptBanner
+              receipt={reviewReceipt}
+              theme={theme}
+              compact={compact}
+              onDismiss={() => setReviewReceipt(null)}
+            />
+          ) : null}
+          <View
+            style={{
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              overflow: "hidden",
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: historicalBriefExpanded }}
+              onPress={() => setHistoricalBriefExpanded((v) => !v)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingHorizontal: 12,
+                paddingVertical: compact ? 10 : 8,
+                minHeight: compact ? 44 : 36,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "600", flex: 1 }} numberOfLines={1}>
+                结构化决策简报 · {historicalRevLabel} · 已替代
+                <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "400" }}>
+                  （仅保留只读快照，默认收起不挂载 HtmlFrame）
+                </Text>
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5 }}>
+                {historicalBriefExpanded ? "收起 ▴" : "展开查看 ▸"}
+              </Text>
+            </Pressable>
+            {historicalBriefExpanded ? (
+              <View style={{ padding: 10, borderTopWidth: 1, borderTopColor: theme.colors.border, gap: 6 }}>
+                {merged.briefBottomLine ? (
+                  <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "600" }}>
+                    {merged.briefBottomLine}
+                  </Text>
+                ) : null}
+                {merged.briefSections.map((sec) => (
+                  <View key={sec.id} style={{ gap: 4 }}>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont, fontWeight: "600" }}>
+                      {sec.heading}
+                    </Text>
+                    {sec.body ? <Markdown>{sec.body}</Markdown> : null}
+                  </View>
+                ))}
+              </View>
+            ) : null}
+          </View>
+        </View>
+      );
+    }
+
+    // Active brief already approved/superseded/revision_requested: render compact collapsed status bar.
+    const matchedSummary = liveBriefQuery.data.result.briefs.find(
+      (item) => (merged.entityId ? item.id === merged.entityId : true),
+    );
+    if (matchedSummary && matchedSummary.status !== "pending_review") {
+      const badge = briefStatusBadgeMeta(matchedSummary.status);
+      return (
+        <View style={{ gap: 8 }}>
+          {reviewReceipt ? (
+            <FolioDecisionReceiptBanner
+              receipt={reviewReceipt}
+              theme={theme}
+              compact={compact}
+              onDismiss={() => setReviewReceipt(null)}
+            />
+          ) : null}
+          <View
+            style={{
+              borderRadius: 10,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              overflow: "hidden",
+            }}
+          >
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: historicalBriefExpanded }}
+              onPress={() => setHistoricalBriefExpanded((v) => !v)}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingHorizontal: 12,
+                paddingVertical: compact ? 10 : 8,
+                minHeight: compact ? 44 : 36,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "600", flex: 1 }} numberOfLines={1}>
+                结构化决策简报 · v{matchedSummary.latestRev} · {badge.label}
+                <Text style={{ color: theme.colors.foregroundMuted, fontWeight: "400" }}>
+                  （默认收起不挂载 HtmlFrame）
+                </Text>
+              </Text>
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5 }}>
+                {historicalBriefExpanded ? "收起 ▴" : "展开查看 ▸"}
+              </Text>
+            </Pressable>
+            {historicalBriefExpanded ? (
+              <View style={{ padding: 10, borderTopWidth: 1, borderTopColor: theme.colors.border, gap: 6 }}>
+                {matchedSummary.bottomLine ? (
+                  <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "600" }}>
+                    {matchedSummary.bottomLine}
+                  </Text>
+                ) : null}
+                {onOpenFolioScreen ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => onOpenFolioScreen(guard.effectiveTaskId)}
+                    style={{ minHeight: compact ? 44 : 28, justifyContent: "center", alignSelf: "flex-start" }}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: smFont, fontWeight: "600" }}>
+                      在 Folio 审阅台查看完整记录 ↗
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        </View>
+      );
+    }
+  }
 
   // Layer 2 guard: ordinary non-Folio sessions show a compact single-line shell fallback with ZERO RPCs.
   if (guard.showShellFallbackOnly) {
@@ -1517,7 +1743,10 @@ export function FolioToolCardTimeline({
   item,
   theme,
   layout,
-}: PluginTimelineItemProps<FolioToolCardData>) {
+  onOpenFolioScreen,
+}: PluginTimelineItemProps<FolioToolCardData> & {
+  onOpenFolioScreen?: (taskId: string) => void;
+}) {
   const agentTaskId = useAgent(agentId, (agent) => agent.labels?.[FOLIO_TASK_ID_LABEL]?.trim() ?? "");
   return (
     <View style={{ paddingVertical: 4 }}>
@@ -1526,6 +1755,7 @@ export function FolioToolCardTimeline({
         theme={theme}
         layout={layout}
         agentTaskId={agentTaskId ?? ""}
+        onOpenFolioScreen={onOpenFolioScreen}
       />
     </View>
   );

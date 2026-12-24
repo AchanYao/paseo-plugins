@@ -1,5 +1,12 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { folioCapabilitiesSchema } from "./contract.js";
+import {
+  folioAcceptanceActionSchema,
+  folioReviewBriefAttachmentSchema,
+  folioReviewBriefDetailSchema,
+  folioReviewBriefSummarySchema,
+} from "./review-brief.js";
 import { folioTaskAgentItemSchema } from "./task-agents.js";
 
 export const folioTaskDetailSummarySchema = z.object({
@@ -13,6 +20,7 @@ export const folioTaskDetailSummarySchema = z.object({
   currentStageId: z.string(),
   currentStageName: z.string(),
   currentStageKind: z.string(),
+  currentRunId: z.string().nullable().optional(),
   nextAction: z.string(),
   descriptionSummary: z.string(),
   updatedAt: z.string(),
@@ -69,6 +77,13 @@ export const folioTaskDetailOutputSchema = z.object({
   sourceAgent: folioTaskAgentItemSchema.nullable(),
   relatedAgents: z.array(folioTaskAgentItemSchema),
   counts: folioTaskDetailCountsSchema,
+  capabilities: folioCapabilitiesSchema.optional(),
+  acceptanceAction: folioAcceptanceActionSchema.nullable().optional(),
+  stageStopReason: z.string().nullable().optional(),
+  paseoPermissionPending: z.boolean().optional(),
+  activeBrief: folioReviewBriefDetailSchema.nullable().optional(),
+  briefs: z.array(folioReviewBriefSummarySchema).optional(),
+  attachments: z.array(folioReviewBriefAttachmentSchema).optional(),
 });
 export type FolioTaskDetailOutput = z.infer<typeof folioTaskDetailOutputSchema>;
 

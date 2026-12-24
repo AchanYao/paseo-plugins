@@ -24,6 +24,14 @@ export const folioSettings = defineSettings({
   }),
 });
 
+export const folioCapabilitiesSchema = z.object({
+  reviewBriefs: z.number().optional(),
+  reviewBriefAttachments: z.number().optional(),
+  adminAccept: z.boolean().optional(),
+  fineGrainedTokens: z.number().optional(),
+});
+export type FolioCapabilities = z.infer<typeof folioCapabilitiesSchema>;
+
 export const folioStatusSchema = z.object({
   state: z.enum(["online", "offline", "error"]),
   url: z.string(),
@@ -33,6 +41,7 @@ export const folioStatusSchema = z.object({
   message: z.string(),
   checkedAt: z.string(),
   urlSource: z.enum(URL_SOURCES),
+  capabilities: folioCapabilitiesSchema.optional(),
 });
 
 export const folioStatusRpc = defineRpc({
@@ -42,6 +51,28 @@ export const folioStatusRpc = defineRpc({
 });
 
 export type FolioStatus = z.infer<typeof folioStatusSchema>;
+
+export const folioBoardBriefSummarySchema = z.object({
+  id: z.string(),
+  taskId: z.string(),
+  taskStageId: z.string().nullable(),
+  stageName: z.string().nullable(),
+  stagePosition: z.number().nullable(),
+  kind: z.string(),
+  latestRev: z.number(),
+  status: z.string(),
+  activeRunId: z.string().nullable(),
+  approvalEffect: z.string().nullable(),
+  title: z.string(),
+  bottomLine: z.string(),
+  decisionCount: z.number(),
+  openAnnotationCount: z.number(),
+  totalAnnotationCount: z.number(),
+  attachmentCount: z.number().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type FolioBoardBriefSummary = z.infer<typeof folioBoardBriefSummarySchema>;
 
 export const folioBoardTaskSchema = z.object({
   id: z.string(),
@@ -57,6 +88,9 @@ export const folioBoardTaskSchema = z.object({
     reason: z.string(),
     stageName: z.string(),
     stageKind: z.string(),
+    currentStageId: z.string().nullable().optional(),
+    currentRunId: z.string().nullable().optional(),
+    briefSummary: folioBoardBriefSummarySchema.nullable().optional(),
   }).nullable(),
   currentStageName: z.string().nullable().optional(),
   currentStageKind: z.string().nullable().optional(),
@@ -289,7 +323,7 @@ const folioTaskActionProblemOptions = [
   z.object({ state: z.literal("unauthorized"), message: z.string() }),
   z.object({ state: z.literal("forbidden"), message: z.string() }),
   z.object({ state: z.literal("not_found"), message: z.string() }),
-  z.object({ state: z.literal("conflict"), message: z.string() }),
+  z.object({ state: z.literal("conflict"), code: z.string().optional(), message: z.string() }),
   z.object({ state: z.literal("unavailable"), message: z.string() }),
   z.object({ state: z.literal("unexpected"), message: z.string() }),
   z.object({ state: z.literal("invalid_input"), message: z.string() }),

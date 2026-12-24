@@ -7,7 +7,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useCallback, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { type FolioBoardTask, folioBoardRpc } from "../shared/contract.js";
 import { openEnabledForStatus } from "./presentation.js";
@@ -26,10 +26,12 @@ import {
   shouldShowDetailDrill,
   taskDotTone,
   taskMetaSummary,
+  wouldFilterHideSelectedTask,
 } from "./screen-logic.js";
 import { ScreenToolbar } from "./screen-toolbar.js";
 import { SiteForm } from "./site-form.js";
-import { type TaskView, boardView, emptyTasksMessage } from "./tasks.js";
+import { type TaskView, boardView, emptyTasksMessage, formatAttentionBadge, taskCounts } from "./tasks.js";
+import type { UnsavedDraftSummary } from "./review-brief-logic.js";
 
 function railToneColor(theme: PluginTheme, tone: RailDotTone): string {
   if (tone === "danger") return theme.colors.statusDanger;
@@ -132,6 +134,18 @@ function TaskRailRow({
             <Text style={{ color: theme.colors.foregroundMuted }}> · {meta.trailing}</Text>
           ) : null}
         </Text>
+        {task.attention?.briefSummary?.bottomLine ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              paddingLeft: 12,
+              fontSize: Math.max(10, smFont - 1),
+              color: theme.colors.foregroundMuted,
+            }}
+          >
+            {task.attention.briefSummary.bottomLine}
+          </Text>
+        ) : null}
       </View>
 
       {compact ? <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} /> : null}
@@ -166,6 +180,19 @@ export function FolioScreen({
   const [compactMenuOpen, setCompactMenuOpen] = useState(false);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
   const [openError, setOpenError] = useState("");
+  const [draftState, setDraftState] = useState<{
+    taskId: string;
+    summary: UnsavedDraftSummary;
+  } | null>(null);
+  const unsavedDraft = draftState?.summary ?? null;
+  const [pendingNav, setPendingNav] = useState<
+    | { kind: "select"; taskId: string; revealInFilters?: boolean }
+    | { kind: "back" }
+    | { kind: "filter"; view: TaskView; projectKey: string; query: string }
+    | null
+  >(null);
+  const lastParamTaskIdRef = useRef(params?.taskId?.trim() ?? "");
+  const activeDetailTaskIdRef = useRef(params?.taskId?.trim() ?? "");
 
   const query = useQuery({
     queryKey: ["folio", "board"],
@@ -193,18 +220,35 @@ export function FolioScreen({
   );
   const groups = useMemo(() => groupBoardTasks(filteredTasks, groupBy), [filteredTasks, groupBy]);
 
+  const lockedDraftTaskId =
+    draftState?.summary.hasDraft ? selectedTaskId || draftState.taskId : selectedTaskId;
+
   const effectiveSelectedId = useMemo(
     () =>
       resolveSelectedTaskId({
         tasks: filteredTasks,
-        selectedTaskId,
+        selectedTaskId: lockedDraftTaskId,
         compact: layout.compact,
+        lockSelectedTaskId: Boolean(draftState?.summary.hasDraft && lockedDraftTaskId),
       }),
-    [filteredTasks, selectedTaskId, layout.compact],
+    [filteredTasks, lockedDraftTaskId, layout.compact, draftState?.summary.hasDraft],
   );
+  activeDetailTaskIdRef.current = layout.compact ? selectedTaskId : effectiveSelectedId;
+
+  const handleDraftChange = useCallback((summary: UnsavedDraftSummary | null) => {
+    if (!summary?.hasDraft) {
+      setDraftState(null);
+      return;
+    }
+    const ownerTaskId = activeDetailTaskIdRef.current;
+    setDraftState(ownerTaskId ? { taskId: ownerTaskId, summary } : null);
+  }, []);
   const selectedTask = useMemo(
-    () => filteredTasks.find((task) => task.id === effectiveSelectedId) ?? null,
-    [filteredTasks, effectiveSelectedId],
+    () =>
+      filteredTasks.find((task) => task.id === effectiveSelectedId) ??
+      allItems.find((task) => task.id === effectiveSelectedId) ??
+      null,
+    [filteredTasks, allItems, effectiveSelectedId],
   );
 
   const site = presented.site;
@@ -254,19 +298,119 @@ export function FolioScreen({
     });
   }, [site, canOpenSite]);
 
+  const applyRevealForTask = useCallback(
+    (targetTaskId: string) => {
+      const targetInAll = allItems.find((task) => task.id === targetTaskId);
+      if (!targetInAll) return;
+      const inCurrent = filteredTasks.some((task) => task.id === targetTaskId);
+      if (inCurrent) return;
+      if (projectKey) setProjectKey("");
+      if (searchQuery) setSearchQuery("");
+      if (view !== "all") setView("all");
+    },
+    [allItems, filteredTasks, projectKey, searchQuery, view],
+  );
+
+  const commitNavigation = useCallback(
+    (
+      action:
+        | { kind: "select"; taskId: string; revealInFilters?: boolean }
+        | { kind: "back" }
+        | { kind: "filter"; view: TaskView; projectKey: string; query: string },
+    ) => {
+      setDraftState(null);
+      setPendingNav(null);
+      if (action.kind === "select") {
+        if (action.revealInFilters) applyRevealForTask(action.taskId);
+        setSelectedTaskId(action.taskId);
+        if (layout.compact) setCompactInDetail(true);
+      } else if (action.kind === "filter") {
+        setView(action.view);
+        setProjectKey(action.projectKey);
+        setSearchQuery(action.query);
+      } else {
+        setCompactInDetail(false);
+      }
+    },
+    [layout.compact, applyRevealForTask],
+  );
+
+  const guardFilterChange = useCallback(
+    (next: { view: TaskView; projectKey: string; query: string }) => {
+      const currentId = layout.compact ? selectedTaskId : effectiveSelectedId;
+      if (
+        unsavedDraft?.hasDraft &&
+        wouldFilterHideSelectedTask({
+          allItems,
+          currentTaskId: currentId,
+          nextView: next.view,
+          nextProjectKey: next.projectKey,
+          nextQuery: next.query,
+        })
+      ) {
+        setPendingNav({ kind: "filter", ...next });
+        return;
+      }
+      setView(next.view);
+      setProjectKey(next.projectKey);
+      setSearchQuery(next.query);
+    },
+    [allItems, effectiveSelectedId, layout.compact, selectedTaskId, unsavedDraft],
+  );
+
+  const handleChangeView = useCallback(
+    (nextView: TaskView) => {
+      guardFilterChange({ view: nextView, projectKey, query: searchQuery });
+    },
+    [guardFilterChange, projectKey, searchQuery],
+  );
+
+  const handleChangeProjectKey = useCallback(
+    (nextProjectKey: string) => {
+      guardFilterChange({ view, projectKey: nextProjectKey, query: searchQuery });
+    },
+    [guardFilterChange, view, searchQuery],
+  );
+
   const handleClearFilters = useCallback(() => {
-    setView("active");
-    setProjectKey("");
-    setSearchQuery("");
-  }, []);
+    guardFilterChange({ view: "active", projectKey: "", query: "" });
+  }, [guardFilterChange]);
 
   const handleSelectTask = useCallback(
     (taskId: string) => {
+      const currentId = layout.compact ? selectedTaskId : effectiveSelectedId;
+      if (unsavedDraft?.hasDraft && taskId !== currentId) {
+        setPendingNav({ kind: "select", taskId });
+        return;
+      }
       setSelectedTaskId(taskId);
       if (layout.compact) setCompactInDetail(true);
     },
-    [layout.compact],
+    [layout.compact, selectedTaskId, effectiveSelectedId, unsavedDraft],
   );
+
+  const handleCompactBack = useCallback(() => {
+    if (unsavedDraft?.hasDraft) {
+      setPendingNav({ kind: "back" });
+      return;
+    }
+    setCompactInDetail(false);
+  }, [unsavedDraft]);
+
+  // Respond to deep-link params.taskId updates while FolioScreen remains mounted (e.g. from timeline or chat footer).
+  useEffect(() => {
+    const nextParamId = params?.taskId?.trim() ?? "";
+    if (!nextParamId || nextParamId === lastParamTaskIdRef.current) return;
+    lastParamTaskIdRef.current = nextParamId;
+    const currentId = layout.compact ? selectedTaskId : effectiveSelectedId;
+    if (unsavedDraft?.hasDraft && nextParamId !== currentId) {
+      setPendingNav({ kind: "select", taskId: nextParamId, revealInFilters: true });
+      return;
+    }
+    applyRevealForTask(nextParamId);
+    setSelectedTaskId(nextParamId);
+    if (layout.compact) setCompactInDetail(true);
+  }, [params?.taskId, layout.compact, selectedTaskId, effectiveSelectedId, unsavedDraft, applyRevealForTask]);
 
   const handleToggleProjectGroup = useCallback((key: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -304,7 +448,7 @@ export function FolioScreen({
           showControls={presented.showTasks}
           counts={presented.counts}
           view={view}
-          onChangeView={setView}
+          onChangeView={handleChangeView}
           query={searchQuery}
           onChangeQuery={setSearchQuery}
           projects={projects}
@@ -602,10 +746,12 @@ export function FolioScreen({
               platform={layout.platform}
               hostId={host.id}
               siteUrl={site?.url ?? ""}
+              siteCapabilities={site?.capabilities}
               boardTask={selectedTask}
               taskId={layout.compact ? selectedTaskId : effectiveSelectedId}
               navigation={navigation}
-              onBack={layout.compact ? () => setCompactInDetail(false) : undefined}
+              onBack={layout.compact ? handleCompactBack : undefined}
+              onDraftChange={handleDraftChange}
               reviewSlot={reviewSlot}
             />
           ) : null}
@@ -624,7 +770,7 @@ export function FolioScreen({
               accessibilityRole="button"
               accessibilityLabel={`全部项目 (${allItems.length})`}
               onPress={() => {
-                setProjectKey("");
+                handleChangeProjectKey("");
                 setProjectPickerOpen(false);
               }}
               style={{
@@ -654,7 +800,7 @@ export function FolioScreen({
                   accessibilityRole="button"
                   accessibilityLabel={`${proj.label} (${proj.count})`}
                   onPress={() => {
-                    setProjectKey(proj.key);
+                    handleChangeProjectKey(proj.key);
                     setProjectPickerOpen(false);
                   }}
                   style={{
@@ -743,7 +889,7 @@ export function FolioScreen({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityState={{ selected: !projectKey }}
-                  onPress={() => setProjectKey("")}
+                  onPress={() => handleChangeProjectKey("")}
                   style={{
                     minHeight: 44,
                     paddingHorizontal: 12,
@@ -771,7 +917,7 @@ export function FolioScreen({
                       key={proj.key}
                       accessibilityRole="button"
                       accessibilityState={{ selected }}
-                      onPress={() => setProjectKey(proj.key)}
+                      onPress={() => handleChangeProjectKey(proj.key)}
                       style={{
                         minHeight: 44,
                         paddingHorizontal: 12,
@@ -876,6 +1022,57 @@ export function FolioScreen({
         </Modal.Content>
       </Modal>
 
+      {/* Unsaved review brief draft guard Modal */}
+      <Modal
+        title="有未提交的审阅草稿，确定切离当前任务？"
+        open={pendingNav !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingNav(null);
+        }}
+      >
+        <Modal.Content style={{ padding: layout.compact ? 14 : 18, gap: 14 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: baseFont - 0.5, lineHeight: 20 }}>
+            {unsavedDraft?.summaryText || "当前任务存在尚未提交的批注草稿或拍板选择，切换任务将放弃这些本地草稿。"}
+          </Text>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setPendingNav(null)}
+              style={{
+                minHeight: layout.compact ? 44 : 34,
+                paddingHorizontal: 14,
+                justifyContent: "center",
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: smFont + 0.5, fontWeight: "600" }}>
+                留在当前任务
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                if (pendingNav) commitNavigation(pendingNav);
+              }}
+              style={{
+                minHeight: layout.compact ? 44 : 34,
+                paddingHorizontal: 14,
+                justifyContent: "center",
+                borderRadius: 6,
+                backgroundColor: theme.colors.statusDanger,
+              }}
+            >
+              <Text style={{ color: theme.colors.accentForeground, fontSize: smFont + 0.5, fontWeight: "700" }}>
+                放弃草稿并切换
+              </Text>
+            </Pressable>
+          </View>
+        </Modal.Content>
+      </Modal>
+
       {/* Compact site configuration Modal */}
       <Modal
         title="指定站点与访问令牌"
@@ -898,13 +1095,55 @@ export function FolioScreen({
   );
 }
 
-export function FolioSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+export function FolioSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
+  const loadBoard = useRpc(folioBoardRpc);
+  const query = useQuery({
+    queryKey: ["folio", "board"],
+    queryFn: () => loadBoard({}),
+    retry: false,
+    staleTime: 5_000,
+    refetchInterval: 15_000,
+  });
+
+  const attentionCount =
+    query.data && !query.isError && query.data.tasks.state === "ready"
+      ? taskCounts(query.data.tasks.items).attention
+      : 0;
+  const badgeText = formatAttentionBadge(attentionCount);
+  const smFont = theme?.fontSize?.sm ?? 12;
+
   return (
     <SidebarRow
       icon="NotebookPen"
       label="Folio"
       active={currentScreen?.screenId === "folio"}
       onPress={() => openScreen({ screenId: "folio" })}
+      trailing={
+        badgeText ? (
+          <View
+            accessibilityLabel={`${attentionCount} 个需关注任务`}
+            style={{
+              minWidth: 20,
+              height: 18,
+              paddingHorizontal: 6,
+              borderRadius: 9,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: theme.colors.statusWarning,
+            }}
+          >
+            <Text
+              style={{
+                color: theme.colors.surface0,
+                fontSize: Math.max(10, smFont - 1.5),
+                fontWeight: "700",
+              }}
+            >
+              {badgeText}
+            </Text>
+          </View>
+        ) : undefined
+      }
     />
   );
 }

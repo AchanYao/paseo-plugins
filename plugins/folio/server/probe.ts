@@ -1,4 +1,4 @@
-import type { FolioStatus } from "../shared/contract.js";
+import type { FolioCapabilities, FolioStatus } from "../shared/contract.js";
 import {
   FOLIO_BASE_URL_ENV,
   FOLIO_PLUGIN_HEALTH_URL_ENV,
@@ -118,14 +118,45 @@ async function classify(
     sdk: health.sdk,
     message: "",
     checkedAt,
+    ...(health.capabilities ? { capabilities: health.capabilities } : {}),
   };
 }
 
-function readHealth(body: unknown): { demo: boolean; sdk: string } | null {
+function readCapabilities(raw: unknown): FolioCapabilities | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  const out: FolioCapabilities = {};
+  let hasAny = false;
+  if (typeof record.reviewBriefs === "number" && Number.isFinite(record.reviewBriefs)) {
+    out.reviewBriefs = record.reviewBriefs;
+    hasAny = true;
+  }
+  if (
+    typeof record.reviewBriefAttachments === "number" &&
+    Number.isFinite(record.reviewBriefAttachments)
+  ) {
+    out.reviewBriefAttachments = record.reviewBriefAttachments;
+    hasAny = true;
+  }
+  if (typeof record.adminAccept === "boolean") {
+    out.adminAccept = record.adminAccept;
+    hasAny = true;
+  }
+  if (typeof record.fineGrainedTokens === "number" && Number.isFinite(record.fineGrainedTokens)) {
+    out.fineGrainedTokens = record.fineGrainedTokens;
+    hasAny = true;
+  }
+  return hasAny ? out : undefined;
+}
+
+function readHealth(
+  body: unknown,
+): { demo: boolean; sdk: string; capabilities?: FolioCapabilities } | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const record = body as Record<string, unknown>;
   if (record.ok !== true || typeof record.demo !== "boolean" || typeof record.sdk !== "string") return null;
-  return { demo: record.demo, sdk: record.sdk };
+  const capabilities = readCapabilities(record.capabilities);
+  return { demo: record.demo, sdk: record.sdk, ...(capabilities ? { capabilities } : {}) };
 }
 
 async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {

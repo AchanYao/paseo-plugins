@@ -1,4 +1,5 @@
 import type { FolioBoard, FolioBoardTask } from "../shared/contract.js";
+import { parseReviewBriefSummary } from "./review-briefs.js";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
 
@@ -60,7 +61,19 @@ export function parseTaskBoard(tasksBody: unknown, inboxBody: unknown): { ok: tr
     const stageName = optionalString(record.stageName);
     const stageKind = optionalString(record.stageKind);
     if (!taskId || reason === null || stageName === null || stageKind === null) return { ok: false };
-    if (!attention.has(taskId)) attention.set(taskId, { reason, stageName, stageKind });
+    const currentStageId = typeof record.currentStageId === "string" ? record.currentStageId.trim() || null : null;
+    const currentRunId = typeof record.currentRunId === "string" ? record.currentRunId.trim() || null : null;
+    const briefSummary = record.briefSummary ? parseReviewBriefSummary(record.briefSummary) : null;
+    if (!attention.has(taskId)) {
+      attention.set(taskId, {
+        reason,
+        stageName,
+        stageKind,
+        ...(currentStageId !== null ? { currentStageId } : {}),
+        ...(currentRunId !== null ? { currentRunId } : {}),
+        ...(briefSummary ? { briefSummary } : {}),
+      });
+    }
   }
 
   const items: FolioBoardTask[] = [];

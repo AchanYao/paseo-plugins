@@ -277,6 +277,9 @@ export function classifyAttachmentError(error: unknown): { kind: AttachmentError
   if (raw.includes(ATTACHMENT_ERROR_PREFIXES.notFound)) {
     return { kind: "generic", message: "附件不存在或已删除" };
   }
+  if (raw.includes(ATTACHMENT_ERROR_PREFIXES.gone)) {
+    return { kind: "generic", message: "附件存储已不可访问（410）" };
+  }
   if (raw.includes(ATTACHMENT_ERROR_PREFIXES.offline) || raw.includes(ATTACHMENT_ERROR_PREFIXES.redirect)) {
     return { kind: "offline", message: "Folio 离线或网络异常" };
   }
@@ -362,6 +365,7 @@ export function mergeHydratedData(
     briefKind: payload.briefKind || base.briefKind,
     briefApprovalEffect: payload.briefApprovalEffect || base.briefApprovalEffect,
     briefBottomLine: payload.briefBottomLine || base.briefBottomLine,
+    ...(payload.briefRev !== undefined ? { briefRev: payload.briefRev } : base.briefRev !== undefined ? { briefRev: base.briefRev } : {}),
     briefSections: payload.briefSections && payload.briefSections.length > 0 ? payload.briefSections : base.briefSections,
     briefDecisions: payload.briefDecisions && payload.briefDecisions.length > 0 ? payload.briefDecisions : base.briefDecisions,
     evidenceKind: payload.evidenceKind || base.evidenceKind,

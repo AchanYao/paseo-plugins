@@ -23,6 +23,14 @@ import {
   fetchFolioAttachmentBytes,
   hydrateFolioTimelineItem,
 } from "./server/timeline-proxy.js";
+import { fetchFolioAttachmentHtml } from "./server/attachment-html.js";
+import {
+  decideFolioReviewBrief,
+  executeOrdinaryTaskAction,
+  loadFolioReviewBriefDetail,
+  loadFolioReviewBriefList,
+  updateFolioReviewBriefAnnotationStatus,
+} from "./server/review-briefs.js";
 import { createWakeService } from "./server/wake-service.js";
 import { createWakeStore } from "./server/wake-store.js";
 import { createWorkspaceStatesHub } from "./server/workspace-states.js";
@@ -46,6 +54,14 @@ import {
   folioAttachmentBytesRpc,
   folioTimelineHydrateRpc,
 } from "./shared/timeline-cards.js";
+import {
+  folioAttachmentHtmlRpc,
+  folioOrdinaryTaskActionRpc,
+  folioReviewBriefAnnotationStatusRpc,
+  folioReviewBriefDecideRpc,
+  folioReviewBriefDetailRpc,
+  folioReviewBriefListRpc,
+} from "./shared/review-brief.js";
 import { pickAttachFields, taskCardData } from "./shared/create.js";
 import { folioWorkspaceStatesSub } from "./shared/workspace-states.js";
 
@@ -370,6 +386,109 @@ export default function contribute(server: PluginServerContext) {
       env: process.env,
       taskId: input.taskId,
       attachmentId: input.attachmentId,
+    });
+  });
+
+  server.handle(folioAttachmentHtmlRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "error" as const, code: "offline" as const, message: site.message } };
+    }
+    return fetchFolioAttachmentHtml({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+      attachmentId: input.attachmentId,
+    });
+  });
+
+  server.handle(folioReviewBriefListRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return loadFolioReviewBriefList({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+    });
+  });
+
+  server.handle(folioReviewBriefDetailRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return loadFolioReviewBriefDetail({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+      briefId: input.briefId,
+      rev: input.rev,
+      annotationFilter: input.annotationFilter,
+    });
+  });
+
+  server.handle(folioReviewBriefDecideRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return decideFolioReviewBrief({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      ...input,
+    });
+  });
+
+  server.handle(folioReviewBriefAnnotationStatusRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return updateFolioReviewBriefAnnotationStatus({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+      briefId: input.briefId,
+      annotationId: input.annotationId,
+      status: input.status,
+    });
+  });
+
+  server.handle(folioOrdinaryTaskActionRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return executeOrdinaryTaskAction({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      ...input,
     });
   });
 
