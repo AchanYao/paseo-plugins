@@ -15,6 +15,8 @@ import {
   type FolioToolCardData,
 } from "../shared/timeline-cards.js";
 
+import { parseFolioCliCommand, redactSecrets } from "./folio-cli-parse.js";
+
 const MCP_ACTIONS = [
   "add_comment",
   "deliver_stage",
@@ -36,11 +38,6 @@ const SHELL_UPLOAD_FLAG_RE = /(?:^|\s)(?:-F|--form|--data-binary|--upload-file|-
 const GLOBAL_ATT_ID_RE = /\batt_[A-Za-z0-9_-]{4,}\b/g;
 const EXPLICIT_TRUNCATION_MARKER_RE = /\[\s*truncated\s*\]|<\s*truncated[^>]*>|\btruncated\s+output\b/i;
 const TRAILING_ELLIPSIS_RE = /(?:…|\.\.\.)\s*["']?\s*[}\]]?\s*$/;
-const BEARER_TOKEN_RE = /(Authorization\s*:\s*Bearer\s+)[^\s"'`]+/gi;
-
-function redactSecrets(text: string): string {
-  return text.replace(BEARER_TOKEN_RE, "$1[已脱敏]");
-}
 
 function clamp(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -334,6 +331,76 @@ function hasTruncationSignal(raw: unknown, rec: Record<string, unknown> | null, 
   return false;
 }
 
+function buildShellUploadCard(input: {
+  item: ToolCallTimelineItem;
+  command: string;
+  output: string;
+  taskId: string;
+  exitCode: number | null | undefined;
+}): PluginTimelineTransformResult | undefined {
+  if (input.item.status !== "completed") return undefined;
+  if (input.exitCode !== undefined && input.exitCode !== null && input.exitCode !== 0) {
+    return undefined;
+  }
+
+  const parsedOut = tryParseJson(input.output);
+  const { ids, meta } = extractAttachmentsFromSources([parsedOut.record], input.output);
+  if (ids.length === 0) return undefined;
+
+  const outTaskId =
+    asTrimmed(asRecord(parsedOut.record?.attachment)?.taskId) || asTrimmed(parsedOut.record?.taskId);
+  const resolvedTaskId =
+    (SAFE_ENTITY_ID_RE.test(input.taskId) ? input.taskId : "") ||
+    (SAFE_ENTITY_ID_RE.test(outTaskId) ? outTaskId : "");
+
+  const data: FolioToolCardData = {
+    action: "shell_upload",
+    status: "completed",
+    toolName: input.item.name || "shell",
+    callId: input.item.callId,
+    taskId: resolvedTaskId,
+    entityId: ids[0]!,
+    stageRunId: "",
+    commentKind: "",
+    commentStatus: "",
+    scopeLabel: "",
+    title: "上传任务附件",
+    body: "",
+    summary: "",
+    nextAction: "",
+    fromStage: "",
+    toStage: "",
+    briefKind: "",
+    briefApprovalEffect: "",
+    briefBottomLine: "",
+    briefSections: [],
+    briefDecisions: [],
+    evidenceKind: "",
+    evidenceStatus: "",
+    command: clamp(redactSecrets(input.command), 2000),
+    commitSha: "",
+    exitCode: input.exitCode ?? 0,
+    attachmentIds: ids,
+    attachmentsMeta: meta,
+    errorText: "",
+    rawPreview: clamp(redactSecrets(`$ ${input.command}\n\n${input.output}`), MAX_TIMELINE_RAW_CHARS),
+    truncated: hasTruncationSignal(input.output, parsedOut.record, parsedOut.truncatedJson),
+    isShellUpload: true,
+  };
+
+  return {
+    items: [
+      {
+        type: "plugin",
+        id: `folio-tool-${input.item.callId}`,
+        kind: FOLIO_TOOL_CARD_KIND,
+        version: FOLIO_TOOL_CARD_VERSION,
+        data,
+      },
+    ],
+  };
+}
+
 function transformShellUpload(item: ToolCallTimelineItem): PluginTimelineTransformResult | undefined {
   if (item.detail.type !== "shell") return undefined;
   if (item.status !== "completed") return undefined;
@@ -355,102 +422,54 @@ function transformShellUpload(item: ToolCallTimelineItem): PluginTimelineTransfo
     return undefined;
   }
 
-  const taskId = urlMatch[1];
-  const output = item.detail.output || "";
-  const parsedOut = tryParseJson(output);
-  const { ids, meta } = extractAttachmentsFromSources([parsedOut.record], output);
-  if (ids.length === 0) return undefined;
-
-  const data: FolioToolCardData = {
-    action: "shell_upload",
-    status: "completed",
-    toolName: item.name || "shell",
-    callId: item.callId,
-    taskId,
-    entityId: ids[0]!,
-    stageRunId: "",
-    commentKind: "",
-    commentStatus: "",
-    scopeLabel: "",
-    title: "上传任务附件",
-    body: "",
-    summary: "",
-    nextAction: "",
-    fromStage: "",
-    toStage: "",
-    briefKind: "",
-    briefApprovalEffect: "",
-    briefBottomLine: "",
-    briefSections: [],
-    briefDecisions: [],
-    evidenceKind: "",
-    evidenceStatus: "",
-    command: clamp(redactSecrets(command), 2000),
-    commitSha: "",
-    exitCode: item.detail.exitCode ?? 0,
-    attachmentIds: ids,
-    attachmentsMeta: meta,
-    errorText: "",
-    rawPreview: clamp(redactSecrets(`$ ${command}\n\n${output}`), MAX_TIMELINE_RAW_CHARS),
-    truncated: hasTruncationSignal(output, parsedOut.record, parsedOut.truncatedJson),
-    isShellUpload: true,
-  };
-
-  return {
-    items: [
-      {
-        type: "plugin",
-        id: `folio-tool-${item.callId}`,
-        kind: FOLIO_TOOL_CARD_KIND,
-        version: FOLIO_TOOL_CARD_VERSION,
-        data,
-      },
-    ],
-  };
+  return buildShellUploadCard({
+    item,
+    command,
+    output: item.detail.output || "",
+    taskId: urlMatch[1],
+    exitCode: item.detail.exitCode,
+  });
 }
 
 function buildErrorText(error: unknown): string {
   if (!error) return "";
-  if (typeof error === "string") return clamp(error, 1000);
+  if (typeof error === "string") return clamp(redactSecrets(error), 1000);
   const rec = asRecord(error);
-  if (rec && typeof rec.message === "string") return clamp(rec.message, 1000);
+  if (rec && typeof rec.message === "string") return clamp(redactSecrets(rec.message), 1000);
   try {
-    return clamp(JSON.stringify(error), 1000);
+    return clamp(redactSecrets(JSON.stringify(error)), 1000);
   } catch {
-    return clamp(String(error), 1000);
+    return clamp(redactSecrets(String(error)), 1000);
   }
 }
 
-/**
- * Pure Layer 1 timeline transformer.
- * Transforms only Folio's 5 MCP write/delivery actions and successful shell attachment uploads.
- * Read-only Folio tools, mcp-cli commands, and unrelated tools strictly return `undefined`.
- */
-export function transformFolioToolCall(input: {
+function buildActionCardResult(input: {
   item: ToolCallTimelineItem;
-  phase: "streaming" | "complete";
-}): PluginTimelineTransformResult | undefined {
-  const { item } = input;
-  if (item.detail.type === "shell") {
-    return transformShellUpload(item);
-  }
-  if (item.detail.type !== "unknown" && item.detail.type !== "plain_text") {
-    return undefined;
-  }
+  action: McpFolioAction;
+  toolName: string;
+  rawInput: unknown;
+  rawOutput: unknown;
+  shellCommand?: string;
+  shellExitCode?: number | null | undefined;
+  envTaskId?: string;
+  envStageRunId?: string;
+}): PluginTimelineTransformResult {
+  const { item, action, toolName, rawInput, rawOutput, shellCommand, shellExitCode, envTaskId, envStageRunId } = input;
+  const isShellCall = shellCommand !== undefined;
+  const normalizedExitCode = typeof shellExitCode === "number" ? shellExitCode : null;
+  const hasNonZeroExit = normalizedExitCode !== null && normalizedExitCode !== 0;
+  const effectiveStatus: FolioToolCardData["status"] =
+    item.status === "failed" || hasNonZeroExit ? "failed" : item.status;
+  const isFailed = effectiveStatus === "failed";
 
-  const rawInput = item.detail.type === "unknown" ? item.detail.input : item.detail.text;
-  const rawOutput = item.detail.type === "unknown" ? unwrapMcpOutput(item.detail.output) : undefined;
   const parsedInput = tryParseJson(rawInput);
   const parsedOutput = tryParseJson(rawOutput);
   const rawInputStr = typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput ?? "");
   const rawOutputStr = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput ?? "");
   const combinedRaw = `${rawInputStr}\n${rawOutputStr}`;
 
-  const action = matchMcpFolioAction(item, parsedInput.record, parsedOutput.record, combinedRaw);
-  if (!action) return undefined;
-
   const inp = parsedInput.record;
-  const out = parsedOutput.record;
+  const out = isFailed && isShellCall ? null : parsedOutput.record;
   const commentOut = asRecord(out?.comment);
   const briefOut = asRecord(out?.brief);
   const evidenceOut = asRecord(out?.evidence);
@@ -466,7 +485,8 @@ export function transformFolioToolCall(input: {
     asTrimmed(briefOut?.taskId) ||
     asTrimmed(evidenceOut?.taskId) ||
     asTrimmed(runOut?.taskId) ||
-    regexExtractJsonString(combinedRaw, "taskId");
+    (envTaskId ?? "") ||
+    regexExtractJsonString(isFailed && isShellCall ? rawInputStr : combinedRaw, "taskId");
   const taskId = SAFE_ENTITY_ID_RE.test(taskIdCandidate) ? taskIdCandidate : "";
 
   const stageRunId =
@@ -474,21 +494,26 @@ export function transformFolioToolCall(input: {
     asTrimmed(out?.stageRunId) ||
     asTrimmed(runOut?.id) ||
     asTrimmed(commentOut?.stageRunId) ||
-    regexExtractJsonString(combinedRaw, "stageRunId");
+    (envStageRunId ?? "") ||
+    regexExtractJsonString(isFailed && isShellCall ? rawInputStr : combinedRaw, "stageRunId");
 
+  const entityRawOutput = isFailed && isShellCall ? "" : rawOutputStr;
   const entityId =
     (action === "add_comment"
-      ? asTrimmed(commentOut?.id) || asTrimmed(out?.commentId) || (asTrimmed(out?.id).startsWith("cmt_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(rawOutputStr, "cmt")
+      ? asTrimmed(commentOut?.id) || asTrimmed(out?.commentId) || (asTrimmed(out?.id).startsWith("cmt_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(entityRawOutput, "cmt")
       : action === "submit_review_brief"
-        ? asTrimmed(briefOut?.id) || asTrimmed(out?.briefId) || (asTrimmed(out?.id).startsWith("brf_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(rawOutputStr, "brf")
+        ? asTrimmed(briefOut?.id) || asTrimmed(out?.briefId) || (asTrimmed(out?.id).startsWith("brf_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(entityRawOutput, "brf")
         : action === "add_evidence"
-          ? asTrimmed(evidenceOut?.id) || asTrimmed(out?.evidenceId) || (asTrimmed(out?.id).startsWith("evd_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(rawOutputStr, "evd")
-          : stageRunId || (asTrimmed(out?.id).startsWith("run_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(rawOutputStr, "run")) || "";
+          ? asTrimmed(evidenceOut?.id) || asTrimmed(out?.evidenceId) || (asTrimmed(out?.id).startsWith("evd_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(entityRawOutput, "evd")
+          : stageRunId || (asTrimmed(out?.id).startsWith("run_") ? asTrimmed(out?.id) : "") || regexExtractPrefixedId(entityRawOutput, "run")) || "";
 
-  const { ids: attachmentIds, meta: attachmentsMeta } = extractAttachmentsFromSources(
-    [inp, out, commentOut, briefOut, evidenceOut, inputBrief],
-    combinedRaw,
-  );
+  // Never extract att_* IDs from failed CLI output.
+  const { ids: attachmentIds, meta: attachmentsMeta } = isFailed && isShellCall
+    ? { ids: [], meta: [] }
+    : extractAttachmentsFromSources(
+        [inp, out, commentOut, briefOut, evidenceOut, inputBrief],
+        combinedRaw,
+      );
 
   const commentKind = asTrimmed(inp?.kind) || asTrimmed(commentOut?.kind);
   const commentStatus = asTrimmed(inp?.status) || asTrimmed(commentOut?.status);
@@ -554,7 +579,8 @@ export function transformFolioToolCall(input: {
     title = asTrimmed(src.title) || asTrimmed(evidenceOut?.title) || regexExtractJsonString(rawInputStr, "title");
     evidenceKind = asTrimmed(src.kind) || asTrimmed(evidenceOut?.kind);
     evidenceStatus = asTrimmed(src.status) || asTrimmed(evidenceOut?.status);
-    command = clamp(asTrimmed(src.command) || asTrimmed(evidenceOut?.command), 1000);
+    // Strictly isolate evidence.command to the verified command from JSON, never the outer folio CLI command.
+    command = clamp(redactSecrets(asTrimmed(src.command) || asTrimmed(evidenceOut?.command)), 1000);
     commitSha = asTrimmed(src.commitSha) || asTrimmed(src.commit) || asTrimmed(evidenceOut?.commitSha);
     body = clamp(
       asString(src.body) ||
@@ -571,20 +597,34 @@ export function transformFolioToolCall(input: {
   const inputTruncated = hasTruncationSignal(rawInput, inp, parsedInput.truncatedJson);
   const outputTruncated = hasTruncationSignal(rawOutput, out, parsedOutput.truncatedJson);
   const missingCoreContent =
-    item.status === "completed" &&
-    Boolean(taskId) &&
+    effectiveStatus === "completed" &&
     ((action === "add_comment" && !body) ||
       (action === "submit_review_brief" && (!briefBottomLine || briefSections.length === 0)) ||
       (action === "reject_stage" && !body) ||
       (action === "deliver_stage" && !summary) ||
       (action === "add_evidence" && !body && !title));
 
-  const truncated = inputTruncated || outputTruncated || missingCoreContent;
+  const truncated =
+    effectiveStatus === "failed" || effectiveStatus === "canceled"
+      ? false
+      : inputTruncated || outputTruncated || missingCoreContent;
+
+  const errorText = isFailed
+    ? buildErrorText(item.error) || (isShellCall ? clamp(redactSecrets(rawOutputStr.trim()), 1000) : "")
+    : buildErrorText(item.error);
+
+  const rawPreview = isShellCall
+    ? clamp(redactSecrets(`$ ${shellCommand}\n\n${rawOutputStr}`), MAX_TIMELINE_RAW_CHARS)
+    : redactSecrets(formatRawPreview(rawInput, rawOutput, item.error));
+
+  const exitCode = isShellCall
+    ? normalizedExitCode ?? (effectiveStatus === "completed" ? 0 : null)
+    : null;
 
   const data: FolioToolCardData = {
     action,
-    status: item.status,
-    toolName: item.mcp?.tool || item.name || action,
+    status: effectiveStatus,
+    toolName,
     callId: item.callId,
     taskId,
     entityId,
@@ -607,11 +647,11 @@ export function transformFolioToolCall(input: {
     evidenceStatus,
     command,
     commitSha,
-    exitCode: null,
+    exitCode,
     attachmentIds,
     attachmentsMeta,
-    errorText: buildErrorText(item.error),
-    rawPreview: formatRawPreview(rawInput, rawOutput, item.error),
+    errorText,
+    rawPreview,
     truncated,
     isShellUpload: false,
   };
@@ -627,4 +667,68 @@ export function transformFolioToolCall(input: {
       },
     ],
   };
+}
+
+/**
+ * Pure Layer 1 timeline transformer.
+ * Transforms Folio's 5 write/delivery actions (MCP or `folio tool call`) and successful
+ * attachment uploads (`folio attachment upload` or direct HTTP POST upload).
+ * Read-only Folio tools, help/ops subcommands, downloads, mcp-cli, compound commands,
+ * and unrelated tools strictly return `undefined`.
+ */
+export function transformFolioToolCall(input: {
+  item: ToolCallTimelineItem;
+  phase: "streaming" | "complete";
+}): PluginTimelineTransformResult | undefined {
+  const { item } = input;
+  if (item.detail.type === "shell") {
+    const command = item.detail.command || "";
+    const cli = parseFolioCliCommand(command);
+    if (cli) {
+      if (cli.kind === "passthrough") return undefined;
+      if (cli.kind === "attachment_upload") {
+        return buildShellUploadCard({
+          item,
+          command,
+          output: item.detail.output || "",
+          taskId: cli.taskId || cli.envTaskId,
+          exitCode: item.detail.exitCode,
+        });
+      }
+      return buildActionCardResult({
+        item,
+        action: cli.action,
+        toolName: cli.action,
+        rawInput: cli.rawInput,
+        rawOutput: item.detail.output || "",
+        shellCommand: command,
+        shellExitCode: item.detail.exitCode,
+        envTaskId: cli.envTaskId,
+        envStageRunId: cli.envStageRunId,
+      });
+    }
+    return transformShellUpload(item);
+  }
+  if (item.detail.type !== "unknown" && item.detail.type !== "plain_text") {
+    return undefined;
+  }
+
+  const rawInput = item.detail.type === "unknown" ? item.detail.input : item.detail.text;
+  const rawOutput = item.detail.type === "unknown" ? unwrapMcpOutput(item.detail.output) : undefined;
+  const parsedInput = tryParseJson(rawInput);
+  const parsedOutput = tryParseJson(rawOutput);
+  const rawInputStr = typeof rawInput === "string" ? rawInput : JSON.stringify(rawInput ?? "");
+  const rawOutputStr = typeof rawOutput === "string" ? rawOutput : JSON.stringify(rawOutput ?? "");
+  const combinedRaw = `${rawInputStr}\n${rawOutputStr}`;
+
+  const action = matchMcpFolioAction(item, parsedInput.record, parsedOutput.record, combinedRaw);
+  if (!action) return undefined;
+
+  return buildActionCardResult({
+    item,
+    action,
+    toolName: item.mcp?.tool || item.name || action,
+    rawInput,
+    rawOutput,
+  });
 }

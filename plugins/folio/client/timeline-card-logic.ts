@@ -86,7 +86,7 @@ export function evidenceKindLabel(kind: string): string {
 }
 
 export function cardChromeForData(data: FolioToolCardData, hydratedState?: "loading" | "degraded" | "idle"): CardChromeMeta {
-  const isShell = data.action === "shell_upload";
+  const isShell = data.isShellUpload || data.exitCode !== null;
   const rawToggleLabel = isShell ? "原始命令" : "原始参数";
   const folioLinkLabel = data.action === "submit_review_brief" ? "前往 Folio 审阅 ↗" : "打开 Folio ↗";
 
@@ -318,7 +318,11 @@ export function shouldTriggerHydrate(input: {
   if (input.showShellFallbackOnly || !input.effectiveTaskId) {
     return { needed: false, needContent: false };
   }
-  if (input.data.status === "running") {
+  if (
+    input.data.status === "running" ||
+    input.data.status === "failed" ||
+    input.data.status === "canceled"
+  ) {
     return { needed: false, needContent: false };
   }
   const needContent = input.data.truncated && !input.data.isShellUpload;
