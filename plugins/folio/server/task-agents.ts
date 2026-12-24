@@ -11,7 +11,7 @@ import type { FetchLike } from "./probe.js";
 
 const MAX_LOCAL_PAGES = 10;
 const LOCAL_PAGE_SIZE = 100;
-const MAX_EXTRA_LOOKUPS = 20;
+export const MAX_EXTRA_LOOKUPS = 20;
 
 const TIMEOUT_DETAIL = "读取 Folio 任务详情超时。";
 const NETWORK_DETAIL = "连不上 Folio 任务详情接口。";
@@ -42,6 +42,8 @@ export type ParsedFolioStage = {
   id: string;
   name: string;
   kind?: string;
+  status?: string;
+  roleName?: string;
   position: number | null;
   archived: boolean;
 };
@@ -50,7 +52,9 @@ export type ParsedFolioRun = {
   id: string;
   taskStageId: string;
   attempt: number | null;
+  kind?: string;
   status: string;
+  roleName?: string;
   connectionId: string;
   paseoAgentId: string;
   paseoAgentTitle: string;
@@ -59,12 +63,27 @@ export type ParsedFolioRun = {
   finishedAt: string;
 };
 
+export type ParsedFolioTaskSummary = {
+  projectId: string;
+  projectName: string;
+  status: string;
+  workflowState: string;
+  priority: string;
+  currentStageId: string;
+  nextAction: string;
+  description: string;
+  updatedAt: string;
+  externalUrl: string;
+};
+
 export type ParsedFolioTaskDetail = {
   taskId: string;
   taskTitle: string;
   sourceAgentId: string | null;
+  task?: ParsedFolioTaskSummary;
   stages: ParsedFolioStage[];
   runs: ParsedFolioRun[];
+  allRuns?: ParsedFolioRun[];
 };
 
 export type PaseoAgentsListLike = {
@@ -136,10 +155,14 @@ function parseStages(raw: unknown, archived: boolean): ParsedFolioStage[] | null
     const id = asTrimmedString(record.id);
     if (!id) continue;
     const kind = asTrimmedString(record.kind);
+    const status = asTrimmedString(record.status);
+    const roleName = asTrimmedString(record.roleName);
     stages.push({
       id,
       name: asTrimmedString(record.name),
       ...(kind ? { kind } : {}),
+      ...(status ? { status } : {}),
+      ...(roleName ? { roleName } : {}),
       position: asFiniteNumber(record.position),
       archived,
     });
@@ -164,23 +187,29 @@ export function parseFolioTaskDetail(
   if (!Array.isArray(rawRuns)) return { ok: false };
 
   const runs: ParsedFolioRun[] = [];
+  const allRuns: ParsedFolioRun[] = [];
   for (const entry of rawRuns) {
     const record = jsonRecord(entry);
     if (!record) return { ok: false };
     const paseoAgentId = asTrimmedString(record.paseoAgentId);
-    if (!paseoAgentId) continue;
-    runs.push({
+    const kind = asTrimmedString(record.kind);
+    const roleName = asTrimmedString(record.roleName);
+    const parsedRun: ParsedFolioRun = {
       id: asTrimmedString(record.id),
       taskStageId: asTrimmedString(record.taskStageId),
       attempt: asFiniteNumber(record.attempt),
+      ...(kind ? { kind } : {}),
       status: asTrimmedString(record.status),
+      ...(roleName ? { roleName } : {}),
       connectionId: asTrimmedString(record.connectionId),
       paseoAgentId,
       paseoAgentTitle: asTrimmedString(record.paseoAgentTitle),
       provider: asTrimmedString(record.provider),
       startedAt: asTrimmedString(record.startedAt),
       finishedAt: asTrimmedString(record.finishedAt),
-    });
+    };
+    allRuns.push(parsedRun);
+    if (paseoAgentId) runs.push(parsedRun);
   }
 
   return {
@@ -189,8 +218,21 @@ export function parseFolioTaskDetail(
       taskId,
       taskTitle: asTrimmedString(task.title),
       sourceAgentId: parseSourceAgentId(asTrimmedString(task.description)),
+      task: {
+        projectId: asTrimmedString(task.projectId),
+        projectName: asTrimmedString(task.projectName),
+        status: asTrimmedString(task.status),
+        workflowState: asTrimmedString(task.workflowState),
+        priority: asTrimmedString(task.priority),
+        currentStageId: asTrimmedString(task.currentStageId),
+        nextAction: asTrimmedString(task.nextAction),
+        description: asTrimmedString(task.description),
+        updatedAt: asTrimmedString(task.updatedAt),
+        externalUrl: asTrimmedString(task.externalUrl),
+      },
       stages: [...activeStages, ...archivedStages],
       runs,
+      allRuns,
     },
   };
 }
@@ -257,7 +299,7 @@ export async function collectLocalTaskAgents(input: {
   return results;
 }
 
-async function fetchSingleLocalAgent(
+export async function fetchSingleLocalAgent(
   paseo: PaseoAgentsListLike | null | undefined,
   agentId: string,
 ): Promise<LocalAgentSnapshot | null> {

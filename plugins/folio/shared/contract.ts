@@ -46,9 +46,11 @@ export type FolioStatus = z.infer<typeof folioStatusSchema>;
 export const folioBoardTaskSchema = z.object({
   id: z.string(),
   title: z.string(),
+  projectId: z.string().optional(),
   projectName: z.string(),
   status: z.string(),
   workflowState: z.string(),
+  priority: z.string().optional(),
   nextAction: z.string(),
   updatedAt: z.string(),
   attention: z.object({

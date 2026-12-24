@@ -15,6 +15,10 @@ import {
   updateFolioTask,
 } from "./server/task-actions.js";
 import { collectLocalTaskAgents, loadFolioTaskAgents, mergeTaskAgents } from "./server/task-agents.js";
+import {
+  buildTaskDetailViewModel,
+  loadFolioTaskDetail as loadFolioTaskWorkbench,
+} from "./server/task-detail.js";
 import { createWakeService } from "./server/wake-service.js";
 import { createWakeStore } from "./server/wake-store.js";
 import { createWorkspaceStatesHub } from "./server/workspace-states.js";
@@ -33,6 +37,7 @@ import {
 } from "./shared/contract.js";
 import { buildSlashCommandSnapshots } from "./shared/template-shortcuts.js";
 import { folioTaskAgentsRpc } from "./shared/task-agents.js";
+import { folioTaskWorkbenchRpc } from "./shared/task-detail.js";
 import { pickAttachFields, taskCardData } from "./shared/create.js";
 import { folioWorkspaceStatesSub } from "./shared/workspace-states.js";
 
@@ -285,6 +290,36 @@ export default function contribute(server: PluginServerContext) {
     return loadFolioTaskAgents({
       taskId,
       currentAgentId: input.currentAgentId,
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      paseo: context.paseo,
+    });
+  });
+
+  server.handle(folioTaskWorkbenchRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const taskId = input.taskId.trim();
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      const [localAgents, host] = await Promise.all([
+        collectLocalTaskAgents({ paseo: context.paseo, taskId }).catch(() => []),
+        readHostIdentity(context.paseo),
+      ]);
+      return buildTaskDetailViewModel({
+        taskId,
+        hostLabel: host.hostLabel || host.hostId || "",
+        folioUrl: "",
+        folioState: "degraded",
+        folioMessage: site.message,
+        localAgents,
+        folioDetail: null,
+      });
+    }
+    return loadFolioTaskWorkbench({
+      taskId,
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,

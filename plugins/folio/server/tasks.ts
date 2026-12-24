@@ -82,12 +82,16 @@ export function parseTaskBoard(tasksBody: unknown, inboxBody: unknown): { ok: tr
     seen.add(id);
     const currentStageName = typeof record.currentStageName === "string" ? record.currentStageName.trim() : "";
     const currentStageKind = typeof record.currentStageKind === "string" ? record.currentStageKind.trim() : "";
+    const projectId = typeof record.projectId === "string" ? record.projectId.trim() : "";
+    const priority = typeof record.priority === "string" ? record.priority.trim() : "";
     items.push({
       id,
       title,
+      ...(projectId ? { projectId } : {}),
       projectName,
       status,
       workflowState,
+      ...(priority ? { priority } : {}),
       nextAction,
       updatedAt,
       attention: attention.get(id) ?? null,

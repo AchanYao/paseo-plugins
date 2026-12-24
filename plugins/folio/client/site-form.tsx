@@ -10,10 +10,28 @@ export function SiteForm({
   theme,
   layout,
   onSaved,
+  variant = "default",
+  onClose,
 }: {
-  theme: { colors: { foreground: string; foregroundMuted: string; surface2: string; accent: string; accentForeground: string; statusDanger: string; statusSuccess: string; statusWarning: string } };
+  theme: {
+    colors: {
+      foreground: string;
+      foregroundMuted: string;
+      surface0?: string;
+      surface1?: string;
+      surface2: string;
+      border?: string;
+      accent: string;
+      accentForeground: string;
+      statusDanger: string;
+      statusSuccess: string;
+      statusWarning: string;
+    };
+  };
   layout: { compact: boolean };
   onSaved: () => void;
+  variant?: "default" | "inline";
+  onClose?: () => void;
 }) {
   const settings = useSettings(folioSettings);
   const ready = settings.status === "ready" ? settings : null;
@@ -28,13 +46,17 @@ export function SiteForm({
     setUrl(ready.values.url);
     setHealthUrl(ready.values.healthUrl);
   }
+  const isInline = variant === "inline" && !layout.compact;
   const field = {
     color: theme.colors.foreground,
-    backgroundColor: theme.colors.surface2,
-    paddingHorizontal: 12,
-    paddingVertical: layout.compact ? 8 : 10,
-    borderRadius: 8,
-    fontSize: 14,
+    backgroundColor: isInline ? (theme.colors.surface0 ?? theme.colors.surface2) : theme.colors.surface2,
+    borderWidth: theme.colors.border ? 1 : 0,
+    borderColor: theme.colors.border ?? "transparent",
+    paddingHorizontal: 10,
+    paddingVertical: layout.compact ? 10 : isInline ? 6 : 10,
+    borderRadius: 6,
+    fontSize: 13,
+    minHeight: layout.compact ? 44 : 34,
   };
 
   if (settings.status === "loading") return <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>正在读取站点设置…</Text>;
@@ -74,6 +96,107 @@ export function SiteForm({
     onSaved();
   };
 
+  if (isInline) {
+    return (
+      <View
+        style={{
+          gap: 6,
+          paddingHorizontal: 16,
+          paddingVertical: 10,
+          backgroundColor: theme.colors.surface1 ?? theme.colors.surface2,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border ?? theme.colors.surface2,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8, flexWrap: "wrap" }}>
+          <View style={{ flex: 1.4, minWidth: 200, gap: 4 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>Folio 站点地址</Text>
+            <TextInput
+              value={url}
+              onChangeText={setUrl}
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="http://127.0.0.1:47321"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={field}
+            />
+          </View>
+          <View style={{ flex: 1, minWidth: 160, gap: 4 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>探测地址（可选）</Text>
+            <TextInput
+              value={healthUrl}
+              onChangeText={setHealthUrl}
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="留空则与站点地址一致"
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={field}
+            />
+          </View>
+          <View style={{ flex: 1.2, minWidth: 180, gap: 4 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>访问令牌（admin，不回显）</Text>
+            <TextInput
+              value={typedToken ?? ""}
+              onChangeText={setTypedToken}
+              autoCapitalize="none"
+              autoCorrect={false}
+              secureTextEntry
+              placeholder={settings.values.token ? "已保存令牌，输入新令牌可替换" : "可选：访问令牌"}
+              placeholderTextColor={theme.colors.foregroundMuted}
+              style={field}
+            />
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="保存并刷新"
+              disabled={settings.saving}
+              onPress={() => void save()}
+              style={{
+                paddingVertical: 7,
+                paddingHorizontal: 14,
+                minHeight: 34,
+                justifyContent: "center",
+                borderRadius: 6,
+                backgroundColor: theme.colors.accent,
+              }}
+            >
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                {settings.saving ? "保存中…" : "保存并刷新"}
+              </Text>
+            </Pressable>
+            {onClose ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="收起站点表单"
+                onPress={onClose}
+                style={{
+                  paddingVertical: 7,
+                  paddingHorizontal: 12,
+                  minHeight: 34,
+                  justifyContent: "center",
+                  borderRadius: 6,
+                  backgroundColor: theme.colors.surface0 ?? theme.colors.surface2,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border ?? theme.colors.surface2,
+                }}
+              >
+                <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}>收起</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+        {localError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{localError}</Text> : null}
+        {!localError && settings.saveError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>保存失败：{settings.saveError}</Text> : null}
+        {!localError && !settings.saveError && notice ? (
+          <Text style={{ color: notice === SITE_TOKEN_CLEARED ? theme.colors.statusWarning : theme.colors.statusSuccess, fontSize: 12 }}>
+            {notice}
+          </Text>
+        ) : null}
+      </View>
+    );
+  }
+
   return (
     <View style={{ gap: 8 }}>
       <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}>指定站点</Text>
@@ -109,17 +232,27 @@ export function SiteForm({
         style={field}
       />
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-        <Pressable accessibilityRole="button" accessibilityLabel="保存并刷新" disabled={settings.saving} onPress={() => void save()} style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 8, backgroundColor: theme.colors.accent }}>
+        <Pressable accessibilityRole="button" accessibilityLabel="保存并刷新" disabled={settings.saving} onPress={() => void save()} style={{ paddingVertical: 8, paddingHorizontal: 14, minHeight: layout.compact ? 44 : undefined, justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.accent }}>
           <Text style={{ color: theme.colors.accentForeground, fontSize: 14, fontWeight: "600" }}>{settings.saving ? "保存中…" : "保存并刷新"}</Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="清空令牌"
           onPress={() => setTypedToken("")}
-          style={{ paddingVertical: 8, paddingHorizontal: 14, borderRadius: 8, backgroundColor: theme.colors.surface2 }}
+          style={{ paddingVertical: 8, paddingHorizontal: 14, minHeight: layout.compact ? 44 : undefined, justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}
         >
           <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>清空令牌</Text>
         </Pressable>
+        {onClose ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="收起"
+            onPress={onClose}
+            style={{ paddingVertical: 8, paddingHorizontal: 14, minHeight: layout.compact ? 44 : undefined, justifyContent: "center", borderRadius: 8, backgroundColor: theme.colors.surface2 }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "500" }}>收起</Text>
+          </Pressable>
+        ) : null}
       </View>
       {localError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{localError}</Text> : null}
       {!localError && settings.saveError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>保存失败：{settings.saveError}</Text> : null}
