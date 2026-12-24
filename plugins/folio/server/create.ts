@@ -8,7 +8,7 @@ import type {
   FolioStatus,
   FolioTemplate,
 } from "../shared/contract.js";
-import { defaultProjectForWorkspace } from "../shared/create.js";
+import { resolveDefaultProject } from "../shared/create.js";
 import { composeTaskDescription, sourceFromCreateInput } from "../shared/source.js";
 import { missingTemplateMessage } from "../shared/template-shortcuts.js";
 import { resolveFolioAccess } from "./access.js";
@@ -472,12 +472,12 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
       };
     }
     if (!projectId) {
-      const project = defaultProjectForWorkspace(meta.projects, input.input.workspacePath ?? "");
-      if (!project) {
-        return { site: access.site, result: problem("invalid_input", "Folio 站点还没有项目，请先在 Folio 创建一个项目。") };
+      const resolved = resolveDefaultProject(meta.projects);
+      if (!resolved.ok) {
+        return { site: access.site, result: problem("invalid_input", resolved.message) };
       }
-      projectId = project.id;
-      projectName = project.name;
+      projectId = resolved.project.id;
+      projectName = resolved.project.name;
     } else {
       projectName = meta.projects.find((project) => project.id === projectId)?.name ?? "";
     }

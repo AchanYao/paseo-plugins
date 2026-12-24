@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import {
+  WAKE_HUMAN_ATTENTION_KINDS,
   WAKE_MAX_TERMINAL_HISTORY,
   WAKE_TERMINAL_KINDS,
   WAKE_WATCH_STATUSES,
@@ -11,6 +12,19 @@ import {
 } from "../shared/wake.js";
 
 export const WAKE_WATCHES_FILENAME = "wake-watches.json";
+
+export const wakePendingAttentionSchema = z.object({
+  key: z.string().min(1),
+  episode: z.number().int().min(1),
+  kind: z.enum(WAKE_HUMAN_ATTENTION_KINDS),
+  reason: z.string().default(""),
+  stageName: z.string().default(""),
+  message: z.string(),
+  attempts: z.number().int().min(0).default(0),
+  nextAttemptAt: z.string().nullable().default(null),
+  lastError: z.string().default(""),
+});
+export type WakePendingAttention = z.infer<typeof wakePendingAttentionSchema>;
 
 export const wakeWatchRecordSchema = z.object({
   taskId: z.string().min(1),
@@ -36,6 +50,10 @@ export const wakeWatchRecordSchema = z.object({
   message: z.string().default(""),
   deliveredAt: z.string().nullable().default(null),
   deliveredVia: z.enum(["sdk", "cli"]).nullable().default(null),
+  activeAttentionKey: z.string().nullable().default(null),
+  lastNotifiedAttentionKey: z.string().nullable().default(null),
+  attentionEpisode: z.number().int().min(0).default(0),
+  pendingAttention: wakePendingAttentionSchema.nullable().default(null),
 });
 export type WakeWatchRecord = z.infer<typeof wakeWatchRecordSchema>;
 

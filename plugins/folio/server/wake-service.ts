@@ -3,20 +3,29 @@ import {
   WAKE_MAX_DELIVERY_ATTEMPTS,
   WAKE_POLL_INTERVAL_MS,
   WAKE_WATCH_TTL_MS,
+  buildHumanAttentionKey,
+  classifyFolioTaskHumanAttention,
   classifyFolioTaskTerminal,
+  formatHumanWakeMessage,
   formatWakeMessage,
   hasFolioStageLabel,
+  humanWakeMessageId,
+  isEquivalentAttentionKey,
   isWakeActiveStatus,
   siteOriginOf,
   wakeBackoffMs,
   wakeMessageId,
+  type WakeHumanAttentionKind,
   type WakeTerminalKind,
 } from "../shared/wake.js";
 import type { FetchLike } from "./probe.js";
 import {
+  fetchWakeInbox,
   fetchWakeTaskDetail,
   fetchWakeTaskList,
+  selectHumanAttentionSummary,
   selectWakeSummary,
+  type WakeInboxItem,
   type WakeTaskDetail,
   type WakeTaskListItem,
 } from "./wake-api.js";
@@ -184,6 +193,78 @@ function buildWakeMessageFromTask(input: {
   });
 
   return { message, finalStatus, finalWorkflowState, endedStageName, summary };
+}
+
+function buildHumanAttentionFromTask(input: {
+  kind: WakeHumanAttentionKind;
+  taskId: string;
+  title: string;
+  projectName: string;
+  siteUrl: string;
+  listItem?: WakeTaskListItem | null;
+  inboxItem?: WakeInboxItem | null;
+  detail?: WakeTaskDetail | null;
+}): {
+  message: string;
+  reason: string;
+  stageName: string;
+} {
+  const title = input.detail?.title || input.listItem?.title || input.title || input.taskId;
+  const projectName = input.detail?.projectName || input.listItem?.projectName || input.projectName;
+  const status = input.detail?.status || input.listItem?.status || input.inboxItem?.status || "";
+  const workflowState =
+    input.detail?.workflowState || input.listItem?.workflowState || input.inboxItem?.workflowState || "";
+  const stageName =
+    input.inboxItem?.stageName ||
+    input.detail?.currentStageName ||
+    input.listItem?.currentStageName ||
+    input.detail?.endedStageName ||
+    "";
+  const reason = (input.inboxItem?.reason ?? "").trim() || input.kind;
+  const summary = selectHumanAttentionSummary({
+    inboxItem: input.inboxItem,
+    detail: input.detail,
+    listItem: input.listItem,
+  });
+  const message = formatHumanWakeMessage({
+    kind: input.kind,
+    reason,
+    taskId: input.taskId,
+    title,
+    projectName,
+    stageName,
+    status,
+    workflowState,
+    summary,
+    siteUrl: input.siteUrl,
+  });
+  return { message, reason, stageName };
+}
+
+function attentionKeyOf(input: {
+  kind: WakeHumanAttentionKind;
+  listItem?: WakeTaskListItem | null;
+  inboxItem?: WakeInboxItem | null;
+  detail?: WakeTaskDetail | null;
+}): string {
+  const stageId =
+    input.inboxItem?.currentStageId ||
+    input.detail?.currentStageId ||
+    input.listItem?.currentStageId ||
+    "";
+  const stageName =
+    input.inboxItem?.stageName ||
+    input.detail?.currentStageName ||
+    input.listItem?.currentStageName ||
+    input.detail?.endedStageName ||
+    "";
+  const runId =
+    input.inboxItem?.currentRunId ||
+    input.detail?.currentRunId ||
+    input.listItem?.currentRunId ||
+    "";
+  const reason = (input.inboxItem?.reason ?? "").trim() || input.kind;
+  return buildHumanAttentionKey({ stageId, stageName, runId, kind: input.kind, reason });
 }
 
 export function createWakeService(deps: WakeServiceDeps): WakeService {
@@ -424,6 +505,215 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
     }
   };
 
+  const deliverPendingAttention = async (
+    taskId: string,
+    options?: { bypassBackoff?: boolean },
+  ): Promise<void> => {
+    if (stopped || inFlightTaskIds.has(taskId)) return;
+    inFlightTaskIds.add(taskId);
+    try {
+      const watches = await deps.store.read();
+      const record = watches[taskId];
+      const pending = record?.pendingAttention ?? null;
+      if (!record || record.status !== "watching" || !pending) return;
+
+      const nowDate = now();
+      const nowMs = nowDate.getTime();
+      const nowIso = nowDate.toISOString();
+
+      if (pending.attempts >= WAKE_MAX_DELIVERY_ATTEMPTS) {
+        await deps.store.update((map) => {
+          const latest = map[taskId];
+          if (
+            !latest ||
+            latest.status !== "watching" ||
+            !latest.pendingAttention ||
+            latest.pendingAttention.key !== pending.key ||
+            latest.pendingAttention.episode !== pending.episode
+          ) {
+            return { changed: false, result: undefined };
+          }
+          map[taskId] = {
+            ...latest,
+            pendingAttention: null,
+            updatedAt: nowIso,
+            lastError: pending.lastError || "人工节点提醒投递失败达到上限，保留终态监听。",
+          };
+          return { changed: true, result: undefined };
+        });
+        return;
+      }
+
+      if (!options?.bypassBackoff && pending.nextAttemptAt) {
+        const nextMs = Date.parse(pending.nextAttemptAt);
+        if (Number.isFinite(nextMs) && nextMs > nowMs) return;
+      }
+
+      const markDelivered = async () => {
+        await deps.store.update((map) => {
+          const latest = map[taskId];
+          if (
+            !latest ||
+            latest.status !== "watching" ||
+            !latest.pendingAttention ||
+            latest.pendingAttention.key !== pending.key ||
+            latest.pendingAttention.episode !== pending.episode
+          ) {
+            return { changed: false, result: undefined };
+          }
+          map[taskId] = {
+            ...latest,
+            // Keep watching so subsequent human nodes and the final terminal wake still trigger.
+            status: "watching",
+            activeAttentionKey: pending.key,
+            lastNotifiedAttentionKey: pending.key,
+            pendingAttention: null,
+            updatedAt: now().toISOString(),
+            lastError: "",
+          };
+          return { changed: true, result: undefined };
+        });
+        cliRetryCounts.delete(`human:${taskId}`);
+      };
+
+      const markWatchSkipped = async (
+        status: "skipped_archived" | "skipped_missing" | "skipped_ineligible",
+        lastError: string,
+      ) => {
+        await deps.store.update((map) => {
+          const latest = map[taskId];
+          if (!latest || latest.status !== "watching") return { changed: false, result: undefined };
+          map[taskId] = {
+            ...latest,
+            status,
+            pendingAttention: null,
+            updatedAt: now().toISOString(),
+            nextAttemptAt: null,
+            lastError,
+          };
+          return { changed: true, result: undefined };
+        });
+      };
+
+      const markRetry = async (errMsg: string, opts?: { countAttempt?: boolean }) => {
+        const countAttempt = opts?.countAttempt !== false;
+        await deps.store.update((map) => {
+          const latest = map[taskId];
+          if (
+            !latest ||
+            latest.status !== "watching" ||
+            !latest.pendingAttention ||
+            latest.pendingAttention.key !== pending.key ||
+            latest.pendingAttention.episode !== pending.episode
+          ) {
+            return { changed: false, result: undefined };
+          }
+          if (countAttempt) {
+            const attempts = latest.pendingAttention.attempts + 1;
+            const exhausted = attempts >= WAKE_MAX_DELIVERY_ATTEMPTS;
+            const backoff = wakeBackoffMs(attempts);
+            map[taskId] = {
+              ...latest,
+              pendingAttention: exhausted
+                ? null
+                : {
+                    ...latest.pendingAttention,
+                    attempts,
+                    nextAttemptAt: new Date(now().getTime() + backoff).toISOString(),
+                    lastError: errMsg.slice(0, 300),
+                  },
+              updatedAt: now().toISOString(),
+              lastError: errMsg.slice(0, 300),
+            };
+          } else {
+            const retryKey = `human:${taskId}`;
+            const retryStep = (cliRetryCounts.get(retryKey) ?? 0) + 1;
+            cliRetryCounts.set(retryKey, retryStep);
+            const backoff = wakeBackoffMs(retryStep);
+            map[taskId] = {
+              ...latest,
+              pendingAttention: {
+                ...latest.pendingAttention,
+                nextAttemptAt: new Date(now().getTime() + backoff).toISOString(),
+                lastError: errMsg.slice(0, 300),
+              },
+              updatedAt: now().toISOString(),
+              lastError: errMsg.slice(0, 300),
+            };
+          }
+          return { changed: true, result: undefined };
+        });
+      };
+
+      const paseo = cachedPaseo;
+      if (paseo) {
+        const eligibility = await inspectWakeTargetEligibility(paseo, record.sourceAgentId);
+        if (eligibility === "archived") {
+          await markWatchSkipped("skipped_archived", "原会话已归档，跳过唤醒。");
+          return;
+        }
+        if (eligibility === "missing") {
+          await markWatchSkipped("skipped_missing", "原会话不存在或已删除，跳过唤醒。");
+          return;
+        }
+        if (eligibility === "ineligible") {
+          await markWatchSkipped("skipped_ineligible", "原会话为阶段或后台会话，跳过唤醒。");
+          return;
+        }
+        if (eligibility === "unknown") {
+          await markRetry("无法校验原会话状态，稍后重试。");
+          return;
+        }
+
+        const handle = paseo.agents?.ref?.(record.sourceAgentId);
+        if (!handle || typeof handle.send !== "function") {
+          await markRetry("Paseo SDK 缺少 agent.send 方法。");
+          return;
+        }
+        try {
+          await handle.send(pending.message, {
+            activeTurnBehavior: "queue",
+            messageId: humanWakeMessageId(record.taskId, record.sourceAgentId, pending.episode, pending.key),
+          });
+          await markDelivered();
+        } catch (error) {
+          const kind = classifyAgentError(error);
+          if (kind === "archived") {
+            await markWatchSkipped("skipped_archived", "原会话已归档，跳过唤醒。");
+            return;
+          }
+          if (kind === "missing") {
+            await markWatchSkipped("skipped_missing", "原会话不存在或已删除，跳过唤醒。");
+            return;
+          }
+          await markRetry(errorText(error) || "SDK 人工节点提醒投递失败。");
+        }
+        return;
+      }
+
+      const cliResult = await cliFallback({
+        sourceAgentId: record.sourceAgentId,
+        message: pending.message,
+        paseoHome: env.PASEO_HOME?.trim() || undefined,
+      });
+      if (cliResult.status === "sent") {
+        await markDelivered();
+      } else if (
+        cliResult.status === "skipped_archived" ||
+        cliResult.status === "skipped_missing" ||
+        cliResult.status === "skipped_ineligible"
+      ) {
+        await markWatchSkipped(cliResult.status, "原会话不可用，跳过唤醒。");
+      } else {
+        await markRetry(cliResult.error, { countAttempt: false });
+      }
+    } catch (error) {
+      log(`[folio] human wake delivery error (${taskId}): ${errorText(error)}`);
+    } finally {
+      inFlightTaskIds.delete(taskId);
+    }
+  };
+
   const flushPending = async (options?: { bypassBackoff?: boolean }): Promise<void> => {
     if (stopped) return;
     const watches = await deps.store.read();
@@ -433,6 +723,13 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
     for (const taskId of pendingIds) {
       if (stopped) break;
       await deliverWatch(taskId, options);
+    }
+    const attentionIds = Object.values(watches)
+      .filter((record) => record.status === "watching" && record.pendingAttention !== null)
+      .map((record) => record.taskId);
+    for (const taskId of attentionIds) {
+      if (stopped) break;
+      await deliverPendingAttention(taskId, options);
     }
     await syncTimerFromStore();
   };
@@ -459,7 +756,21 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
         await deliverWatch(record.taskId);
       }
 
-      const watching = active.filter((record) => record.status === "watching");
+      const pendingAttentions = active.filter(
+        (record) => record.status === "watching" && record.pendingAttention !== null,
+      );
+      for (const record of pendingAttentions) {
+        if (stopped) return;
+        await deliverPendingAttention(record.taskId);
+      }
+
+      const refreshedActive =
+        pendingAttentions.length > 0 ? await deps.store.read() : null;
+      const watching = (
+        refreshedActive
+          ? Object.values(refreshedActive).filter((record) => record.status === "watching")
+          : active.filter((record) => record.status === "watching")
+      );
       if (watching.length > 0 && !stopped) {
         const access = await deps.resolveAccess();
         if (!access.ok) {
@@ -472,28 +783,212 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
             return record.siteOrigin === currentOrigin;
           });
 
-          if (matching.length > 0) {
-            const listResult = await fetchWakeTaskList({
-              healthUrl: access.healthUrl,
-              token: access.token,
-              fetchImpl: deps.fetchImpl,
-              timeoutMs,
-              signal: controller.signal,
+          const transitionToTerminal = async (
+            record: WakeWatchRecord,
+            finalKind: WakeTerminalKind,
+            listItem: WakeTaskListItem | null,
+            detail: WakeTaskDetail | null,
+          ) => {
+            const payload = buildWakeMessageFromTask({
+              kind: finalKind,
+              taskId: record.taskId,
+              title: record.title,
+              projectName: record.projectName,
+              siteUrl: record.siteUrl || access.siteUrl,
+              listItem,
+              detail,
             });
+            const transitioned = await deps.store.update((map) => {
+              const latest = map[record.taskId];
+              if (!latest || latest.status !== "watching") return { changed: false, result: false };
+              map[record.taskId] = {
+                ...latest,
+                status: "pending_delivery",
+                updatedAt: now().toISOString(),
+                terminalKind: finalKind,
+                finalStatus: payload.finalStatus,
+                finalWorkflowState: payload.finalWorkflowState,
+                endedStageName: payload.endedStageName,
+                summary: payload.summary,
+                message: payload.message,
+                nextAttemptAt: null,
+                lastError: "",
+                activeAttentionKey: null,
+                pendingAttention: null,
+              };
+              return { changed: true, result: true };
+            });
+            if (transitioned) {
+              await deliverWatch(record.taskId, { bypassBackoff: true });
+            }
+          };
+
+          const markSkippedDeleted = async (taskId: string) => {
+            await deps.store.update((map) => {
+              const latest = map[taskId];
+              if (!latest || latest.status !== "watching") return { changed: false, result: undefined };
+              map[taskId] = {
+                ...latest,
+                status: "skipped_deleted",
+                updatedAt: now().toISOString(),
+                nextAttemptAt: null,
+                activeAttentionKey: null,
+                pendingAttention: null,
+                lastError: "任务在 Folio 中已不存在（404），停止监听。",
+              };
+              return { changed: true, result: undefined };
+            });
+          };
+
+          const clearAttention = async (taskId: string) => {
+            await deps.store.update((map) => {
+              const latest = map[taskId];
+              if (!latest || latest.status !== "watching") return { changed: false, result: undefined };
+              if (latest.activeAttentionKey === null && latest.pendingAttention === null) {
+                return { changed: false, result: undefined };
+              }
+              map[taskId] = {
+                ...latest,
+                activeAttentionKey: null,
+                pendingAttention: null,
+                updatedAt: now().toISOString(),
+              };
+              return { changed: true, result: undefined };
+            });
+          };
+
+          const queueHumanAttention = async (
+            record: WakeWatchRecord,
+            kind: WakeHumanAttentionKind,
+            key: string,
+            inboxAvailable: boolean,
+            listItem: WakeTaskListItem | null,
+            inboxItem: WakeInboxItem | null,
+            detail: WakeTaskDetail | null,
+          ) => {
+            const payload = buildHumanAttentionFromTask({
+              kind,
+              taskId: record.taskId,
+              title: record.title,
+              projectName: record.projectName,
+              siteUrl: record.siteUrl || access.siteUrl,
+              listItem,
+              inboxItem,
+              detail,
+            });
+            const queued = await deps.store.update((map) => {
+              const latest = map[record.taskId];
+              if (!latest || latest.status !== "watching") return { changed: false, result: false };
+              if (isEquivalentAttentionKey(latest.activeAttentionKey, key, { inboxAvailable })) {
+                return { changed: false, result: false };
+              }
+              const episode = (latest.attentionEpisode ?? 0) + 1;
+              map[record.taskId] = {
+                ...latest,
+                activeAttentionKey: key,
+                attentionEpisode: episode,
+                pendingAttention: {
+                  key,
+                  episode,
+                  kind,
+                  reason: payload.reason,
+                  stageName: payload.stageName,
+                  message: payload.message,
+                  attempts: 0,
+                  nextAttemptAt: null,
+                  lastError: "",
+                },
+                updatedAt: now().toISOString(),
+              };
+              return { changed: true, result: true };
+            });
+            if (queued) {
+              await deliverPendingAttention(record.taskId, { bypassBackoff: true });
+            }
+          };
+
+          if (matching.length > 0) {
+            const [listResult, inboxResult] = await Promise.all([
+              fetchWakeTaskList({
+                healthUrl: access.healthUrl,
+                token: access.token,
+                fetchImpl: deps.fetchImpl,
+                timeoutMs,
+                signal: controller.signal,
+              }),
+              fetchWakeInbox({
+                healthUrl: access.healthUrl,
+                token: access.token,
+                fetchImpl: deps.fetchImpl,
+                timeoutMs,
+                signal: controller.signal,
+              }),
+            ]);
             if (!listResult.ok) {
               consecutiveFailures += 1;
               nextDelay = wakeBackoffMs(consecutiveFailures);
             } else {
               consecutiveFailures = 0;
               const byId = new Map(listResult.items.map((item) => [item.id, item]));
+              const inboxById = new Map<string, WakeInboxItem>();
+              if (inboxResult.ok) {
+                for (const item of inboxResult.items) {
+                  if (!inboxById.has(item.taskId)) inboxById.set(item.taskId, item);
+                }
+              }
 
               for (const record of matching) {
                 if (stopped) return;
                 const listItem = byId.get(record.taskId) ?? null;
+                const inboxItem = inboxById.get(record.taskId) ?? null;
 
                 if (listItem) {
                   const listKind = classifyFolioTaskTerminal(listItem);
-                  if (!listKind) continue;
+                  if (listKind) {
+                    const detailResult = await fetchWakeTaskDetail({
+                      healthUrl: access.healthUrl,
+                      token: access.token,
+                      taskId: record.taskId,
+                      fetchImpl: deps.fetchImpl,
+                      timeoutMs,
+                      signal: controller.signal,
+                    });
+                    if (!detailResult.ok && detailResult.reason === "not_found") {
+                      await markSkippedDeleted(record.taskId);
+                      continue;
+                    }
+                    const detail = detailResult.ok ? detailResult.detail : null;
+                    const detailKind = detail ? classifyFolioTaskTerminal(detail) : null;
+                    if (detail && !detailKind) {
+                      // Task transitioned back to a non-terminal state between Phase 1 and Phase 2.
+                      continue;
+                    }
+                    await transitionToTerminal(record, detailKind ?? listKind, listItem, detail);
+                    continue;
+                  }
+
+                  const listAttention = classifyFolioTaskHumanAttention(listItem, inboxItem);
+                  if (!listAttention) {
+                    // Only clear when inbox succeeded; transient inbox failures must not wipe activeAttentionKey.
+                    if (inboxResult.ok) {
+                      await clearAttention(record.taskId);
+                    }
+                    continue;
+                  }
+
+                  const phase1StageId = inboxItem?.currentStageId || listItem.currentStageId || "";
+                  const phase1RunId = inboxItem?.currentRunId || listItem.currentRunId || "";
+                  const phase1HasFullIdentity = Boolean(phase1StageId && phase1RunId);
+                  const phase1Key = attentionKeyOf({ kind: listAttention, listItem, inboxItem });
+                  if (
+                    phase1HasFullIdentity &&
+                    isEquivalentAttentionKey(record.activeAttentionKey, phase1Key, {
+                      inboxAvailable: inboxResult.ok,
+                    })
+                  ) {
+                    // Already observed this exact episode (or equivalent degraded/recovered key).
+                    continue;
+                  }
 
                   const detailResult = await fetchWakeTaskDetail({
                     healthUrl: access.healthUrl,
@@ -504,62 +999,65 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
                     signal: controller.signal,
                   });
                   if (!detailResult.ok && detailResult.reason === "not_found") {
-                    await deps.store.update((map) => {
-                      const latest = map[record.taskId];
-                      if (!latest || latest.status !== "watching") return { changed: false, result: undefined };
-                      map[record.taskId] = {
-                        ...latest,
-                        status: "skipped_deleted",
-                        updatedAt: now().toISOString(),
-                        nextAttemptAt: null,
-                        lastError: "任务在 Folio 中已不存在（404），停止监听。",
-                      };
-                      return { changed: true, result: undefined };
-                    });
+                    await markSkippedDeleted(record.taskId);
                     continue;
                   }
-
                   const detail = detailResult.ok ? detailResult.detail : null;
-                  const detailKind = detail ? classifyFolioTaskTerminal(detail) : null;
-                  if (detail && !detailKind) {
-                    // Task transitioned back to a non-terminal state between Phase 1 and Phase 2.
-                    continue;
-                  }
-                  const finalKind = detailKind ?? listKind;
-                  const payload = buildWakeMessageFromTask({
-                    kind: finalKind,
-                    taskId: record.taskId,
-                    title: record.title,
-                    projectName: record.projectName,
-                    siteUrl: record.siteUrl || access.siteUrl,
-                    listItem,
-                    detail,
-                  });
-
-                  const transitioned = await deps.store.update((map) => {
-                    const latest = map[record.taskId];
-                    if (!latest || latest.status !== "watching") return { changed: false, result: false };
-                    map[record.taskId] = {
-                      ...latest,
-                      status: "pending_delivery",
-                      updatedAt: now().toISOString(),
-                      terminalKind: finalKind,
-                      finalStatus: payload.finalStatus,
-                      finalWorkflowState: payload.finalWorkflowState,
-                      endedStageName: payload.endedStageName,
-                      summary: payload.summary,
-                      message: payload.message,
-                      nextAttemptAt: null,
-                      lastError: "",
-                    };
-                    return { changed: true, result: true };
-                  });
-
-                  if (transitioned) {
-                    await deliverWatch(record.taskId, { bypassBackoff: true });
+                  if (detail) {
+                    const detailTerminal = classifyFolioTaskTerminal(detail);
+                    if (detailTerminal) {
+                      await transitionToTerminal(record, detailTerminal, listItem, detail);
+                      continue;
+                    }
+                    const detailAttention = classifyFolioTaskHumanAttention(detail, inboxItem);
+                    if (!detailAttention) {
+                      if (inboxResult.ok) {
+                        await clearAttention(record.taskId);
+                      }
+                      continue;
+                    }
+                    const detailKey = attentionKeyOf({
+                      kind: detailAttention,
+                      listItem,
+                      inboxItem,
+                      detail,
+                    });
+                    if (
+                      isEquivalentAttentionKey(record.activeAttentionKey, detailKey, {
+                        inboxAvailable: inboxResult.ok,
+                      })
+                    ) {
+                      continue;
+                    }
+                    await queueHumanAttention(
+                      record,
+                      detailAttention,
+                      detailKey,
+                      inboxResult.ok,
+                      listItem,
+                      inboxItem,
+                      detail,
+                    );
+                  } else {
+                    if (
+                      isEquivalentAttentionKey(record.activeAttentionKey, phase1Key, {
+                        inboxAvailable: inboxResult.ok,
+                      })
+                    ) {
+                      continue;
+                    }
+                    await queueHumanAttention(
+                      record,
+                      listAttention,
+                      phase1Key,
+                      inboxResult.ok,
+                      listItem,
+                      inboxItem,
+                      null,
+                    );
                   }
                 } else {
-                  // Missing from bulk list: verify with single-task endpoint whether deleted or terminal.
+                  // Missing from bulk list: verify with single-task endpoint whether deleted, terminal, or attention.
                   const detailResult = await fetchWakeTaskDetail({
                     healthUrl: access.healthUrl,
                     token: access.token,
@@ -570,55 +1068,43 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
                   });
                   if (!detailResult.ok) {
                     if (detailResult.reason === "not_found") {
-                      await deps.store.update((map) => {
-                        const latest = map[record.taskId];
-                        if (!latest || latest.status !== "watching") return { changed: false, result: undefined };
-                        map[record.taskId] = {
-                          ...latest,
-                          status: "skipped_deleted",
-                          updatedAt: now().toISOString(),
-                          nextAttemptAt: null,
-                          lastError: "任务在 Folio 中已不存在（404），停止监听。",
-                        };
-                        return { changed: true, result: undefined };
-                      });
+                      await markSkippedDeleted(record.taskId);
                     }
                     continue;
                   }
                   const detailKind = classifyFolioTaskTerminal(detailResult.detail);
-                  if (!detailKind) continue;
-
-                  const payload = buildWakeMessageFromTask({
-                    kind: detailKind,
-                    taskId: record.taskId,
-                    title: record.title,
-                    projectName: record.projectName,
-                    siteUrl: record.siteUrl || access.siteUrl,
+                  if (detailKind) {
+                    await transitionToTerminal(record, detailKind, null, detailResult.detail);
+                    continue;
+                  }
+                  const detailAttention = classifyFolioTaskHumanAttention(detailResult.detail, inboxItem);
+                  if (!detailAttention) {
+                    if (inboxResult.ok) {
+                      await clearAttention(record.taskId);
+                    }
+                    continue;
+                  }
+                  const detailKey = attentionKeyOf({
+                    kind: detailAttention,
+                    inboxItem,
                     detail: detailResult.detail,
                   });
-
-                  const transitioned = await deps.store.update((map) => {
-                    const latest = map[record.taskId];
-                    if (!latest || latest.status !== "watching") return { changed: false, result: false };
-                    map[record.taskId] = {
-                      ...latest,
-                      status: "pending_delivery",
-                      updatedAt: now().toISOString(),
-                      terminalKind: detailKind,
-                      finalStatus: payload.finalStatus,
-                      finalWorkflowState: payload.finalWorkflowState,
-                      endedStageName: payload.endedStageName,
-                      summary: payload.summary,
-                      message: payload.message,
-                      nextAttemptAt: null,
-                      lastError: "",
-                    };
-                    return { changed: true, result: true };
-                  });
-
-                  if (transitioned) {
-                    await deliverWatch(record.taskId, { bypassBackoff: true });
+                  if (
+                    isEquivalentAttentionKey(record.activeAttentionKey, detailKey, {
+                      inboxAvailable: inboxResult.ok,
+                    })
+                  ) {
+                    continue;
                   }
+                  await queueHumanAttention(
+                    record,
+                    detailAttention,
+                    detailKey,
+                    inboxResult.ok,
+                    null,
+                    inboxItem,
+                    detailResult.detail,
+                  );
                 }
               }
             }
@@ -708,6 +1194,10 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
         message: "",
         deliveredAt: null,
         deliveredVia: null,
+        activeAttentionKey: null,
+        lastNotifiedAttentionKey: null,
+        attentionEpisode: 0,
+        pendingAttention: null,
       };
       return { changed: true, result: true };
     });

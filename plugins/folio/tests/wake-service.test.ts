@@ -139,17 +139,20 @@ describe("wake-service", () => {
     service.stop();
   });
 
-  it("does not poll when idle, waits on waiting_human, then wakes once on terminal state with queue+messageId", async () => {
+  it("does not poll when idle, wakes once on waiting_human while staying watching, then wakes once on terminal state", async () => {
     const dir = await makeTempDir();
     const store = createWakeStore({ dataDir: dir });
     const { paseo, sends } = makeFakePaseo({ "agt-free": {} });
 
-    let phase: "waiting_human" | "done" = "waiting_human";
+    let phase: "running" | "waiting_human" | "done" = "running";
     const calls: string[] = [];
     const fetchImpl = vi.fn(async (url: string, init: RequestInit) => {
       calls.push(url);
       expect(init.redirect).toBe("manual");
       expect(init.credentials).toBe("omit");
+      if (url.endsWith("/api/agent/v1/inbox")) {
+        return jsonResponse({ items: [] });
+      }
       if (url.endsWith("/api/agent/v1/tasks")) {
         return jsonResponse({
           tasks: [
@@ -157,9 +160,9 @@ describe("wake-service", () => {
               id: "tsk_1",
               title: "自动唤醒任务",
               projectName: "paseo-plugin",
-              status: phase === "done" ? "done" : "awaiting_review",
-              workflowState: phase === "done" ? "completed" : "waiting_human",
-              nextAction: phase === "done" ? "已收尾" : "等待人工审批",
+              status: phase === "done" ? "done" : phase === "waiting_human" ? "awaiting_review" : "in_progress",
+              workflowState: phase === "done" ? "completed" : phase === "waiting_human" ? "waiting_human" : "running",
+              nextAction: phase === "done" ? "已收尾" : phase === "waiting_human" ? "等待人工审批" : "正在执行",
             },
           ],
         });
@@ -170,17 +173,24 @@ describe("wake-service", () => {
             id: "tsk_1",
             title: "自动唤醒任务",
             projectName: "paseo-plugin",
-            status: "done",
-            workflowState: "completed",
+            status: phase === "done" ? "done" : "awaiting_review",
+            workflowState: phase === "done" ? "completed" : "waiting_human",
           },
-          stages: [{ id: "stg_1", name: "归档与复盘", position: 5, status: "delivered" }],
+          stages: [
+            {
+              id: "stg_1",
+              name: phase === "done" ? "归档与复盘" : "人工审批",
+              position: 5,
+              status: phase === "done" ? "delivered" : "active",
+            },
+          ],
           runs: [
             {
               id: "run_1",
               taskStageId: "stg_1",
               attempt: 1,
               finishedAt: "2026-12-23T01:00:00.000Z",
-              deliverySummary: "PR 已合并并通过双端验收。",
+              deliverySummary: phase === "done" ? "PR 已合并并通过双端验收。" : "请审批方案。",
             },
           ],
           comments: [],
@@ -216,32 +226,42 @@ describe("wake-service", () => {
     });
     expect(reg.registered).toBe(true);
 
-    // Non-terminal waiting_human: Phase 1 only, NO detail fetch, NO send
-    await service.pollOnce();
-    expect(calls).toEqual(["https://folio.example/api/agent/v1/tasks"]);
-    expect(sends).toHaveLength(0);
-
-    // Transition to done: Phase 1 + Phase 2 detail + single queued send
-    phase = "done";
+    // Non-terminal running: Phase 1 only (tasks + inbox), NO detail fetch, NO send
     await service.pollOnce();
     expect(calls).toEqual([
       "https://folio.example/api/agent/v1/tasks",
-      "https://folio.example/api/agent/v1/tasks",
-      "https://folio.example/api/agent/v1/tasks/tsk_1",
+      "https://folio.example/api/agent/v1/inbox",
     ]);
+    expect(sends).toHaveLength(0);
+
+    // waiting_human: sends ONE human-attention wake and stays watching
+    phase = "waiting_human";
+    await service.pollOnce();
     expect(sends).toHaveLength(1);
-    expect(sends[0]?.agentId).toBe("agt-free");
-    expect(sends[0]?.options).toEqual({
+    expect(sends[0]?.text).toContain("[Folio 任务等待人工] 自动唤醒任务 (tsk_1)");
+    expect(sends[0]?.text).toContain("人工审批");
+    expect((await store.read()).tsk_1?.status).toBe("watching");
+
+    // Repeated poll in same human node: no duplicate
+    await service.pollOnce();
+    expect(sends).toHaveLength(1);
+
+    // Transition to done: Phase 1 + Phase 2 detail + single queued terminal send
+    phase = "done";
+    await service.pollOnce();
+    expect(sends).toHaveLength(2);
+    expect(sends[1]?.agentId).toBe("agt-free");
+    expect(sends[1]?.options).toEqual({
       activeTurnBehavior: "queue",
       messageId: "folio-wake:tsk_1:agt-free",
     });
-    expect(sends[0]?.text).toContain("[Folio 任务已完成] 自动唤醒任务 (tsk_1)");
-    expect(sends[0]?.text).toContain("归档与复盘");
-    expect(sends[0]?.text).toContain("PR 已合并并通过双端验收。");
+    expect(sends[1]?.text).toContain("[Folio 任务已完成] 自动唤醒任务 (tsk_1)");
+    expect(sends[1]?.text).toContain("归档与复盘");
+    expect(sends[1]?.text).toContain("PR 已合并并通过双端验收。");
 
     // Subsequent poll and fresh service instance after reload must never duplicate wake
     await service.pollOnce();
-    expect(sends).toHaveLength(1);
+    expect(sends).toHaveLength(2);
     service.stop();
 
     const reloaded = createWakeService({
@@ -257,7 +277,7 @@ describe("wake-service", () => {
     });
     reloaded.capturePaseo(paseo);
     await reloaded.pollOnce();
-    expect(sends).toHaveLength(1);
+    expect(sends).toHaveLength(2);
     expect(reloaded.hasActiveTimer()).toBe(false);
     reloaded.stop();
   });
@@ -359,6 +379,10 @@ describe("wake-service", () => {
         message: "[Folio 任务已完成] 冷启动任务 (tsk_cold)",
         deliveredAt: null,
         deliveredVia: null,
+        activeAttentionKey: null,
+        lastNotifiedAttentionKey: null,
+        attentionEpisode: 0,
+        pendingAttention: null,
       };
       return { changed: true, result: undefined };
     });
@@ -581,6 +605,10 @@ describe("wake-service", () => {
         message: "",
         deliveredAt: null,
         deliveredVia: null,
+        activeAttentionKey: null,
+        lastNotifiedAttentionKey: null,
+        attentionEpisode: 0,
+        pendingAttention: null,
       };
       map.tsk_no_origin = { ...base, taskId: "tsk_no_origin", title: "无站点", siteOrigin: "", status: "watching" };
       map.tsk_hidden_running = { ...base, taskId: "tsk_hidden_running", title: "仍在跑", siteOrigin: "https://folio.example", status: "watching" };

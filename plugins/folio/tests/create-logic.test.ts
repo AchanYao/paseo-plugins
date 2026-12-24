@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { findConversationAgentId, parseSlashArgs, validateCreateDraft } from "../client/create-logic.js";
-import { defaultProjectForWorkspace, matchProjectByWorkspace, startOutcome, taskCardData } from "../shared/create.js";
+import { resolveDefaultProject, startOutcome, taskCardData } from "../shared/create.js";
 import type { FolioProject } from "../shared/contract.js";
 
 function project(id: string, overrides: Partial<FolioProject> = {}): FolioProject {
@@ -100,7 +100,7 @@ describe("start presentation", () => {
   });
 });
 
-describe("workspace project matching", () => {
+describe("default project resolution", () => {
   const projects = [
     project("root", { defaultCwd: "/work", isDefault: true }),
     project("deep", { defaultCwd: "/work/main" }),
@@ -108,26 +108,16 @@ describe("workspace project matching", () => {
     project("blank", { defaultCwd: "" }),
   ];
 
-  it("picks the longest matching prefix with path boundaries", () => {
-    expect(matchProjectByWorkspace(projects, "/work/main")?.id).toBe("deep");
-    expect(matchProjectByWorkspace(projects, "/work/main/sub/")?.id).toBe("deep");
-    expect(matchProjectByWorkspace(projects, "/work/main2")?.id).toBe("root");
-    expect(matchProjectByWorkspace(projects, "/work")?.id).toBe("root");
-    expect(matchProjectByWorkspace(projects, "/elsewhere")).toBeNull();
-    expect(matchProjectByWorkspace(projects, "")).toBeNull();
-  });
-
-  it("normalizes Windows slashes and drive letter case", () => {
-    expect(matchProjectByWorkspace(projects, "c:\\repo\\sub\\dir")?.id).toBe("win");
-    expect(matchProjectByWorkspace(projects, "C:/Repo/")?.id).toBe("win");
-    expect(matchProjectByWorkspace(projects, "C:/Repository")).toBeNull();
-  });
-
-  it("falls back to the default project and then the first project", () => {
-    expect(defaultProjectForWorkspace(projects, "/work/main/x")?.id).toBe("deep");
-    expect(defaultProjectForWorkspace(projects, "/elsewhere")?.id).toBe("root");
-    expect(defaultProjectForWorkspace([project("first"), project("second")], "/elsewhere")?.id).toBe("first");
-    expect(defaultProjectForWorkspace([], "/work")).toBeNull();
+  it("selects only the unique default project without matching workspace paths or first project", () => {
+    expect(resolveDefaultProject(projects)).toEqual({ ok: true, project: projects[0] });
+    expect(resolveDefaultProject([project("first"), project("second")])).toMatchObject({ ok: false, reason: "none" });
+    expect(
+      resolveDefaultProject([
+        project("a", { isDefault: true }),
+        project("b", { isDefault: true }),
+      ]),
+    ).toMatchObject({ ok: false, reason: "multiple" });
+    expect(resolveDefaultProject([])).toMatchObject({ ok: false, reason: "none" });
   });
 });
 

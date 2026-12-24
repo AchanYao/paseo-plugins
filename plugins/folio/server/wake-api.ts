@@ -11,6 +11,23 @@ export type WakeTaskListItem = {
   completedAt: string;
   closedAt: string;
   updatedAt: string;
+  currentStageId?: string;
+  currentRunId?: string;
+  currentStageName?: string;
+  currentStageKind?: string;
+};
+
+export type WakeInboxItem = {
+  taskId: string;
+  reason: string;
+  status: string;
+  workflowState: string;
+  stageName: string;
+  stageKind: string;
+  currentStageId: string;
+  currentRunId: string;
+  detail: string;
+  briefSummary: string;
 };
 
 export type WakeTaskDetail = {
@@ -24,6 +41,10 @@ export type WakeTaskDetail = {
   closedAt: string;
   closeReason: string;
   endedStageName: string;
+  currentStageId?: string;
+  currentRunId?: string;
+  currentStageName?: string;
+  currentStageKind?: string;
   deliverySummary: string;
   errorSummary: string;
   commentSummary: string;
@@ -31,6 +52,10 @@ export type WakeTaskDetail = {
 
 export type WakeTaskListResult =
   | { ok: true; items: WakeTaskListItem[] }
+  | { ok: false; retryable: boolean; reason: "redirect" | "unauthorized" | "forbidden" | "timeout" | "network" | "server" | "unexpected"; message: string };
+
+export type WakeInboxResult =
+  | { ok: true; items: WakeInboxItem[] }
   | { ok: false; retryable: boolean; reason: "redirect" | "unauthorized" | "forbidden" | "timeout" | "network" | "server" | "unexpected"; message: string };
 
 export type WakeTaskDetailResult =
@@ -75,6 +100,10 @@ export function parseWakeTaskList(body: unknown): WakeTaskListItem[] | null {
     const id = asTrimmed(record.id);
     if (!id || seen.has(id)) continue;
     seen.add(id);
+    const currentStageId = asTrimmed(record.currentStageId);
+    const currentRunId = asTrimmed(record.currentRunId);
+    const currentStageName = asTrimmed(record.currentStageName);
+    const currentStageKind = asTrimmed(record.currentStageKind);
     items.push({
       id,
       title: asTrimmed(record.title),
@@ -85,6 +114,36 @@ export function parseWakeTaskList(body: unknown): WakeTaskListItem[] | null {
       completedAt: asTrimmed(record.completedAt),
       closedAt: asTrimmed(record.closedAt),
       updatedAt: asTrimmed(record.updatedAt),
+      ...(currentStageId ? { currentStageId } : {}),
+      ...(currentRunId ? { currentRunId } : {}),
+      ...(currentStageName ? { currentStageName } : {}),
+      ...(currentStageKind ? { currentStageKind } : {}),
+    });
+  }
+  return items;
+}
+
+export function parseWakeInbox(body: unknown): WakeInboxItem[] | null {
+  const root = jsonRecord(body);
+  const rawItems = root && Array.isArray(root.items) ? root.items : null;
+  if (!rawItems) return null;
+  const items: WakeInboxItem[] = [];
+  for (const entry of rawItems) {
+    const record = jsonRecord(entry);
+    if (!record) return null;
+    const taskId = asTrimmed(record.taskId);
+    if (!taskId) continue;
+    items.push({
+      taskId,
+      reason: asTrimmed(record.reason),
+      status: asTrimmed(record.status),
+      workflowState: asTrimmed(record.workflowState),
+      stageName: asTrimmed(record.stageName),
+      stageKind: asTrimmed(record.stageKind),
+      currentStageId: asTrimmed(record.currentStageId),
+      currentRunId: asTrimmed(record.currentRunId),
+      detail: asTrimmed(record.detail),
+      briefSummary: asTrimmed(record.briefSummary),
     });
   }
   return items;
@@ -186,6 +245,12 @@ export function parseWakeTaskDetail(body: unknown): WakeTaskDetail | null {
     asTrimmed(root.closeReason) ||
     "";
 
+  const currentStageId = asTrimmed(task.currentStageId);
+  const currentRunId = asTrimmed(task.currentRunId);
+  const currentStageObj = currentStageId ? allStages.find((stage) => stage.id === currentStageId) : undefined;
+  const currentStageName = asTrimmed(task.currentStageName) || currentStageObj?.name || "";
+  const currentStageKind = asTrimmed(task.currentStageKind);
+
   return {
     id,
     title: asTrimmed(task.title),
@@ -197,10 +262,35 @@ export function parseWakeTaskDetail(body: unknown): WakeTaskDetail | null {
     closedAt: asTrimmed(task.closedAt),
     closeReason,
     endedStageName,
+    ...(currentStageId ? { currentStageId } : {}),
+    ...(currentRunId ? { currentRunId } : {}),
+    ...(currentStageName ? { currentStageName } : {}),
+    ...(currentStageKind ? { currentStageKind } : {}),
     deliverySummary,
     errorSummary,
     commentSummary,
   };
+}
+
+/** Picks the most informative human-readable summary for a human-attention wake message. */
+export function selectHumanAttentionSummary(input: {
+  inboxItem?: WakeInboxItem | null;
+  detail?: WakeTaskDetail | null;
+  listItem?: WakeTaskListItem | null;
+}): string {
+  const candidates = [
+    input.inboxItem?.briefSummary ?? "",
+    input.inboxItem?.detail ?? "",
+    input.detail?.commentSummary ?? "",
+    input.detail?.deliverySummary ?? "",
+    input.detail?.nextAction ?? "",
+    input.listItem?.nextAction ?? "",
+  ];
+  for (const item of candidates) {
+    const trimmed = item.trim();
+    if (trimmed) return trimmed;
+  }
+  return "";
 }
 
 /** Picks the most informative human-readable summary for the task's terminal kind. */
@@ -312,6 +402,37 @@ export async function fetchWakeTaskList(input: {
   const items = parseWakeTaskList(res.body);
   if (!items) {
     return { ok: false, retryable: true, reason: "unexpected", message: "Folio 任务列表格式无法识别。" };
+  }
+  return { ok: true, items };
+}
+
+export async function fetchWakeInbox(input: {
+  healthUrl: string;
+  token: string;
+  fetchImpl?: FetchLike;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<WakeInboxResult> {
+  const res = await fetchJsonGet({
+    url: `${input.healthUrl}/api/agent/v1/inbox`,
+    token: input.token,
+    fetchImpl: input.fetchImpl ?? fetch,
+    timeoutMs: input.timeoutMs ?? 8_000,
+    signal: input.signal,
+  });
+  if (!res.ok) {
+    if (res.reason === "redirect") return { ok: false, retryable: false, reason: "redirect", message: res.message };
+    if (res.reason === "timeout") return { ok: false, retryable: true, reason: "timeout", message: res.message };
+    if (res.reason === "network") return { ok: false, retryable: true, reason: "network", message: res.message };
+    if (res.status === 401) return { ok: false, retryable: false, reason: "unauthorized", message: res.message };
+    if (res.status === 403) return { ok: false, retryable: false, reason: "forbidden", message: res.message };
+    if (res.status >= 500) return { ok: false, retryable: true, reason: "server", message: res.message };
+    if (res.status >= 400) return { ok: false, retryable: false, reason: "unexpected", message: res.message };
+    return { ok: false, retryable: true, reason: "unexpected", message: res.message };
+  }
+  const items = parseWakeInbox(res.body);
+  if (!items) {
+    return { ok: false, retryable: true, reason: "unexpected", message: "Folio 收件箱格式无法识别。" };
   }
   return { ok: true, items };
 }

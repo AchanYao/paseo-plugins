@@ -8,6 +8,12 @@ import { applyHostIdentity, readHostIdentity } from "./server/host.js";
 import { resolveFolioAccess } from "./server/access.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./server/site.js";
 import { appendTaskCard } from "./server/timeline.js";
+import {
+  addFolioTaskComment,
+  closeFolioTask,
+  loadFolioTaskDetail,
+  updateFolioTask,
+} from "./server/task-actions.js";
 import { collectLocalTaskAgents, loadFolioTaskAgents, mergeTaskAgents } from "./server/task-agents.js";
 import { createWakeService } from "./server/wake-service.js";
 import { createWakeStore } from "./server/wake-store.js";
@@ -18,6 +24,10 @@ import {
   folioCreateTaskRpc,
   folioSettings,
   folioStatusRpc,
+  folioTaskCloseRpc,
+  folioTaskCommentRpc,
+  folioTaskDetailRpc,
+  folioTaskUpdateRpc,
   folioTemplateShortcutsSub,
   folioWakeAttachRpc,
 } from "./shared/contract.js";
@@ -181,6 +191,75 @@ export default function contribute(server: PluginServerContext) {
       site: outcome.site,
       result: { ...outcome.result, timelineWarning },
     };
+  });
+  server.handle(folioTaskDetailRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return loadFolioTaskDetail({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+    });
+  });
+  server.handle(folioTaskCommentRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return addFolioTaskComment({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+      body: input.body,
+      kind: input.kind,
+    });
+  });
+  server.handle(folioTaskUpdateRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return updateFolioTask({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+      title: input.title,
+      description: input.description,
+      acceptanceCriteria: input.acceptanceCriteria,
+      nextAction: input.nextAction,
+      priority: input.priority,
+    });
+  });
+  server.handle(folioTaskCloseRpc, async (input, context) => {
+    wakeService.capturePaseo(context.paseo);
+    const read = await settings.read();
+    if (read.status !== "ready") {
+      const site = invalidSettingsStatus(read.error);
+      return { site, result: { state: "unavailable" as const, message: site.message } };
+    }
+    return closeFolioTask({
+      savedUrl: read.values.url,
+      savedHealthUrl: read.values.healthUrl,
+      savedToken: read.values.token,
+      env: process.env,
+      taskId: input.taskId,
+      reason: input.reason,
+      expectedRunId: input.expectedRunId,
+    });
   });
   server.handle(folioTaskAgentsRpc, async (input, context) => {
     wakeService.capturePaseo(context.paseo);

@@ -301,7 +301,7 @@ describe("createFolioTask", () => {
     expect(outcome.result).toMatchObject({ state: "created", started: false, startError: "", autoStart: false });
   });
 
-  it("resolves a project through workspace path or the default project before posting", async () => {
+  it("routes omitted projectId strictly to the unique default project before posting", async () => {
     const posted: Record<string, unknown>[] = [];
     const handler: FetchLike = async (url, init) => {
       if (url.endsWith("/health")) return health();
@@ -319,7 +319,7 @@ describe("createFolioTask", () => {
     };
     const matched = await createFolioTask({
       ...input(handler),
-      input: taskInput({ title: "按目录", workspacePath: "/work/main/sub/dir" }),
+      input: taskInput({ title: "落入唯一默认", workspacePath: "/work/main/sub/dir" }),
     });
     expect(posted[0]).toMatchObject({ projectId: "prj_main", autoStart: true });
     expect(matched.result).toMatchObject({
@@ -329,7 +329,7 @@ describe("createFolioTask", () => {
 
     const fallback = await createFolioTask({
       ...input(handler),
-      input: taskInput({ title: "按默认", workspacePath: "/elsewhere" }),
+      input: taskInput({ title: "其他目录仍落默认", workspacePath: "/elsewhere" }),
     });
     expect(posted[1]).toMatchObject({ projectId: "prj_main" });
     expect(fallback.result).toMatchObject({ state: "created", task: { projectId: "prj_main", projectName: "主项目" } });

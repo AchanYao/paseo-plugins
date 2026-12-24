@@ -266,6 +266,134 @@ export const folioWakeAttachRpc = defineRpc({
   output: z.object({ ok: z.boolean() }),
 });
 
+export const FOLIO_TASK_COMMENT_KINDS = [
+  "note",
+  "question",
+  "change_request",
+  "decision",
+  "review",
+  "handoff",
+] as const;
+export type FolioTaskCommentKind = (typeof FOLIO_TASK_COMMENT_KINDS)[number];
+
+export const FOLIO_TASK_PRIORITIES = ["none", "low", "medium", "high", "urgent"] as const;
+export type FolioTaskPriority = (typeof FOLIO_TASK_PRIORITIES)[number];
+
+const folioTaskActionProblemOptions = [
+  z.object({ state: z.literal("missing_token"), message: z.string() }),
+  z.object({ state: z.literal("unauthorized"), message: z.string() }),
+  z.object({ state: z.literal("forbidden"), message: z.string() }),
+  z.object({ state: z.literal("not_found"), message: z.string() }),
+  z.object({ state: z.literal("conflict"), message: z.string() }),
+  z.object({ state: z.literal("unavailable"), message: z.string() }),
+  z.object({ state: z.literal("unexpected"), message: z.string() }),
+  z.object({ state: z.literal("invalid_input"), message: z.string() }),
+] as const;
+
+export const folioTaskActionProblemSchema = z.discriminatedUnion("state", [...folioTaskActionProblemOptions]);
+export type FolioTaskActionProblem = z.infer<typeof folioTaskActionProblemSchema>;
+
+export const folioTaskCommentItemSchema = z.object({
+  id: z.string(),
+  seq: z.number(),
+  actorType: z.string(),
+  actorName: z.string(),
+  kind: z.string(),
+  body: z.string(),
+  summary: z.string(),
+  createdAt: z.string(),
+});
+export type FolioTaskCommentItem = z.infer<typeof folioTaskCommentItemSchema>;
+
+export const folioTaskDetailSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  description: z.string(),
+  acceptanceCriteria: z.string(),
+  nextAction: z.string(),
+  priority: z.string(),
+  status: z.string(),
+  workflowState: z.string(),
+  currentStageId: z.string(),
+  currentStageName: z.string(),
+  currentRunId: z.string().nullable(),
+  hasWorkflow: z.boolean(),
+  updatedAt: z.string(),
+  comments: z.array(folioTaskCommentItemSchema),
+});
+export type FolioTaskDetail = z.infer<typeof folioTaskDetailSchema>;
+
+export const folioTaskDetailRpc = defineRpc({
+  name: "folio.task_detail",
+  input: z.object({
+    taskId: z.string().min(1),
+  }),
+  output: z.object({
+    site: folioStatusSchema,
+    result: z.discriminatedUnion("state", [
+      z.object({ state: z.literal("ready"), detail: folioTaskDetailSchema }),
+      ...folioTaskActionProblemOptions,
+    ]),
+  }),
+});
+export type FolioTaskDetailResult = z.infer<typeof folioTaskDetailRpc.output>["result"];
+
+export const folioTaskCommentRpc = defineRpc({
+  name: "folio.task_comment",
+  input: z.object({
+    taskId: z.string().min(1),
+    body: z.string(),
+    kind: z.enum(FOLIO_TASK_COMMENT_KINDS).optional(),
+  }),
+  output: z.object({
+    site: folioStatusSchema,
+    result: z.discriminatedUnion("state", [
+      z.object({ state: z.literal("ok"), commentId: z.string(), createdAt: z.string() }),
+      ...folioTaskActionProblemOptions,
+    ]),
+  }),
+});
+export type FolioTaskCommentResult = z.infer<typeof folioTaskCommentRpc.output>["result"];
+
+export const folioTaskUpdateRpc = defineRpc({
+  name: "folio.task_update",
+  input: z.object({
+    taskId: z.string().min(1),
+    title: z.string().optional(),
+    description: z.string().optional(),
+    acceptanceCriteria: z.string().optional(),
+    nextAction: z.string().optional(),
+    priority: z.string().optional(),
+  }),
+  output: z.object({
+    site: folioStatusSchema,
+    result: z.discriminatedUnion("state", [
+      z.object({ state: z.literal("ok"), taskId: z.string(), title: z.string(), updatedAt: z.string() }),
+      ...folioTaskActionProblemOptions,
+    ]),
+  }),
+});
+export type FolioTaskUpdateResult = z.infer<typeof folioTaskUpdateRpc.output>["result"];
+
+export const folioTaskCloseRpc = defineRpc({
+  name: "folio.task_close",
+  input: z.object({
+    taskId: z.string().min(1),
+    reason: z.string(),
+    expectedRunId: z.string().nullable().optional(),
+  }),
+  output: z.object({
+    site: folioStatusSchema,
+    result: z.discriminatedUnion("state", [
+      z.object({ state: z.literal("ok"), taskId: z.string(), status: z.string(), closedAt: z.string() }),
+      ...folioTaskActionProblemOptions,
+    ]),
+  }),
+});
+export type FolioTaskCloseResult = z.infer<typeof folioTaskCloseRpc.output>["result"];
+
 export type SaveFolioSettings = (
   values: {
     url: string;

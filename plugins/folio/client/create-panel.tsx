@@ -17,7 +17,7 @@ import {
   folioCreateMetaRpc,
   folioCreateTaskRpc,
 } from "../shared/contract.js";
-import { pickAttachFields, taskCardData } from "../shared/create.js";
+import { pickAttachFields, resolveDefaultProject, taskCardData } from "../shared/create.js";
 import { hasFolioStageLabel } from "../shared/wake.js";
 import {
   ATTACH_MODE_OPTIONS,
@@ -216,6 +216,7 @@ export function FolioCreatePanel({
     templateChoiceDraft: templateChoice,
   });
   const selectedProjectId = selection.selectedProjectId;
+  const defaultProjectResolution = resolveDefaultProject(projects);
   const defaultTemplateId = selection.defaultTemplateId;
   const templateId = selection.selectedTemplateId;
   const missingPreselectedTemplateId = selection.missingPreselectedTemplateId;
@@ -396,6 +397,9 @@ export function FolioCreatePanel({
               })}
             </View>
           )}
+          {projects.length > 0 && !selectedProjectId && !defaultProjectResolution.ok ? (
+            <Text style={styles.warning}>{defaultProjectResolution.message}</Text>
+          ) : null}
 
           <Text style={styles.label}>流程模板</Text>
           {missingPreselectedTemplateId ? (

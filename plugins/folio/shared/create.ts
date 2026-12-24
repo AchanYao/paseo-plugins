@@ -14,40 +14,25 @@ export function startOutcome(input: { started: boolean; startError: string; auto
   return { label: "未启动", detail: "没有可用的流程模板，流程未启动。", tone: "warning" };
 }
 
-function normalizePath(path: string): string {
-  let value = path.trim().replace(/\\/g, "/");
-  if (!value) return "";
-  const drive = /^([a-zA-Z]):\//.exec(value);
-  if (drive?.[1]) value = `${drive[1].toLowerCase()}:${value.slice(2).toLowerCase()}`;
-  value = value.replace(/\/+$/, "");
-  return value || "/";
-}
+export const MISSING_DEFAULT_PROJECT_MESSAGE =
+  "Folio 站点未配置默认项目，请在提单时显式指定项目或先在 Folio 设置默认项目。";
+export const MULTIPLE_DEFAULT_PROJECTS_MESSAGE =
+  "Folio 站点存在多个默认项目，请显式指定目标项目。";
 
-function sameOrInside(candidate: string, root: string): boolean {
-  if (!root) return false;
-  if (candidate === root) return true;
-  if (root === "/") return candidate.startsWith("/");
-  return candidate.startsWith(`${root}/`);
-}
+export type DefaultProjectResolution =
+  | { ok: true; project: FolioProject }
+  | { ok: false; reason: "none" | "multiple"; message: string };
 
-/** Exact match wins; otherwise the longest defaultCwd that contains the workspace path. */
-export function matchProjectByWorkspace(projects: readonly FolioProject[], workspacePath: string): FolioProject | null {
-  const workspace = normalizePath(workspacePath);
-  if (!workspace) return null;
-  let best: { project: FolioProject; length: number } | null = null;
-  for (const project of projects) {
-    const root = normalizePath(project.defaultCwd);
-    if (!sameOrInside(workspace, root)) continue;
-    if (!best || root.length > best.length) best = { project, length: root.length };
+/** Resolves the unique `isDefault: true` project without workspace path guessing or first-project fallback. */
+export function resolveDefaultProject(projects: readonly FolioProject[]): DefaultProjectResolution {
+  const defaults = projects.filter((project) => project.isDefault === true);
+  if (defaults.length === 1) {
+    return { ok: true, project: defaults[0]! };
   }
-  return best?.project ?? null;
-}
-
-export function defaultProjectForWorkspace(projects: readonly FolioProject[], workspacePath: string): FolioProject | null {
-  if (projects.length === 0) return null;
-  const matched = matchProjectByWorkspace(projects, workspacePath);
-  if (matched) return matched;
-  return projects.find((project) => project.isDefault) ?? projects[0] ?? null;
+  if (defaults.length > 1) {
+    return { ok: false, reason: "multiple", message: MULTIPLE_DEFAULT_PROJECTS_MESSAGE };
+  }
+  return { ok: false, reason: "none", message: MISSING_DEFAULT_PROJECT_MESSAGE };
 }
 
 export function wakeOutcome(input: { wakeEnabled?: boolean; wakeNote?: string }): {

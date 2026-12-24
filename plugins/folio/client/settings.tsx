@@ -86,7 +86,7 @@ function ShortcutEditorCard({
     { value: MANUAL_TEMPLATE_OPTION, label: "手动输入模板 ID" },
   ];
   const projectOptions = [
-    { value: "", label: "自动（按工作区/默认项目）" },
+    { value: "", label: "站点默认项目" },
     ...projects.map((project) => ({
       value: project.id,
       label: project.isDefault ? `${project.name}（默认）` : project.name,
@@ -166,7 +166,7 @@ function ShortcutEditorCard({
       {projects.length > 0 && matchedProject ? (
         <SettingsSelect
           label="默认项目"
-          hint="留空则按当前工作区目录匹配，未命中时回退站点默认项目。"
+          hint="留空则直接落入 Folio 站点默认项目，不再按工作区目录推断。"
           value={draft.defaultProjectId}
           options={projectOptions}
           disabled={saving}
@@ -176,9 +176,9 @@ function ShortcutEditorCard({
         <SettingsInput
           key={`${draft.id}-${epoch}-proj`}
           label="默认项目 ID（可选）"
-          hint="留空则按当前工作区目录匹配，未命中时回退站点默认项目。"
+          hint="留空则直接落入 Folio 站点默认项目，不再按工作区目录推断。"
           initialValue={draft.defaultProjectId}
-          placeholder="留空自动匹配"
+          placeholder="留空则使用站点默认项目"
           disabled={saving}
           onChangeText={(defaultProjectId: string) => onChange({ ...draft, defaultProjectId })}
         />
@@ -518,7 +518,7 @@ function SettingsForm({
               const matchedProject = projects.find((proj) => proj.id === item.defaultProjectId);
               const projectLabel = item.defaultProjectId
                 ? matchedProject?.name || item.defaultProjectId
-                : "自动匹配";
+                : "站点默认项目";
               return (
                 <View
                   key={item.id}

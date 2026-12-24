@@ -12,6 +12,7 @@ import { folioBoardRpc } from "../shared/contract.js";
 import { buildFolioTaskUrl } from "../shared/url.js";
 import { openEnabledForStatus, siteModeLabel, statusColor, statusLabel, urlSourceLabel } from "./presentation.js";
 import { SiteForm } from "./site-form.js";
+import { TaskActionsPanel } from "./task-actions-panel.js";
 import {
   type TaskView,
   attentionText,
@@ -32,6 +33,7 @@ export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps &
   const loadBoard = useRpc(folioBoardRpc);
   const [view, setView] = useState<TaskView>("active");
   const [formOpen, setFormOpen] = useState(false);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
   const [openError, setOpenError] = useState("");
   const [copyError, setCopyError] = useState("");
   const query = useQuery({
@@ -156,6 +158,7 @@ export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps &
           ) : null}
           {presented.tasks.map((task) => {
             const taskTarget = buildFolioTaskUrl(site.url, task.id);
+            const expanded = expandedTaskId === task.id;
             return (
               <View key={task.id} style={styles.card}>
                 <Text style={styles.taskTitle} selectable>{task.title}</Text>
@@ -178,7 +181,19 @@ export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps &
                   >
                     <Text style={styles.buttonText}>打开任务</Text>
                   </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={expanded ? `收起操作 ${task.title}` : `展开操作 ${task.title}`}
+                    accessibilityState={{ expanded }}
+                    onPress={() => setExpandedTaskId(expanded ? null : task.id)}
+                    style={[styles.button, styles.secondary]}
+                  >
+                    <Text style={styles.secondaryText}>{expanded ? "收起操作" : "评论 / 编辑 / 关闭"}</Text>
+                  </Pressable>
                 </View>
+                {expanded ? (
+                  <TaskActionsPanel taskId={task.id} taskStatus={task.status} theme={theme} layout={layout} />
+                ) : null}
               </View>
             );
           })}
@@ -262,7 +277,7 @@ export function FolioScreen({ theme, layout, openSettings }: PluginScreenProps &
           {openError ? <Text style={styles.error}>{openError}</Text> : null}
           {copyError ? <Text style={styles.error}>{copyError}</Text> : null}
           <Text style={styles.hint}>
-            任务状态来自 Folio 的任务列表和收件箱。这个页面只读；新建任务可在对话输入栏输入 /folio，或用命令面板打开“新建 Folio 任务”。
+            任务状态来自 Folio 的任务列表和收件箱。可在卡片内展开评论、编辑基础信息或关闭任务（阶段审批/打回请到 Folio 网页处理）；新建任务可在对话输入栏输入 /folio，或用命令面板打开“新建 Folio 任务”。
           </Text>
           <Text style={styles.hint}>
             未保存站点时，会先用 FOLIO_PLUGIN_URL、FOLIO_BASE_URL 或本机 Folio 配置里的地址。远程站点由你自己的服务提供；这个插件不启动、不停止、也不托管 Folio。

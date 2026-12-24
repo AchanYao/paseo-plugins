@@ -1,3 +1,5 @@
+import { buildFolioTaskUrl } from "./url.js";
+
 export const FOLIO_STAGE_LABELS = [
   "folio.task_id",
   "folio.run_id",
@@ -7,6 +9,29 @@ export const FOLIO_STAGE_LABELS = [
 
 export const WAKE_TERMINAL_KINDS = ["completed", "closed", "failed", "blocked"] as const;
 export type WakeTerminalKind = (typeof WAKE_TERMINAL_KINDS)[number];
+
+export const WAKE_HUMAN_ATTENTION_KINDS = [
+  "waiting_human",
+  "awaiting_review",
+  "needs_check",
+  "awaiting_delivery",
+  "permission",
+] as const;
+export type WakeHumanAttentionKind = (typeof WAKE_HUMAN_ATTENTION_KINDS)[number];
+
+const TERMINAL_INBOX_REASONS = new Set(["workflow_failed", "blocked"]);
+const HUMAN_INBOX_REASONS = new Set<string>([
+  "awaiting_review",
+  "awaiting_delivery",
+  "needs_check",
+  "permission",
+]);
+const HUMAN_WORKFLOW_STATES = new Set<string>([
+  "waiting_human",
+  "awaiting_review",
+  "needs_check",
+  "awaiting_delivery",
+]);
 
 export const WAKE_WATCH_STATUSES = [
   "watching",
@@ -45,6 +70,78 @@ export function isWakeActiveStatus(status: WakeWatchStatus): boolean {
 
 export function wakeMessageId(taskId: string, sourceAgentId: string): string {
   return `folio-wake:${taskId.trim()}:${sourceAgentId.trim()}`;
+}
+
+function shortKeyHash(input: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+export function buildHumanAttentionKey(input: {
+  stageId?: string | null;
+  stageName?: string | null;
+  runId?: string | null;
+  kind: WakeHumanAttentionKind;
+  reason?: string | null;
+}): string {
+  const stagePart = (input.stageId ?? "").trim() || (input.stageName ?? "").trim() || "-";
+  const runPart = (input.runId ?? "").trim() || "-";
+  const reasonPart = normLower(input.reason) || input.kind;
+  return `${stagePart}|${runPart}|${input.kind}|${reasonPart}`;
+}
+
+export function parseHumanAttentionKey(key: string): {
+  stagePart: string;
+  runPart: string;
+  kind: string;
+  reason: string;
+} | null {
+  const parts = key.split("|");
+  if (parts.length !== 4) return null;
+  return {
+    stagePart: parts[0] ?? "-",
+    runPart: parts[1] ?? "-",
+    kind: parts[2] ?? "",
+    reason: parts[3] ?? "",
+  };
+}
+
+/**
+ * Determines whether `nextKey` represents the same active human-attention episode as `activeKey`,
+ * reconciling transient `inbox` outages (fallback `waiting_human` <-> `awaiting_review`) on the same `(stage, run)`.
+ */
+export function isEquivalentAttentionKey(
+  activeKey: string | null | undefined,
+  nextKey: string,
+  options?: { inboxAvailable?: boolean },
+): boolean {
+  if (!activeKey) return false;
+  if (activeKey === nextKey) return true;
+  const prev = parseHumanAttentionKey(activeKey);
+  const next = parseHumanAttentionKey(nextKey);
+  if (!prev || !next) return false;
+  const hasIdentity = prev.stagePart !== "-" || prev.runPart !== "-";
+  if (!hasIdentity) return false;
+  if (prev.stagePart !== next.stagePart || prev.runPart !== next.runPart) return false;
+  if (options?.inboxAvailable === false) return true;
+  const pair = new Set([prev.kind, next.kind]);
+  if (pair.has("waiting_human") && pair.has("awaiting_review")) {
+    return true;
+  }
+  return false;
+}
+
+export function humanWakeMessageId(
+  taskId: string,
+  sourceAgentId: string,
+  episode: number,
+  key: string,
+): string {
+  return `folio-wake-human:${taskId.trim()}:${sourceAgentId.trim()}:e${episode}-${shortKeyHash(key)}`;
 }
 
 export function siteOriginOf(url: string): string {
@@ -99,6 +196,57 @@ export function classifyFolioTaskTerminal(task: WakeTaskStateLike): WakeTerminal
   if (status === "blocked" || workflowState === "blocked") {
     return "blocked";
   }
+  return null;
+}
+
+export type WakeInboxStateLike = {
+  reason?: string | null;
+  workflowState?: string | null;
+  status?: string | null;
+  stageKind?: string | null;
+};
+
+export const WAKE_HUMAN_ATTENTION_LABELS: Record<WakeHumanAttentionKind, string> = {
+  waiting_human: "等待人工处理",
+  awaiting_review: "等待审查/拍板",
+  needs_check: "待核查",
+  awaiting_delivery: "待补交付",
+  permission: "权限阻塞",
+};
+
+/**
+ * Classifies whether a Folio task currently requires human attention.
+ * Terminal states always take priority and return null here.
+ */
+export function classifyFolioTaskHumanAttention(
+  task: WakeTaskStateLike,
+  inboxItem?: WakeInboxStateLike | null,
+): WakeHumanAttentionKind | null {
+  if (classifyFolioTaskTerminal(task)) return null;
+
+  const inboxReason = normLower(inboxItem?.reason);
+  if (TERMINAL_INBOX_REASONS.has(inboxReason)) return null;
+
+  if (HUMAN_INBOX_REASONS.has(inboxReason)) {
+    return inboxReason as WakeHumanAttentionKind;
+  }
+
+  const taskWorkflow = normLower(task.workflowState);
+  if (HUMAN_WORKFLOW_STATES.has(taskWorkflow)) {
+    return taskWorkflow as WakeHumanAttentionKind;
+  }
+
+  const inboxWorkflow = normLower(inboxItem?.workflowState);
+  if (HUMAN_WORKFLOW_STATES.has(inboxWorkflow)) {
+    return inboxWorkflow as WakeHumanAttentionKind;
+  }
+
+  const taskStatus = normLower(task.status);
+  const inboxStatus = normLower(inboxItem?.status);
+  if (taskStatus === "awaiting_review" || inboxStatus === "awaiting_review") {
+    return "awaiting_review";
+  }
+
   return null;
 }
 
@@ -160,6 +308,56 @@ export function formatWakeMessage(input: FormatWakeMessageInput): string {
   }
 
   const summaryPrefix = "关键摘要：";
+  const fixedText = [...metaLines, summaryPrefix, ...footerLines].join("\n");
+  const budget = WAKE_MESSAGE_MAX_CHARS - fixedText.length;
+  if (budget <= 12) {
+    return truncateChars([...metaLines, ...footerLines].join("\n"), WAKE_MESSAGE_MAX_CHARS);
+  }
+  const clippedSummary = truncateChars(rawSummary, budget);
+  return [...metaLines, `${summaryPrefix}${clippedSummary}`, ...footerLines].join("\n");
+}
+
+export type FormatHumanWakeMessageInput = {
+  kind: WakeHumanAttentionKind;
+  reason?: string;
+  taskId: string;
+  title: string;
+  projectName?: string;
+  stageName?: string;
+  status?: string;
+  workflowState?: string;
+  summary?: string;
+  siteUrl?: string;
+};
+
+/** Formats a concise, readable plain-text human-attention wake message capped at 1500 characters. */
+export function formatHumanWakeMessage(input: FormatHumanWakeMessageInput): string {
+  const kindLabel = WAKE_HUMAN_ATTENTION_LABELS[input.kind];
+  const header = `[Folio 任务等待人工] ${input.title.trim() || input.taskId} (${input.taskId})`;
+  const metaLines: string[] = [header];
+  if (input.projectName?.trim()) metaLines.push(`项目：${input.projectName.trim()}`);
+  if (input.stageName?.trim()) metaLines.push(`当前阶段：${input.stageName.trim()}`);
+  const reasonCode = input.reason?.trim();
+  metaLines.push(`关注原因：${reasonCode && reasonCode !== input.kind ? `${kindLabel}（${reasonCode}）` : kindLabel}`);
+  const stateParts = [input.status?.trim(), input.workflowState?.trim()].filter(Boolean);
+  if (stateParts.length > 0) metaLines.push(`当前状态：${stateParts.join(" / ")}`);
+
+  const footerLines: string[] = [];
+  const taskUrlResult = input.siteUrl ? buildFolioTaskUrl(input.siteUrl, input.taskId) : null;
+  if (taskUrlResult?.ok) {
+    footerLines.push(`任务链接：${taskUrlResult.url}`);
+  } else {
+    const safeUrl = safeHttpUrl(input.siteUrl);
+    if (safeUrl) footerLines.push(`站点：${safeUrl}`);
+  }
+  footerLines.push("提示：此消息为人工节点提醒，请及时告知用户处理，切勿替用户审批、拍板或越权推进。");
+
+  const rawSummary = (input.summary ?? "").replace(/\r\n/g, "\n").trim();
+  if (!rawSummary) {
+    return truncateChars([...metaLines, ...footerLines].join("\n"), WAKE_MESSAGE_MAX_CHARS);
+  }
+
+  const summaryPrefix = "摘要：";
   const fixedText = [...metaLines, summaryPrefix, ...footerLines].join("\n");
   const budget = WAKE_MESSAGE_MAX_CHARS - fixedText.length;
   if (budget <= 12) {

@@ -130,7 +130,7 @@ const attachSessionToolInput = z
 
 const createTaskToolInput = z.object({
   title: z.string().min(1).max(160).describe("任务标题，1 到 160 字，用简洁的结果描述"),
-  projectId: z.string().optional().describe("所属项目 id；不确定时先调用 folio_list_projects。省略则按当前工作区目录匹配，未命中用默认或第一个项目"),
+  projectId: z.string().optional().describe("所属项目 id；不确定时先调用 folio_list_projects。省略则直接落入 Folio 站点默认项目，不再按工作区目录推断"),
   description: z.string().optional().describe("写给人类看的简洁说明：背景、目标、范围；不要贴大段代码或日志"),
   acceptanceCriteria: z.string().optional().describe("可观察的验收标准，简洁分条"),
   nextAction: z.string().optional().describe("立即下一步"),
@@ -164,7 +164,7 @@ const shortcutToolInput = z.object({
   acceptanceCriteria: z.string().optional().describe("可观察的验收标准，简洁分条"),
   nextAction: z.string().optional().describe("立即下一步"),
   priority: z.string().optional().describe("优先级文本，可为空"),
-  projectId: z.string().optional().describe("所属项目 id；省略则使用预设项目、按工作区目录匹配，或默认项目"),
+  projectId: z.string().optional().describe("所属项目 id；省略则使用快捷映射预设项目，留空则直接落入 Folio 站点默认项目，不再按工作区目录推断"),
   autoStart: z.boolean().optional().describe("是否创建后立即尝试启动流程；省略时按快捷映射默认设置"),
   wakeOnComplete: z
     .boolean()

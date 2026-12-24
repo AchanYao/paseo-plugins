@@ -37,6 +37,10 @@ function makeWatch(taskId: string, overrides: Partial<WakeWatchRecord> = {}): Wa
     message: "",
     deliveredAt: null,
     deliveredVia: null,
+    activeAttentionKey: null,
+    lastNotifiedAttentionKey: null,
+    attentionEpisode: 0,
+    pendingAttention: null,
     ...overrides,
   };
 }

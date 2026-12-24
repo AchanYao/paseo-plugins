@@ -122,7 +122,7 @@ type LayoutPaneLike = {
 };
 
 import type { FolioProject, FolioTemplate } from "../shared/contract.js";
-import { defaultProjectForWorkspace } from "../shared/create.js";
+import { resolveDefaultProject } from "../shared/create.js";
 
 /** Resolves selected project and template in the create panel, flagging missing preselected templates. */
 export function resolveCreateSelection(input: {
@@ -137,8 +137,8 @@ export function resolveCreateSelection(input: {
   selectedTemplateId: string;
   missingPreselectedTemplateId: string;
 } {
-  const fallbackProject =
-    input.projects.length > 0 ? defaultProjectForWorkspace(input.projects, input.workspacePath) : null;
+  const resolvedDefault = resolveDefaultProject(input.projects);
+  const fallbackProject = resolvedDefault.ok ? resolvedDefault.project : null;
   const selectedProjectId = input.projects.some((project) => project.id === input.projectIdDraft)
     ? input.projectIdDraft
     : fallbackProject?.id ?? "";
