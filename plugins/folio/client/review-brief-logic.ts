@@ -431,6 +431,46 @@ export function collectRejectStageTargets(
   return targets;
 }
 
+/**
+ * Selects task-level attachments to display in the standalone neutral "任务附件" section.
+ * Deduplicates against attachments already shown in an active pending review brief (checking
+ * both `revision.attachmentIds` and `revision.attachments`) or, when requested, inside an
+ * ordinary task action card, and removes duplicate IDs within `detail.attachments`.
+ */
+export function selectStandaloneTaskAttachments(input: {
+  detail: FolioTaskDetailOutput | undefined;
+  activePendingBrief: FolioReviewBriefDetail | null | undefined;
+  ordinaryCardShowsAttachments: boolean;
+}): FolioReviewBriefAttachment[] {
+  const rawAttachments = input.detail?.attachments ?? [];
+  if (rawAttachments.length === 0) return [];
+  if (!input.activePendingBrief && input.ordinaryCardShowsAttachments) {
+    return [];
+  }
+
+  const excludedIds = new Set<string>();
+  if (input.activePendingBrief) {
+    for (const rawId of input.activePendingBrief.revision.attachmentIds) {
+      const id = rawId.trim();
+      if (id) excludedIds.add(id);
+    }
+    for (const att of input.activePendingBrief.revision.attachments) {
+      const id = att.id.trim();
+      if (id) excludedIds.add(id);
+    }
+  }
+
+  const seen = new Set<string>();
+  const result: FolioReviewBriefAttachment[] = [];
+  for (const att of rawAttachments) {
+    const id = att.id.trim();
+    if (!id || seen.has(id) || excludedIds.has(id)) continue;
+    seen.add(id);
+    result.push(att);
+  }
+  return result;
+}
+
 /** Resolves direct approval/final-accept/reject/ask actions for ordinary non-brief tasks. */
 export function resolveOrdinaryTaskActions(input: {
   detail: FolioTaskDetailOutput | undefined;
@@ -444,7 +484,6 @@ export function resolveOrdinaryTaskActions(input: {
   const isClosed = status === "done" || status === "closed";
   const hasStages = (detail?.stages ?? []).some((s) => !s.archived);
   const acceptanceAction = detail?.acceptanceAction ?? null;
-  const attachmentsCount = detail?.attachments?.length ?? 0;
 
   let approveKind: "accept_task" | "approve_stage" | null = null;
   let approveLabel = "";
@@ -502,15 +541,12 @@ export function resolveOrdinaryTaskActions(input: {
       ? "待最终验收"
       : detail?.stageStopReason
         ? detail.stageStopReason
-        : attachmentsCount > 0
-          ? "任务附件"
-          : "";
+        : "";
   const reasonTone: "warning" | "danger" =
     attention && attentionReasonTone(attention.reason) === "danger" ? "danger" : "warning";
 
   const showCard = Boolean(
-    !isClosed &&
-      (approveKind !== null || canReject || Boolean(attention) || attachmentsCount > 0),
+    !isClosed && (approveKind !== null || canReject || Boolean(attention)),
   );
 
   const rejectStageTargets = hasStages

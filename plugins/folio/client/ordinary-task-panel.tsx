@@ -9,6 +9,7 @@ import {
   folioOrdinaryTaskActionRpc,
   folioReviewBriefDetailRpc,
   type FolioReviewBriefAction,
+  type FolioReviewBriefAttachment,
   type FolioReviewBriefSummary,
 } from "../shared/review-brief.js";
 import type { FolioTaskDetailOutput } from "../shared/task-detail.js";
@@ -227,8 +228,67 @@ export function FolioBriefHistoryAccordion({
 }
 
 /**
- * Direct-action card for ordinary non-brief tasks needing attention, final acceptance,
- * or carrying task attachments (zero review-brief placeholder).
+ * Neutral read-only section for task-level attachments not already shown in an active review brief.
+ * Renders zero placeholder when attachments are empty.
+ */
+export function FolioTaskAttachmentsCard({
+  taskId,
+  attachments,
+  title = "任务附件",
+  siteUrl,
+  theme,
+  compact,
+}: {
+  taskId: string;
+  attachments: readonly FolioReviewBriefAttachment[];
+  title?: string;
+  siteUrl: string;
+  theme: PluginTheme;
+  compact: boolean;
+}) {
+  const handleOpenFolio = useCallback(() => {
+    const link = buildFolioTaskUrl(siteUrl, taskId);
+    if (link.ok) void openExternalUrl(link.url).catch(() => {});
+  }, [siteUrl, taskId]);
+
+  if (attachments.length === 0) return null;
+
+  const smFont = theme.fontSize?.sm ?? 12;
+
+  return (
+    <View
+      style={{
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        padding: compact ? 12 : 14,
+        gap: 10,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: smFont + 0.5, fontWeight: "600" }}>
+          {title}（{attachments.length}）
+        </Text>
+      </View>
+
+      <FolioVisualAttachments
+        taskId={taskId}
+        attachmentIds={attachments.map((a) => a.id)}
+        attachments={attachments}
+        defaultHtmlExpanded={false}
+        surface="workbench"
+        theme={theme}
+        compact={compact}
+        onOpenFolio={handleOpenFolio}
+      />
+    </View>
+  );
+}
+
+/**
+ * Direct-action card for ordinary non-brief tasks needing attention or final acceptance
+ * (zero review-brief placeholder).
  */
 export function FolioOrdinaryTaskActionCard({
   taskId,
@@ -238,6 +298,7 @@ export function FolioOrdinaryTaskActionCard({
   siteUrl,
   theme,
   compact,
+  showAttachments = true,
 }: {
   taskId: string;
   detail: FolioTaskDetailOutput | undefined;
@@ -246,6 +307,7 @@ export function FolioOrdinaryTaskActionCard({
   siteUrl: string;
   theme: PluginTheme;
   compact: boolean;
+  showAttachments?: boolean;
 }) {
   const queryClient = useQueryClient();
   const runAction = useRpc(folioOrdinaryTaskActionRpc);
@@ -321,7 +383,7 @@ export function FolioOrdinaryTaskActionCard({
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
         <Text style={{ color: accentColor, fontSize: smFont + 0.5, fontWeight: "700" }}>
-          {plan.reasonLabel ? `需关注：${plan.reasonLabel}` : "任务直办与附件"}
+          {plan.reasonLabel ? `需关注：${plan.reasonLabel}` : showAttachments ? "任务直办与附件" : "任务直办"}
         </Text>
         {plan.detailHint ? (
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, smFont - 1) }}>
@@ -337,7 +399,7 @@ export function FolioOrdinaryTaskActionCard({
       ) : null}
 
       {/* Task attachments preview (HTML defaults collapsed so user expands on demand) */}
-      {taskAttachments.length > 0 ? (
+      {showAttachments && taskAttachments.length > 0 ? (
         <FolioVisualAttachments
           taskId={taskId}
           attachmentIds={taskAttachments.map((a) => a.id)}

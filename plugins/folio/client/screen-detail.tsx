@@ -15,6 +15,7 @@ import {
   FolioBriefHistoryAccordion,
   FolioLegacyCompatBanner,
   FolioOrdinaryTaskActionCard,
+  FolioTaskAttachmentsCard,
 } from "./ordinary-task-panel.js";
 import {
   FolioDecisionReceiptBanner,
@@ -24,6 +25,7 @@ import {
   type ReviewDecisionReceipt,
   type UnsavedDraftSummary,
   resolveOrdinaryTaskActions,
+  selectStandaloneTaskAttachments,
   supportsReviewBriefs,
 } from "./review-brief-logic.js";
 import { TaskActionsPanel } from "./task-actions-panel.js";
@@ -435,6 +437,31 @@ export function FolioTaskDetailPane({
   const baseFont = theme.fontSize?.base ?? 14;
   const xlFont = theme.fontSize?.xl ?? 20;
 
+  const effectiveCapabilities = detail?.capabilities ?? siteCapabilities;
+  const hasReviewBriefCap = supportsReviewBriefs(effectiveCapabilities);
+  const activePendingBrief =
+    taskId && hasReviewBriefCap && detail?.activeBrief?.status === "pending_review"
+      ? detail.activeBrief
+      : null;
+  const ordinaryPlan = useMemo(
+    () =>
+      !taskId || activePendingBrief
+        ? null
+        : resolveOrdinaryTaskActions({ detail, boardTask, capabilities: effectiveCapabilities }),
+    [taskId, activePendingBrief, detail, boardTask, effectiveCapabilities],
+  );
+  const standaloneAttachments = useMemo(
+    () =>
+      !taskId
+        ? []
+        : selectStandaloneTaskAttachments({
+            detail,
+            activePendingBrief,
+            ordinaryCardShowsAttachments: false,
+          }),
+    [taskId, detail, activePendingBrief],
+  );
+
   if (!taskId) {
     return (
       <View
@@ -470,19 +497,6 @@ export function FolioTaskDetailPane({
   ];
   const isDegraded = detail?.folioState === "degraded";
   const hasDetailFetchError = query.isError;
-  const effectiveCapabilities = detail?.capabilities ?? siteCapabilities;
-  const hasReviewBriefCap = supportsReviewBriefs(effectiveCapabilities);
-  const activePendingBrief =
-    hasReviewBriefCap && detail?.activeBrief?.status === "pending_review"
-      ? detail.activeBrief
-      : null;
-  const ordinaryPlan = useMemo(
-    () =>
-      activePendingBrief
-        ? null
-        : resolveOrdinaryTaskActions({ detail, boardTask, capabilities: effectiveCapabilities }),
-    [activePendingBrief, detail, boardTask, effectiveCapabilities],
-  );
   const hasPrimaryReviewCta = Boolean(activePendingBrief || ordinaryPlan?.approveKind);
   const isLegacySiteWithoutBriefs =
     detail?.folioState === "ready" && !hasReviewBriefCap && Boolean(attention);
@@ -807,9 +821,22 @@ export function FolioTaskDetailPane({
                 siteUrl={effectiveSiteUrl}
                 theme={theme}
                 compact={compact}
+                showAttachments={false}
               />
             ) : null}
           </View>
+        ) : null}
+
+        {/* Neutral standalone section for task-level attachments across all task statuses, deduplicated against active brief */}
+        {!reviewSlot && standaloneAttachments.length > 0 ? (
+          <FolioTaskAttachmentsCard
+            taskId={taskId}
+            attachments={standaloneAttachments}
+            title={activePendingBrief ? "其他任务附件" : "任务附件"}
+            siteUrl={effectiveSiteUrl}
+            theme={theme}
+            compact={compact}
+          />
         ) : null}
 
         {/* Collapsed historical / approved / informational review briefs above stage timeline */}
