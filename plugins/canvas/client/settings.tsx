@@ -87,7 +87,7 @@ function CanvasSettingsForm({
         <SettingsCard>
           <SettingsSwitch
             label="启用对话内 Agent 画布工具"
-            hint="默认开启。交互式对话自动获得 canvas_create / create_review / read / patch / get_annotations 工具；关闭后普通会话与 Folio 阶段会话均不再注入。后台代理、非交互与历史会话始终屏蔽。保存后对新开或重开的会话生效。"
+            hint="默认开启。普通交互式对话获得完整 5 工具（canvas_create / create_review / read / patch / get_annotations）；Folio 阶段会话按下方开关获得精修与导出子集。关闭后两类会话均不再注入。后台代理、非交互与历史会话始终屏蔽。保存后对新开或重开的会话生效。"
             value={draft.enableAgentTools}
             onValueChange={(enableAgentTools: boolean) =>
               setDraft((current) => ({ ...current, enableAgentTools }))
@@ -96,7 +96,7 @@ function CanvasSettingsForm({
           />
           <SettingsSwitch
             label="允许 Folio 阶段 Agent 使用画布工具"
-            hint="默认开启（受总开关约束）。允许交互式 Folio 阶段会话使用画布与审阅工具交付原型及高清截图；后台代理、非交互与历史会话始终屏蔽。保存后对新开或重开的会话生效。"
+            hint="默认开启（受总开关约束）。仅用于 Folio 阶段内的交互草稿精修（点选/框选高频修改并单向入库为 Folio 附件）；正式看图、审阅与拍板由 Folio 承接，不注入决策审阅工具（canvas_create_review）。后台代理、非交互与历史会话始终屏蔽。保存后对新开或重开的会话生效。"
             value={draft.allowFolioStageAgents}
             onValueChange={(allowFolioStageAgents: boolean) =>
               setDraft((current) => ({ ...current, allowFolioStageAgents }))

@@ -1,10 +1,18 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { buildCanvasTools, toolsAndPromptForSession } from "./server/agent-tools.js";
+import {
+  buildCanvasTools,
+  exportCanvasCardToFolio,
+  isFolioStageSession,
+  toolsAndPromptForSession,
+  type AgentLabelReader,
+} from "./server/agent-tools.js";
 import { CanvasEventBus } from "./server/events.js";
+import { FolioStageSessionRegistry, redactFolioSecrets } from "./server/folio-export.js";
 import { CanvasStore, resolveCanvasBaseDir } from "./server/storage.js";
 import {
   canvasAddAnnotationRpc,
   canvasDeleteAnnotationRpc,
+  canvasExportFolioAttachmentRpc,
   canvasGetAssetRpc,
   canvasGetCardRpc,
   canvasListCardsRpc,
@@ -18,6 +26,7 @@ import {
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(canvasSettings);
   const events = new CanvasEventBus();
+  const folioRegistry = new FolioStageSessionRegistry();
   const store = new CanvasStore(async () => {
     const read = await settings.read();
     if (read.status !== "ready") {
@@ -92,6 +101,24 @@ export default function contribute(server: PluginServerContext) {
     return store.getStorageInfo(input.workspaceId);
   });
 
+  server.handle(canvasExportFolioAttachmentRpc, async (input, context) => {
+    try {
+      return await exportCanvasCardToFolio({
+        store,
+        workspaceId: input.workspaceId,
+        cardId: input.cardId,
+        version: input.version,
+        assetId: input.assetId,
+        filename: input.filename,
+        folioRegistry,
+        paseo: context?.paseo as AgentLabelReader | undefined,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(redactFolioSecrets(msg));
+    }
+  });
+
   server.handle(canvasWatchCardSub, (input, { push, signal }) => {
     return events.subscribe(input.workspaceId, input.cardId, (event) => {
       if (signal.aborted) return;
@@ -103,7 +130,7 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  const tools = buildCanvasTools({ store, events });
+  const tools = buildCanvasTools({ store, events, folioRegistry });
   const offHook = server.addHook("agent.open.before", async ({ request }, context) => {
     const attached = await toolsAndPromptForSession({
       request,
@@ -130,7 +157,16 @@ export default function contribute(server: PluginServerContext) {
       },
       tools,
     });
-    if (!attached || context?.signal?.aborted) return;
+    if (context?.signal?.aborted) return;
+    // Never touch cached credentials for history/background opens.
+    if (request.purpose === "interactive" && !request.background) {
+      if (isFolioStageSession(request) && attached) {
+        folioRegistry.recordFromOpen(request);
+      } else if (request.agentId) {
+        folioRegistry.delete(request.agentId);
+      }
+    }
+    if (!attached) return;
     return {
       ...request,
       tools: [...request.tools, ...attached.tools],
@@ -140,8 +176,18 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
+  const offCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
+    folioRegistry.delete(agent?.id);
+  });
+  const offArchiveHook = server.addHook("agent.archive.after", async ({ agent }) => {
+    folioRegistry.delete(agent?.id);
+  });
+
   return () => {
     offHook();
+    offCloseHook();
+    offArchiveHook();
+    folioRegistry.clear();
     events.clear();
   };
 }

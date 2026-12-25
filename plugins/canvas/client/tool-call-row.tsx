@@ -15,6 +15,7 @@ const TOOL_ICON_NAMES: Readonly<Record<CanvasToolName, string>> = {
   canvas_read: "FileCode",
   canvas_patch: "SquarePen",
   canvas_get_annotations: "MessageSquareText",
+  canvas_export_folio_attachment: "Paperclip",
 };
 
 function statusPresentation(

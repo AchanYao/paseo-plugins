@@ -44,6 +44,7 @@ const storedCardMetaSchema = z.object({
   title: z.string(),
   sourceType: z.enum(["html"]).default("html"),
   boardId: z.string().optional(),
+  folioTaskId: z.string().min(1).max(160).optional(),
   assets: z.array(canvasCardAssetSchema).optional(),
   latestVersion: z.number().int().positive(),
   nextAnnotationNumber: z.number().int().positive().default(1),
@@ -221,6 +222,7 @@ function toSummary(meta: StoredCardMeta): CanvasCardSummary {
     title: meta.title,
     sourceType: meta.sourceType,
     ...(meta.boardId ? { boardId: meta.boardId } : {}),
+    ...(meta.folioTaskId ? { folioTaskId: meta.folioTaskId } : {}),
     latestVersion: meta.latestVersion,
     openAnnotationCount,
     resolvedAnnotationCount,
@@ -349,6 +351,7 @@ export class CanvasStore {
       title: meta.title,
       sourceType: meta.sourceType,
       ...(meta.boardId ? { boardId: meta.boardId } : {}),
+      ...(meta.folioTaskId ? { folioTaskId: meta.folioTaskId } : {}),
       latestVersion: meta.latestVersion,
       activeVersion,
       html,
@@ -385,6 +388,7 @@ export class CanvasStore {
     html: string;
     summary?: string;
     boardId?: string;
+    folioTaskId?: string;
     assets?: readonly CreateCardAssetInput[];
   }): Promise<CanvasCardDetail> {
     const title = input.title.trim();
@@ -441,6 +445,7 @@ export class CanvasStore {
       title,
       sourceType: "html",
       ...(input.boardId ? { boardId: input.boardId } : {}),
+      ...(input.folioTaskId ? { folioTaskId: input.folioTaskId } : {}),
       ...(assetMetas.length > 0 ? { assets: assetMetas } : {}),
       latestVersion: 1,
       nextAnnotationNumber: 1,
@@ -475,6 +480,7 @@ export class CanvasStore {
         title: meta.title,
         sourceType: meta.sourceType,
         ...(meta.boardId ? { boardId: meta.boardId } : {}),
+        ...(meta.folioTaskId ? { folioTaskId: meta.folioTaskId } : {}),
         latestVersion: 1,
         activeVersion: 1,
         html: input.html,

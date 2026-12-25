@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import contribute from "../index.server.js";
 import {
   CANVAS_SYSTEM_PROMPT,
+  FOLIO_STAGE_CANVAS_SYSTEM_PROMPT,
   FOLIO_STAGE_LABELS,
   buildCanvasTools,
   isFolioStageSession,
@@ -96,9 +97,17 @@ describe("Folio stage agent gating matrix", () => {
       readPolicy: async () => ({ enableAgentTools: true, allowFolioStageAgents: true }),
       tools,
     });
-    expect(allowed?.tools).toHaveLength(5);
-    expect(allowed?.systemPrompt).toBe(CANVAS_SYSTEM_PROMPT);
-    expect(CANVAS_SYSTEM_PROMPT).toContain("filePath");
+    expect(allowed?.tools.map((t) => t.name)).toEqual([
+      "canvas_create",
+      "canvas_read",
+      "canvas_patch",
+      "canvas_get_annotations",
+      "canvas_export_folio_attachment",
+    ]);
+    expect(allowed?.systemPrompt).toBe(FOLIO_STAGE_CANVAS_SYSTEM_PROMPT);
+    expect(FOLIO_STAGE_CANVAS_SYSTEM_PROMPT).toContain("submit_review_brief");
+    expect(FOLIO_STAGE_CANVAS_SYSTEM_PROMPT).toContain("canvas_export_folio_attachment");
+    expect(allowed?.tools.map((t) => t.name)).not.toContain("canvas_create_review");
 
     const folioOff = await toolsAndPromptForSession({
       request: folioReq,
@@ -119,7 +128,15 @@ describe("Folio stage agent gating matrix", () => {
       readPolicy: async () => ({ enableAgentTools: true, allowFolioStageAgents: false }),
       tools,
     });
-    expect(ordinaryStillAllowedWhenFolioOff?.tools).toHaveLength(5);
+    expect(ordinaryStillAllowedWhenFolioOff?.tools.map((t) => t.name)).toEqual([
+      "canvas_create",
+      "canvas_create_review",
+      "canvas_read",
+      "canvas_patch",
+      "canvas_get_annotations",
+    ]);
+    expect(ordinaryStillAllowedWhenFolioOff?.systemPrompt).toBe(CANVAS_SYSTEM_PROMPT);
+    expect(ordinaryStillAllowedWhenFolioOff?.tools.map((t) => t.name)).not.toContain("canvas_export_folio_attachment");
 
     const respectCaps = await toolsAndPromptForSession({
       request: {
@@ -176,18 +193,32 @@ describe("Folio stage agent gating matrix", () => {
         appendSystemPrompt: [],
       };
 
-      // Default both on -> injected
+      // Default both on -> injected (Folio-scoped toolset & prompt, no canvas_create_review)
       const ok = await openHook!({ request: folioReq }, { signal: new AbortController().signal });
-      expect((ok?.tools as unknown[])?.length).toBe(5);
+      expect((ok?.tools as Array<{ name: string }>)?.map((t) => t.name)).toEqual([
+        "canvas_create",
+        "canvas_read",
+        "canvas_patch",
+        "canvas_get_annotations",
+        "canvas_export_folio_attachment",
+      ]);
+      expect(ok?.appendSystemPrompt).toEqual([FOLIO_STAGE_CANVAS_SYSTEM_PROMPT]);
 
-      // Folio switch off -> blocked for Folio, allowed for ordinary
+      // Folio switch off -> blocked for Folio, allowed for ordinary (full 5 tools + original prompt)
       settingsValues = { enableAgentTools: true, allowFolioStageAgents: false, storageDir: "" };
       expect(await openHook!({ request: folioReq }, { signal: new AbortController().signal })).toBeUndefined();
       const ordinary = await openHook!(
         { request: { ...folioReq, labels: {} } },
         { signal: new AbortController().signal },
       );
-      expect((ordinary?.tools as unknown[])?.length).toBe(5);
+      expect((ordinary?.tools as Array<{ name: string }>)?.map((t) => t.name)).toEqual([
+        "canvas_create",
+        "canvas_create_review",
+        "canvas_read",
+        "canvas_patch",
+        "canvas_get_annotations",
+      ]);
+      expect(ordinary?.appendSystemPrompt).toEqual([CANVAS_SYSTEM_PROMPT]);
 
       // Master off -> blocked even with allowFolioStageAgents: true
       settingsValues = { enableAgentTools: false, allowFolioStageAgents: true, storageDir: "" };

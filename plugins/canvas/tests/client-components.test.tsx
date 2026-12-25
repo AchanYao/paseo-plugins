@@ -159,7 +159,8 @@ vi.mock("@getpaseo/plugin/client/ui", () => {
 });
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  useAgent: () => mockState.agentStatus,
+  useAgent: (_id: string, selector?: (agent: { status: string; labels: Record<string, string> }) => unknown) =>
+    selector ? selector({ status: mockState.agentStatus, labels: {} }) : mockState.agentStatus,
   useComposers: (selector: { agentId?: string; focused?: boolean }) =>
     selector.focused ? mockState.focusedComposers : mockState.byAgentComposers,
   usePaseo: () => ({

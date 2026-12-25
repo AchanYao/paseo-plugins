@@ -1,5 +1,6 @@
 import {
   type PluginWorkspacePanelProps,
+  useAgent,
   useRpc,
   useSubscription,
 } from "@getpaseo/plugin/client";
@@ -8,6 +9,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import {
+  FOLIO_TASK_ID_LABEL,
   canvasAddAnnotationRpc,
   canvasDeleteAnnotationRpc,
   canvasGetCardRpc,
@@ -26,6 +28,7 @@ import { AnnotationComposer, type AnnotationDraftSubmission } from "./annotation
 import { ReviewAnnotationQueue } from "./annotation-list.js";
 import { CanvasStage, type CanvasSelectionMeta } from "./canvas-stage.js";
 import { FeedbackBar } from "./feedback-bar.js";
+import { FolioExportBanner, FolioExportButton, useFolioExport } from "./folio-export-control.js";
 import {
   countAnnotationsByStatus,
   hasHtmlMediaElements,
@@ -274,6 +277,16 @@ export function CanvasReviewPanel({
     activeCardId,
     paramsAgentId: params.agentId,
   });
+  const agentFolioTaskId = useAgent(effectiveAgentId, (agent) => agent?.labels?.[FOLIO_TASK_ID_LABEL] ?? null);
+  const folioTaskId =
+    (typeof agentFolioTaskId === "string" && agentFolioTaskId.trim()) || card?.folioTaskId || null;
+  const folioExport = useFolioExport({
+    workspaceId,
+    cardId: card?.cardId,
+    activeVersion: card?.activeVersion ?? 1,
+    assets: card?.assets,
+    folioTaskId,
+  });
   const htmlFrameReady = isHtmlFrameSupported(HtmlFrame);
   const showPinTimecode = htmlFrameReady && Boolean(card) && (frameHasMedia || hasHtmlMediaElements(card!.html));
 
@@ -477,6 +490,7 @@ export function CanvasReviewPanel({
                   </Text>
                 </Pressable>
               ) : null}
+              <FolioExportButton controller={folioExport} theme={theme} compact={false} />
             </>
           ) : (
             <View
@@ -544,45 +558,50 @@ export function CanvasReviewPanel({
         </View>
 
         {layout.compact && compactTab === "preview" ? (
-          htmlFrameReady ? (
-            <View style={{ gap: 6 }}>
-              <ModeSegmentedControl
-                mode={mode}
-                theme={theme}
-                compact={true}
-                onChange={(next) => {
-                  setMode(next);
-                  if (next === "interact") handleCancelDraft();
-                }}
-              />
-              {showPinTimecode ? (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="打点当前时间码"
-                  onPress={() => setPinTimecodeNonce((n) => n + 1)}
-                  style={{
-                    minHeight: 40,
-                    paddingHorizontal: 12,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: theme.colors.accent,
-                    backgroundColor: theme.colors.surface2,
-                    alignItems: "center",
-                    justifyContent: "center",
+          <View style={{ gap: 6 }}>
+            {htmlFrameReady ? (
+              <>
+                <ModeSegmentedControl
+                  mode={mode}
+                  theme={theme}
+                  compact={true}
+                  onChange={(next) => {
+                    setMode(next);
+                    if (next === "interact") handleCancelDraft();
                   }}
-                >
-                  <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
-                    ⏱ 打点当前时间码
-                  </Text>
-                </Pressable>
-              ) : null}
-            </View>
-          ) : (
-            <View style={{ alignSelf: "flex-start" }}>
-              <FallbackPreviewBadge theme={theme} />
-            </View>
-          )
+                />
+                {showPinTimecode ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="打点当前时间码"
+                    onPress={() => setPinTimecodeNonce((n) => n + 1)}
+                    style={{
+                      minHeight: 40,
+                      paddingHorizontal: 12,
+                      borderRadius: 8,
+                      borderWidth: 1,
+                      borderColor: theme.colors.accent,
+                      backgroundColor: theme.colors.surface2,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+                      ⏱ 打点当前时间码
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </>
+            ) : (
+              <View style={{ alignSelf: "flex-start" }}>
+                <FallbackPreviewBadge theme={theme} />
+              </View>
+            )}
+            <FolioExportButton controller={folioExport} theme={theme} compact={true} />
+          </View>
         ) : null}
+
+        <FolioExportBanner controller={folioExport} theme={theme} compact={layout.compact} />
       </View>
 
       {/* Main body */}

@@ -15,8 +15,11 @@ export const CANVAS_TOOL_NAMES = [
   "canvas_read",
   "canvas_patch",
   "canvas_get_annotations",
+  "canvas_export_folio_attachment",
 ] as const;
 export type CanvasToolName = (typeof CANVAS_TOOL_NAMES)[number];
+
+export const FOLIO_TASK_ID_LABEL = "folio.task_id";
 
 export const canvasToolNameSchema = z.enum(CANVAS_TOOL_NAMES);
 
@@ -185,6 +188,7 @@ export const canvasCardSummarySchema = z.object({
   title: z.string().min(1),
   sourceType: canvasSourceTypeSchema.default("html"),
   boardId: z.string().optional(),
+  folioTaskId: z.string().min(1).max(160).optional(),
   latestVersion: z.number().int().positive(),
   openAnnotationCount: z.number().int().nonnegative(),
   resolvedAnnotationCount: z.number().int().nonnegative(),
@@ -200,6 +204,7 @@ export const canvasCardDetailSchema = z.object({
   title: z.string().min(1),
   sourceType: canvasSourceTypeSchema.default("html"),
   boardId: z.string().optional(),
+  folioTaskId: z.string().min(1).max(160).optional(),
   latestVersion: z.number().int().positive(),
   activeVersion: z.number().int().positive(),
   html: z.string(),
@@ -347,6 +352,28 @@ export const canvasStorageInfoRpc = defineRpc({
     resolvedWorkspaceDir: z.string(),
     isCustom: z.boolean(),
     error: z.string().optional(),
+  }),
+});
+
+export const canvasExportFolioAttachmentRpc = defineRpc({
+  name: "canvas.folio.export_attachment",
+  input: z.object({
+    workspaceId: workspaceIdSchema,
+    cardId: cardIdSchema,
+    version: z.number().int().positive().optional(),
+    assetId: assetIdSchema.optional(),
+    filename: z.string().trim().min(1).max(160).optional(),
+  }),
+  output: z.object({
+    taskId: z.string().min(1),
+    attachmentId: z.string().min(1),
+    filename: z.string().min(1),
+    mimeType: z.string().min(1),
+    byteLength: z.number().int().positive(),
+    kind: z.enum(["html", "image"]),
+    version: z.number().int().positive().optional(),
+    assetId: assetIdSchema.optional(),
+    inlinedAssetCount: z.number().int().nonnegative().optional(),
   }),
 });
 

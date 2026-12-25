@@ -22,6 +22,7 @@ const CANVAS_TOOL_ACTION_LABELS: Readonly<Record<CanvasToolName, string>> = {
   canvas_read: "读取画布",
   canvas_patch: "更新画布",
   canvas_get_annotations: "读取批注",
+  canvas_export_folio_attachment: "入库 Folio 附件",
 };
 
 const ANNOTATION_STATUS_LABELS: Readonly<Record<string, string>> = {
@@ -31,10 +32,18 @@ const ANNOTATION_STATUS_LABELS: Readonly<Record<string, string>> = {
 };
 
 const ALLOWED_SERVER_RE = /^(?:paseo(?:[_:-][a-z0-9_-]+)?|canvas|plugin[_:-]canvas)$/;
-const MCP_DOUBLE_UNDERSCORE_RE = /^mcp__([A-Za-z0-9._:-]+)__(canvas_(?:create_review|create|read|patch|get_annotations))$/;
-const DOUBLE_UNDERSCORE_RE = /^([A-Za-z0-9._:-]+)__(canvas_(?:create_review|create|read|patch|get_annotations))$/;
-const MCP_SINGLE_UNDERSCORE_RE = /^mcp_([A-Za-z0-9._-]+)_(canvas_(?:create_review|create|read|patch|get_annotations))$/;
-const SEPARATOR_PREFIX_RE = /^([A-Za-z0-9_-]+)[.:/](canvas_(?:create_review|create|read|patch|get_annotations))$/;
+const MCP_DOUBLE_UNDERSCORE_RE = /^mcp__([A-Za-z0-9._:-]+)__(canvas_(?:create_review|export_folio_attachment|create|read|patch|get_annotations))$/;
+const DOUBLE_UNDERSCORE_RE = /^([A-Za-z0-9._:-]+)__(canvas_(?:create_review|export_folio_attachment|create|read|patch|get_annotations))$/;
+const MCP_SINGLE_UNDERSCORE_RE = /^mcp_([A-Za-z0-9._-]+)_(canvas_(?:create_review|export_folio_attachment|create|read|patch|get_annotations))$/;
+const SEPARATOR_PREFIX_RE = /^([A-Za-z0-9_-]+)[.:/](canvas_(?:create_review|export_folio_attachment|create|read|patch|get_annotations))$/;
+const BEARER_REDACT_RE = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+const FOLIO_TOKEN_REDACT_RE = /(?:folio_run_|desk_)[A-Za-z0-9._-]+/gi;
+
+function redactPreviewSecrets(text: string): string {
+  return text
+    .replace(BEARER_REDACT_RE, "Bearer [已脱敏]")
+    .replace(FOLIO_TOKEN_REDACT_RE, "[已脱敏]");
+}
 const HTML_START_RE = /(?:<!doctype\s+html|<html\b|<head\b|<body\b|<style\b|<script\b|<div\b|<section\b|<svg\b)/i;
 const DATA_IMAGE_URI_RE = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=]*)$/i;
 
@@ -510,6 +519,39 @@ function buildTargetSummaryAndFields(input: {
     }
     const latestVer = readFiniteNumber(outputObj, "latestVersion");
     if (latestVer !== undefined) pushField(fields, "最新版本", `v${latestVer}`);
+  } else if (toolName === "canvas_export_folio_attachment") {
+    const taskId = readString(outputObj, "taskId");
+    const attachmentId = readString(outputObj, "attachmentId");
+    const filename = readString(outputObj, "filename") ?? readString(inputObj, "filename");
+    const kind = readString(outputObj, "kind");
+    const version = readFiniteNumber(outputObj, "version") ?? readFiniteNumber(inputObj, "version");
+    const assetId = readString(outputObj, "assetId") ?? readString(inputObj, "assetId");
+    const inlinedCount = readFiniteNumber(outputObj, "inlinedAssetCount");
+
+    if (filename) {
+      summaryParts.push(redactPreviewSecrets(filename));
+      pushField(fields, "文件名", redactPreviewSecrets(filename));
+    }
+    if (attachmentId) {
+      summaryParts.push(redactPreviewSecrets(attachmentId));
+      pushField(fields, "附件编号", redactPreviewSecrets(attachmentId));
+    }
+    if (taskId) {
+      pushField(fields, "目标任务", redactPreviewSecrets(taskId));
+    }
+    if (kind === "image" || assetId) {
+      pushField(fields, "导出类型", "托管图像");
+      if (assetId) pushField(fields, "资产编号", assetId);
+    } else {
+      pushField(fields, "导出类型", "HTML 草稿");
+      if (version !== undefined) pushField(fields, "版本", `v${version}`);
+    }
+    if (byteLength !== undefined) {
+      pushField(fields, "文件大小", formatByteSize(byteLength));
+    }
+    if (inlinedCount !== undefined && inlinedCount > 0) {
+      pushField(fields, "内联图片", `${inlinedCount} 张`);
+    }
   }
 
   const targetSummary =
@@ -555,8 +597,16 @@ export function transformCanvasToolCall(input: {
       pushField(detailFields, "说明", item.detail.label);
     }
 
-    const inputPreview = buildPreview(detailInput);
-    const outputPreview = outputObj ? buildPreview(outputObj) : buildPreview(outputText ?? detailOutput);
+    const rawInputPreview = buildPreview(detailInput);
+    const rawOutputPreview = outputObj ? buildPreview(outputObj) : buildPreview(outputText ?? detailOutput);
+    const inputPreview =
+      matched.toolName === "canvas_export_folio_attachment" && rawInputPreview
+        ? redactPreviewSecrets(rawInputPreview)
+        : rawInputPreview;
+    const outputPreview =
+      matched.toolName === "canvas_export_folio_attachment" && rawOutputPreview
+        ? redactPreviewSecrets(rawOutputPreview)
+        : rawOutputPreview;
     const rawError: unknown = item.error;
     const isMcpError = isPlainRecord(detailOutput) && detailOutput.isError === true;
     const status = isMcpError && item.status === "completed" ? "failed" : item.status;
@@ -564,8 +614,12 @@ export function transformCanvasToolCall(input: {
       item.status === "failed" || (rawError !== null && rawError !== undefined)
         ? extractErrorMessage(rawError)
         : undefined;
-    const errorMessage =
+    const rawErrorMessage =
       explicitError ?? (isMcpError ? extractErrorMessage(outputText ?? detailOutput) : undefined);
+    const errorMessage =
+      matched.toolName === "canvas_export_folio_attachment" && rawErrorMessage
+        ? redactPreviewSecrets(rawErrorMessage)
+        : rawErrorMessage;
 
     const payload: CanvasToolCallTimelineData = {
       callId,

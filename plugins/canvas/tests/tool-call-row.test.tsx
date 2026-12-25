@@ -61,7 +61,8 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 }));
 
 vi.mock("@getpaseo/plugin/client", () => ({
-  useAgent: () => "idle",
+  useAgent: (_id: string, selector?: (agent: { status: string; labels: Record<string, string> }) => unknown) =>
+    selector ? selector({ status: "idle", labels: {} }) : "idle",
   useComposers: () => [],
   usePaseo: () => ({ agents: { ref: () => ({ send: vi.fn() }) } }),
   useRpc: () => vi.fn(),

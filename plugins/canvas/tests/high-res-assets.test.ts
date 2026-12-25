@@ -327,11 +327,24 @@ describe("High-res private card assets end-to-end", () => {
 
     const cleanup = contribute(fakeServer);
     try {
-      const opened = await openHook!({
+      const folioOpened = await openHook!({
         request: {
           purpose: "interactive",
           background: false,
           labels: { "folio.task_id": "tsk_hd_review" },
+          tools: [],
+          appendSystemPrompt: [],
+        },
+      });
+      const folioTools = folioOpened!.tools as Array<{ name: string }>;
+      expect(folioTools.map((t) => t.name)).not.toContain("canvas_create_review");
+      expect(folioTools.map((t) => t.name)).toContain("canvas_export_folio_attachment");
+
+      const opened = await openHook!({
+        request: {
+          purpose: "interactive",
+          background: false,
+          labels: {},
           tools: [],
           appendSystemPrompt: [],
         },

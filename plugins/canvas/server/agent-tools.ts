@@ -2,15 +2,28 @@ import crypto from "node:crypto";
 import { defineAgentTool, type AgentToolContext, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  FOLIO_TASK_ID_LABEL,
   MAX_ASSET_BYTES,
   MAX_CARD_ASSETS_TOTAL_BYTES,
   MAX_EDITS_PER_PATCH,
   MAX_RESOLVED_IDS_PER_PATCH,
+  assetIdSchema,
   cardIdSchema,
   type CanvasCardAsset,
 } from "../shared/contract.js";
 import { decodeDataImageToBytes, resolveAndReadWorkspaceImage } from "./assets.js";
 import type { CanvasEventBus } from "./events.js";
+import {
+  FolioExportError,
+  FolioStageSessionRegistry,
+  prepareHtmlExportPayload,
+  prepareImageExportPayload,
+  redactFolioSecrets,
+  resolveFolioCredentials,
+  uploadFolioAttachment,
+  validateFolioTaskId,
+  type UploadFolioAttachmentResult,
+} from "./folio-export.js";
 import { buildReviewCardHtml, createReviewCardInputSchema } from "./review-templates.js";
 import type { CanvasStore, CreateCardAssetInput } from "./storage.js";
 import { appendCanvasCard } from "./timeline.js";
@@ -30,6 +43,31 @@ export const CANVAS_SYSTEM_PROMPT = [
   "3. 为主要逻辑组件添加语义属性：data-canvas-id（唯一稳定标识）、data-canvas-label（简洁中文/语义名称）、data-canvas-role（可选角色如 card/cta-button/chart）及可选 data-canvas-meta（JSON 对象），方便用户点选吸附整个逻辑对象。",
   "4. 收到画布批注反馈时：若消息已列出待处理批注，直接依据消息处理，无需重复调用 canvas_get_annotations；纯方案拍板或媒体时间码审片反馈应直接推进对应工作，无需重读或改写画布 HTML；需要修改画布时，若上下文已有当前版本 HTML 源码则直接乐观调用 canvas_patch（局部 edits + resolvedAnnotationIds），仅当上下文缺少源码（如模板生成/跨会话/压缩后）或 patch 匹配失败时再调用 canvas_read 补读。",
 ].join("\n");
+
+export const FOLIO_STAGE_CANVAS_SYSTEM_PROMPT = [
+  "你当前处于 Folio 阶段会话。Paseo Canvas 在此仅作为可选的「交互草稿精修工坊」（可用工具：canvas_create / canvas_read / canvas_patch / canvas_get_annotations / canvas_export_folio_attachment），用于人机高频点选/框选迭代草稿，不提供也不替代 Folio 的正式审阅与拍板流程。",
+  "使用约定：",
+  "1. 仅在需要通过对话内点选/框选高频打磨交互 HTML 草稿时调用 canvas_create；生成自包含 HTML/CSS/JS（避免依赖外网 CDN），可使用 CSS 变量 var(--paseo-surface-0/1/2)、var(--paseo-border)、var(--paseo-foreground)、var(--paseo-foreground-muted)、var(--paseo-accent) 自动适配深浅主题。",
+  "2. 正式看图、原型提审与方案拍板必须上传 Folio 附件并走 submit_review_brief；禁止在 Canvas HTML 中自建竞争性 data-canvas-decision-option 拍板门禁，也禁止把 Folio 附件下载拷贝进 Canvas 制造重复搬运。",
+  "3. 精修定稿后，调用 canvas_export_folio_attachment 将当前画布单向入库为当前绑定 Folio 任务的附件（默认导出自包含 HTML 草稿并自动内联 <= 2 MiB 的托管图片；若需单图导出请传入 assetId，单图上限 8 MiB）。该工具不会向项目 Git 仓库写入临时文件，也不调用任何 Folio 审批或推进接口。",
+  "4. 为主要逻辑组件添加语义属性：data-canvas-id（唯一稳定标识）、data-canvas-label（简洁中文/语义名称）、data-canvas-role（可选角色如 card/cta-button/chart）及可选 data-canvas-meta（JSON 对象）。收到画布批注反馈时，若上下文已有当前版本 HTML 源码请直接乐观调用 canvas_patch（局部 edits + resolvedAnnotationIds）；缺少源码或匹配失败时再调用 canvas_read 补读。",
+].join("\n");
+
+const ORDINARY_CANVAS_TOOL_NAMES = new Set<string>([
+  "canvas_create",
+  "canvas_create_review",
+  "canvas_read",
+  "canvas_patch",
+  "canvas_get_annotations",
+]);
+
+const FOLIO_STAGE_CANVAS_TOOL_NAMES = new Set<string>([
+  "canvas_create",
+  "canvas_read",
+  "canvas_patch",
+  "canvas_get_annotations",
+  "canvas_export_folio_attachment",
+]);
 
 export type SessionOpenLike = {
   purpose: string;
@@ -94,13 +132,183 @@ export async function toolsAndPromptForSession(input: {
   if (!shouldAttachCanvasTools(input.request, { allowFolioStageAgents: policy.allowFolioStageAgents })) {
     return null;
   }
+  const isFolio = isFolioStageSession(input.request);
+  const allowedNames = isFolio ? FOLIO_STAGE_CANVAS_TOOL_NAMES : ORDINARY_CANVAS_TOOL_NAMES;
   const disabled = new Set(input.request.capabilities?.disabledTools ?? []);
-  const filteredTools = input.tools.filter((tool) => !disabled.has(tool.name));
+  const filteredTools = input.tools.filter(
+    (tool) => allowedNames.has(tool.name) && !disabled.has(tool.name),
+  );
   if (filteredTools.length === 0) return null;
+  const selectedPrompt = isFolio ? FOLIO_STAGE_CANVAS_SYSTEM_PROMPT : CANVAS_SYSTEM_PROMPT;
   return {
     tools: filteredTools,
-    systemPrompt: input.request.capabilities?.appendSystemPrompt === false ? null : CANVAS_SYSTEM_PROMPT,
+    systemPrompt: input.request.capabilities?.appendSystemPrompt === false ? null : selectedPrompt,
   };
+}
+
+export interface AgentLabelReader {
+  agents?: {
+    ref?: (id: string) => {
+      current?: () => { labels?: Readonly<Record<string, string>> } | null;
+      refresh?: () => Promise<{ agent?: { labels?: Readonly<Record<string, string>> } } | null>;
+    };
+  };
+}
+
+async function lookupAgentFolioTaskId(
+  agentId: string | null | undefined,
+  registry: FolioStageSessionRegistry | undefined,
+  paseo: AgentLabelReader | undefined,
+): Promise<string | undefined> {
+  const id = typeof agentId === "string" ? agentId.trim() : "";
+  if (!id) return undefined;
+  const fromRegistry = registry?.getTaskId(id);
+  if (fromRegistry) return fromRegistry;
+
+  const ref = paseo?.agents?.ref?.(id);
+  if (!ref) return undefined;
+  try {
+    const cur = ref.current?.();
+    const curLabel = cur?.labels?.[FOLIO_TASK_ID_LABEL];
+    const parsedCur = validateFolioTaskId(curLabel);
+    if (parsedCur.ok) return parsedCur.value;
+    if (cur?.labels) return undefined;
+  } catch {
+    // Fall through to refresh.
+  }
+  if (typeof ref.refresh === "function") {
+    try {
+      const refreshed = await ref.refresh();
+      const refreshedLabel = refreshed?.agent?.labels?.[FOLIO_TASK_ID_LABEL];
+      const parsed = validateFolioTaskId(refreshedLabel);
+      if (parsed.ok) return parsed.value;
+    } catch {
+      // Ignore refresh failure; caller falls back to card.folioTaskId.
+    }
+  }
+  return undefined;
+}
+
+export interface ExportCanvasCardToFolioInput {
+  store: CanvasStore;
+  workspaceId: string;
+  cardId: string;
+  version?: number;
+  assetId?: string;
+  filename?: string;
+  callerAgentId?: string;
+  folioRegistry?: FolioStageSessionRegistry;
+  paseo?: AgentLabelReader;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  readConfigFile?: (filePath: string) => Promise<string | null>;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/**
+ * Authoritatively resolves the bound Folio taskId on the server (never accepting arbitrary taskId
+ * from client input), prepares the HTML or single-image payload, resolves credentials without
+ * duplicate Canvas settings, and performs a single no-redirect multipart upload to Folio.
+ */
+export async function exportCanvasCardToFolio(
+  input: ExportCanvasCardToFolioInput,
+): Promise<UploadFolioAttachmentResult> {
+  const card = await input.store.getCard(input.workspaceId, input.cardId, input.version);
+  if (!card) {
+    throw new FolioExportError("not_found", `未找到画布 ${input.cardId}。`);
+  }
+
+  const cardTaskCheck = card.folioTaskId !== undefined ? validateFolioTaskId(card.folioTaskId) : null;
+  if (cardTaskCheck && !cardTaskCheck.ok) {
+    throw new FolioExportError("missing_task", cardTaskCheck.message);
+  }
+  const cardBoundTaskId = cardTaskCheck?.ok ? cardTaskCheck.value : undefined;
+
+  const callerTaskId = input.callerAgentId
+    ? await lookupAgentFolioTaskId(input.callerAgentId, input.folioRegistry, input.paseo)
+    : undefined;
+  const shouldLookupOwner = Boolean(
+    card.agentId && (!callerTaskId || (!cardBoundTaskId && card.agentId !== input.callerAgentId)),
+  );
+  const ownerTaskId = shouldLookupOwner
+    ? await lookupAgentFolioTaskId(card.agentId, input.folioRegistry, input.paseo)
+    : undefined;
+
+  if (callerTaskId && ownerTaskId && callerTaskId !== ownerTaskId) {
+    throw new FolioExportError(
+      "task_mismatch",
+      `该画布归属于另一 Folio 任务（${ownerTaskId}），拒绝越权上传到当前任务（${callerTaskId}）。`,
+    );
+  }
+
+  const sessionTaskId = callerTaskId ?? ownerTaskId;
+  if (sessionTaskId && cardBoundTaskId && sessionTaskId !== cardBoundTaskId) {
+    throw new FolioExportError(
+      "task_mismatch",
+      `该画布绑定到另一 Folio 任务（${cardBoundTaskId}），拒绝越权上传到当前任务（${sessionTaskId}）。`,
+    );
+  }
+
+  const resolvedTaskId = sessionTaskId ?? cardBoundTaskId;
+  const taskCheck = validateFolioTaskId(resolvedTaskId);
+  if (!taskCheck.ok) {
+    throw new FolioExportError("missing_task", taskCheck.message);
+  }
+  const taskId = taskCheck.value;
+
+  const loadAsset = (assetId: string) => input.store.getAsset(input.workspaceId, input.cardId, assetId);
+  const prepared = input.assetId
+    ? await prepareImageExportPayload({
+        title: card.title,
+        cardId: card.cardId,
+        assetId: input.assetId,
+        explicitFilename: input.filename,
+        loadAsset,
+      })
+    : await prepareHtmlExportPayload({
+        html: card.html,
+        title: card.title,
+        cardId: card.cardId,
+        version: card.activeVersion,
+        explicitFilename: input.filename,
+        loadAsset,
+      });
+
+  if (!prepared.ok) {
+    throw prepared.error;
+  }
+
+  const credAgentId = callerTaskId ? input.callerAgentId : card.agentId;
+  const stageCredentials = input.folioRegistry?.getCredentials(credAgentId, taskId) ?? null;
+
+  const creds = await resolveFolioCredentials({
+    stageCredentials,
+    env: input.env,
+    home: input.home,
+    readConfigFile: input.readConfigFile,
+  });
+  if (!creds.ok) {
+    throw creds.error;
+  }
+
+  const uploaded = await uploadFolioAttachment({
+    credentials: creds.credentials,
+    taskId,
+    payload: prepared.payload,
+    version: input.assetId ? undefined : card.activeVersion,
+    assetId: input.assetId,
+    fetchImpl: input.fetchImpl,
+    timeoutMs: input.timeoutMs,
+  });
+  if (!uploaded.ok) {
+    throw new FolioExportError(
+      uploaded.error.code,
+      redactFolioSecrets(uploaded.error.message, creds.credentials.token),
+      uploaded.error.httpStatus,
+    );
+  }
+  return uploaded.result;
 }
 
 function resolveAgentWorkspaceId(context: AgentToolContext): string {
@@ -113,6 +321,12 @@ function resolveAgentWorkspaceId(context: AgentToolContext): string {
 export interface CanvasToolsDeps {
   store: CanvasStore;
   events: CanvasEventBus;
+  folioRegistry?: FolioStageSessionRegistry;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  readConfigFile?: (filePath: string) => Promise<string | null>;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
 }
 
 export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
@@ -129,12 +343,18 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     async execute(input, context) {
       const workspaceId = resolveAgentWorkspaceId(context);
       try {
+        const folioTaskId = await lookupAgentFolioTaskId(
+          context.agent.id,
+          deps.folioRegistry,
+          context.paseo as AgentLabelReader,
+        );
         const card = await deps.store.createCard({
           workspaceId,
           agentId: context.agent.id,
           title: input.title,
           html: input.html,
           summary: input.summary,
+          ...(folioTaskId ? { folioTaskId } : {}),
         });
         const timelineWarning = await appendCanvasCard(
           (item) => context.paseo.agents.ref(context.agent.id).timeline.append(item),
@@ -235,12 +455,18 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
         const defaultSummaryParts: string[] = [];
         if (mediaCount > 0) defaultSummaryParts.push(`${mediaCount} 项媒体`);
         if (decisionCount > 0) defaultSummaryParts.push(`${decisionCount} 个决策方案`);
+        const folioTaskId = await lookupAgentFolioTaskId(
+          context.agent.id,
+          deps.folioRegistry,
+          context.paseo as AgentLabelReader,
+        );
         const card = await deps.store.createCard({
           workspaceId,
           agentId: context.agent.id,
           title: input.title,
           html,
           summary: input.summary?.trim() || `审阅卡片（${defaultSummaryParts.join("，")}）`,
+          ...(folioTaskId ? { folioTaskId } : {}),
           ...(stagedAssets.length > 0 ? { assets: stagedAssets } : {}),
         });
         const timelineWarning = await appendCanvasCard(
@@ -449,5 +675,54 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     },
   });
 
-  return [createTool, createReviewTool, readTool, patchTool, getAnnotationsTool];
+  const exportFolioTool = defineAgentTool({
+    name: "canvas_export_folio_attachment",
+    title: "将画布草稿入库为 Folio 附件",
+    description:
+      "将当前绑定 Folio 任务的画布草稿单向上传为该任务的 Folio 附件（默认导出自包含 HTML 草稿并自动内联 <= 2 MiB 的托管图片；传入 assetId 则仅导出单个托管栅格图像，上限 8 MiB）。服务端强制绑定当前任务，不向项目 Git 仓库写入临时文件，不调用任何 Folio 审批或推进接口。",
+    input: z.object({
+      cardId: cardIdSchema.describe("画布编号，例如 crd_..."),
+      version: z.number().int().positive().optional().describe("要导出的画布版本号；省略则导出最新版本"),
+      assetId: assetIdSchema.optional().describe("可选：只导出卡片内的单个托管图像资产（ast_...）；省略则导出自包含 HTML 草稿"),
+      filename: z.string().trim().min(1).max(160).optional().describe("可选：附件文件名（将被清洗，禁止路径穿越）"),
+    }),
+    async execute(input, context) {
+      const workspaceId = resolveAgentWorkspaceId(context);
+      try {
+        const result = await exportCanvasCardToFolio({
+          store: deps.store,
+          workspaceId,
+          cardId: input.cardId,
+          version: input.version,
+          assetId: input.assetId,
+          filename: input.filename,
+          callerAgentId: context.agent.id,
+          folioRegistry: deps.folioRegistry,
+          paseo: context.paseo as AgentLabelReader,
+          env: deps.env,
+          home: deps.home,
+          readConfigFile: deps.readConfigFile,
+          fetchImpl: deps.fetchImpl,
+          timeoutMs: deps.timeoutMs,
+        });
+        const inlineNote =
+          result.kind === "html" && result.inlinedAssetCount && result.inlinedAssetCount > 0
+            ? `（已内联 ${result.inlinedAssetCount} 张托管图片）`
+            : "";
+        return {
+          text: `已将画布草稿入库为 Folio 附件：${result.filename}（${result.attachmentId}，任务 ${result.taskId}）${inlineNote}。`,
+          structuredContent: {
+            cardId: input.cardId,
+            ...result,
+          },
+        };
+      } catch (error) {
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const safeMessage = redactFolioSecrets(rawMessage);
+        return { text: `入库 Folio 附件失败：${safeMessage}`, isError: true };
+      }
+    },
+  });
+
+  return [createTool, createReviewTool, readTool, patchTool, getAnnotationsTool, exportFolioTool];
 }
