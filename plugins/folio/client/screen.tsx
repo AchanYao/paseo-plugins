@@ -4,12 +4,24 @@ import {
   type PluginSidebarItemProps,
   openExternalUrl,
   useRpc,
+  useSubscription,
 } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { type FolioBoardTask, folioBoardRpc } from "../shared/contract.js";
+import {
+  type FolioBoardStateEvent,
+  type FolioBoardTask,
+  folioBoardRpc,
+  folioBoardStateSub,
+} from "../shared/contract.js";
+import {
+  allScopeTrailingDelayMs,
+  attentionBadgeFromStateEvent,
+  boardScopeForView,
+  shouldRefetchBoardOnVersion,
+} from "./board-state-logic.js";
 import { openEnabledForStatus } from "./presentation.js";
 import { FolioTaskDetailPane } from "./screen-detail.js";
 import {
@@ -30,7 +42,7 @@ import {
 } from "./screen-logic.js";
 import { ScreenToolbar } from "./screen-toolbar.js";
 import { SiteForm } from "./site-form.js";
-import { type TaskView, boardView, emptyTasksMessage, formatAttentionBadge, taskCounts } from "./tasks.js";
+import { type TaskView, boardView, emptyTasksMessage, formatAttentionBadge } from "./tasks.js";
 import type { UnsavedDraftSummary } from "./review-brief-logic.js";
 
 function railToneColor(theme: PluginTheme, tone: RailDotTone): string {
@@ -193,17 +205,79 @@ export function FolioScreen({
   >(null);
   const lastParamTaskIdRef = useRef(params?.taskId?.trim() ?? "");
   const activeDetailTaskIdRef = useRef(params?.taskId?.trim() ?? "");
+  const forceNextFetchRef = useRef(false);
+  const lastBoardVersionRef = useRef<number | null>(null);
+  const lastAllRefetchMsRef = useRef(0);
+  const allTrailingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const triedRevealTaskIdRef = useRef("");
 
+  const boardScope = boardScopeForView(view);
+  useEffect(() => {
+    return () => {
+      if (allTrailingTimerRef.current !== null) {
+        clearTimeout(allTrailingTimerRef.current);
+        allTrailingTimerRef.current = null;
+      }
+    };
+  }, [boardScope]);
   const query = useQuery({
-    queryKey: ["folio", "board"],
-    queryFn: () => loadBoard({}),
+    queryKey: ["folio", "board", boardScope],
+    queryFn: () => {
+      const force = forceNextFetchRef.current;
+      forceNextFetchRef.current = false;
+      if (boardScope === "all") lastAllRefetchMsRef.current = Date.now();
+      return loadBoard(force ? { scope: boardScope, force: true } : { scope: boardScope });
+    },
     retry: false,
-    refetchInterval: 8_000,
   });
 
+  useSubscription(folioBoardStateSub, { kind: "board" }, (event) => {
+    const prevVersion = lastBoardVersionRef.current;
+    lastBoardVersionRef.current = event.version;
+    const nowMs = Date.now();
+    if (
+      shouldRefetchBoardOnVersion({
+        prevVersion,
+        event,
+        scope: boardScope,
+        nowMs,
+        lastAllRefetchMs: lastAllRefetchMsRef.current,
+      })
+    ) {
+      if (allTrailingTimerRef.current !== null) {
+        clearTimeout(allTrailingTimerRef.current);
+        allTrailingTimerRef.current = null;
+      }
+      if (boardScope === "all") lastAllRefetchMsRef.current = nowMs;
+      void queryClient.invalidateQueries({ queryKey: ["folio", "board", boardScope] });
+      return;
+    }
+    const trailingMs = allScopeTrailingDelayMs({
+      prevVersion,
+      event,
+      scope: boardScope,
+      nowMs,
+      lastAllRefetchMs: lastAllRefetchMsRef.current,
+    });
+    if (trailingMs > 0 && allTrailingTimerRef.current === null) {
+      allTrailingTimerRef.current = setTimeout(() => {
+        allTrailingTimerRef.current = null;
+        lastAllRefetchMsRef.current = Date.now();
+        void queryClient.invalidateQueries({ queryKey: ["folio", "board", "all"] });
+      }, trailingMs);
+    }
+  });
+
+  const handleManualRefresh = useCallback(() => {
+    forceNextFetchRef.current = true;
+    void query.refetch().finally(() => {
+      forceNextFetchRef.current = false;
+    });
+  }, [query]);
+
   const presented = useMemo(
-    () => boardView({ data: query.data, failed: query.isError, view }),
-    [query.data, query.isError, view],
+    () => boardView({ data: query.data, failed: query.isError, view, scope: boardScope }),
+    [query.data, query.isError, view, boardScope],
   );
   const allItems = useMemo(
     () => (query.data && !query.isError && query.data.tasks.state === "ready" ? query.data.tasks.items : []),
@@ -285,9 +359,13 @@ export function FolioScreen({
   const handleSiteSaved = useCallback(() => {
     setSiteFormOpen(false);
     setSiteFormDismissed(false);
+    forceNextFetchRef.current = true;
     void queryClient.invalidateQueries({ queryKey: ["folio", "task-workbench"] });
     void queryClient.invalidateQueries({ queryKey: ["folio", "task-detail"] });
-    void query.refetch();
+    void queryClient.invalidateQueries({ queryKey: ["folio", "board"] });
+    void query.refetch().finally(() => {
+      forceNextFetchRef.current = false;
+    });
   }, [queryClient, query]);
 
   const handleOpenSite = useCallback(() => {
@@ -412,6 +490,17 @@ export function FolioScreen({
     if (layout.compact) setCompactInDetail(true);
   }, [params?.taskId, layout.compact, selectedTaskId, effectiveSelectedId, unsavedDraft, applyRevealForTask]);
 
+  // If a deep-linked task is not present in the active summary list, load the summary "all" list once.
+  useEffect(() => {
+    const targetId = params?.taskId?.trim() ?? "";
+    if (!targetId || view === "all" || query.isError || query.data?.tasks.state !== "ready") return;
+    if (triedRevealTaskIdRef.current === targetId) return;
+    if (allItems.some((task) => task.id === targetId)) return;
+    if (unsavedDraft?.hasDraft) return;
+    triedRevealTaskIdRef.current = targetId;
+    setView("all");
+  }, [params?.taskId, view, query.isError, query.data, allItems, unsavedDraft]);
+
   const handleToggleProjectGroup = useCallback((key: string) => {
     setCollapsedProjects((prev) => ({ ...prev, [key]: !prev[key] }));
   }, []);
@@ -458,7 +547,7 @@ export function FolioScreen({
           onChangeGroupBy={setGroupBy}
           siteFormOpen={showInlineSiteForm}
           onToggleSiteForm={toggleSiteForm}
-          onRefresh={() => void query.refetch()}
+          onRefresh={handleManualRefresh}
           onOpenSite={handleOpenSite}
           onOpenSettings={openSettings}
           onOpenCompactMenu={() => setCompactMenuOpen(true)}
@@ -570,7 +659,7 @@ export function FolioScreen({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="重试读取"
-              onPress={() => void query.refetch()}
+              onPress={handleManualRefresh}
               style={{
                 paddingHorizontal: 14,
                 minHeight: layout.compact ? 44 : 34,
@@ -1096,19 +1185,17 @@ export function FolioScreen({
 }
 
 export function FolioSidebarItem({ currentScreen, openScreen, theme }: PluginSidebarItemProps) {
-  const loadBoard = useRpc(folioBoardRpc);
-  const query = useQuery({
-    queryKey: ["folio", "board"],
-    queryFn: () => loadBoard({}),
-    retry: false,
-    staleTime: 5_000,
-    refetchInterval: 15_000,
+  const [boardState, setBoardState] = useState<FolioBoardStateEvent | null>(null);
+  const subscription = useSubscription(folioBoardStateSub, { kind: "sidebar" }, (event) => {
+    setBoardState(event);
   });
+  useEffect(() => {
+    if (subscription.status !== "live") {
+      setBoardState(null);
+    }
+  }, [subscription.status]);
 
-  const attentionCount =
-    query.data && !query.isError && query.data.tasks.state === "ready"
-      ? taskCounts(query.data.tasks.items).attention
-      : 0;
+  const attentionCount = attentionBadgeFromStateEvent(boardState, subscription.status);
   const badgeText = formatAttentionBadge(attentionCount);
   const smFont = theme?.fontSize?.sm ?? 12;
 

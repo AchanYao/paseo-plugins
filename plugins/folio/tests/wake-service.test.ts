@@ -153,7 +153,7 @@ describe("wake-service", () => {
       if (url.endsWith("/api/agent/v1/inbox")) {
         return jsonResponse({ items: [] });
       }
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return jsonResponse({
           tasks: [
             {
@@ -229,7 +229,7 @@ describe("wake-service", () => {
     // Non-terminal running: Phase 1 only (tasks + inbox), NO detail fetch, NO send
     await service.pollOnce();
     expect(calls).toEqual([
-      "https://folio.example/api/agent/v1/tasks",
+      "https://folio.example/api/agent/v1/tasks?summary=true&activeOnly=true",
       "https://folio.example/api/agent/v1/inbox",
     ]);
     expect(sends).toHaveLength(0);
@@ -290,7 +290,7 @@ describe("wake-service", () => {
     const fetched: string[] = [];
     const fetchImpl = vi.fn(async (url: string) => {
       fetched.push(url);
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return jsonResponse({ tasks: [] });
       }
       if (url.endsWith("/api/agent/v1/tasks/tsk_deleted")) {
@@ -509,7 +509,7 @@ describe("wake-service", () => {
     const { paseo, sends } = makeFakePaseo({ "agt-1": {} });
 
     const fetchImpl = vi.fn(async (url: string) => {
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return jsonResponse({
           tasks: [{ id: "tsk_flaky", title: "恢复任务", projectName: "p", status: "blocked", workflowState: "blocked" }],
         });
@@ -570,7 +570,7 @@ describe("wake-service", () => {
     const fetched: string[] = [];
     const fetchImpl = vi.fn(async (url: string) => {
       fetched.push(url);
-      if (url.endsWith("/api/agent/v1/tasks")) return jsonResponse({ tasks: [] });
+      if (new URL(url).pathname === "/api/agent/v1/tasks") return jsonResponse({ tasks: [] });
       if (url.endsWith("/api/agent/v1/tasks/tsk_hidden_running")) {
         return jsonResponse({
           task: { id: "tsk_hidden_running", title: "仍在跑", projectName: "p", status: "in_progress", workflowState: "running" },

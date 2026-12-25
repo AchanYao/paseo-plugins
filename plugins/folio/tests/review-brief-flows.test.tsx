@@ -150,6 +150,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
     const fn = rpcHandlers.get(contract?.name ?? "");
     return fn ? fn(input) : Promise.resolve({});
   },
+  useSubscription: () => ({ status: "live" }),
   useWorkspaceLayout: () => ({}),
   defineTranslations: (v: unknown) => v,
 }));

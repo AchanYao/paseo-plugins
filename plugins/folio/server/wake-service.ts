@@ -19,10 +19,13 @@ import {
   type WakeTerminalKind,
 } from "../shared/wake.js";
 import type { FetchLike } from "./probe.js";
+import type { FolioSyncHub, FolioSyncResult } from "./sync-hub.js";
 import {
   fetchWakeInbox,
   fetchWakeTaskDetail,
   fetchWakeTaskList,
+  parseWakeInbox,
+  parseWakeTaskList,
   selectHumanAttentionSummary,
   selectWakeSummary,
   type WakeInboxItem,
@@ -135,6 +138,7 @@ export type WakeAccessResolution =
 export type WakeServiceDeps = {
   store: WakeStore;
   resolveAccess: () => Promise<WakeAccessResolution>;
+  syncHub?: FolioSyncHub;
   fetchImpl?: FetchLike;
   cliFallback?: (input: { sourceAgentId: string; message: string; paseoHome?: string }) => Promise<CliWakeResult>;
   env?: NodeJS.ProcessEnv;
@@ -280,8 +284,11 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
   let polling = false;
+  let repollRequested = false;
   let consecutiveFailures = 0;
   let activeFetchController: AbortController | null = null;
+  let unsubscribeSyncHub: (() => void) | null = null;
+  let latestSharedSnapshot: FolioSyncResult | null = null;
   const inFlightTaskIds = new Set<string>();
   const cliRetryCounts = new Map<string, number>();
 
@@ -290,6 +297,27 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
       clearTimeout(timer);
       timer = null;
     }
+  };
+
+  const detachSyncHub = () => {
+    if (unsubscribeSyncHub) {
+      unsubscribeSyncHub();
+      unsubscribeSyncHub = null;
+    }
+    latestSharedSnapshot = null;
+  };
+
+  const attachSyncHub = () => {
+    if (!deps.syncHub || unsubscribeSyncHub || stopped) return;
+    unsubscribeSyncHub = deps.syncHub.subscribeSnapshot((snapshot) => {
+      if (stopped) return;
+      latestSharedSnapshot = snapshot;
+      if (polling) {
+        repollRequested = true;
+        return;
+      }
+      void pollOnce();
+    });
   };
 
   const scheduleNext = (delayMs: number) => {
@@ -307,10 +335,24 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
   const syncTimerFromStore = async (preferredDelayMs?: number) => {
     if (stopped) return;
     const watches = await deps.store.read();
-    const hasActive = Object.values(watches).some((record) => isWakeActiveStatus(record.status));
+    const values = Object.values(watches);
+    const hasActive = values.some((record) => isWakeActiveStatus(record.status));
     if (!hasActive) {
       clearTimer();
+      detachSyncHub();
       return;
+    }
+    const hasWatching = values.some((record) => record.status === "watching");
+    const hasPending = values.some(
+      (record) => record.status === "pending_delivery" || (record.status === "watching" && record.pendingAttention !== null),
+    );
+    if (deps.syncHub) {
+      if (hasWatching) attachSyncHub();
+      else detachSyncHub();
+      if (!hasPending) {
+        clearTimer();
+        return;
+      }
     }
     if (timer === null || preferredDelayMs !== undefined) {
       scheduleNext(preferredDelayMs ?? pollIntervalMs);
@@ -747,6 +789,7 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
       if (active.length === 0) {
         consecutiveFailures = 0;
         clearTimer();
+        detachSyncHub();
         return;
       }
 
@@ -772,6 +815,10 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
           : active.filter((record) => record.status === "watching")
       );
       if (watching.length > 0 && !stopped) {
+        if (deps.syncHub && latestSharedSnapshot?.kind === "problem") {
+          consecutiveFailures += 1;
+          nextDelay = wakeBackoffMs(consecutiveFailures);
+        } else {
         const access = await deps.resolveAccess();
         if (!access.ok) {
           consecutiveFailures += 1;
@@ -908,22 +955,50 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
           };
 
           if (matching.length > 0) {
-            const [listResult, inboxResult] = await Promise.all([
-              fetchWakeTaskList({
-                healthUrl: access.healthUrl,
-                token: access.token,
-                fetchImpl: deps.fetchImpl,
-                timeoutMs,
-                signal: controller.signal,
-              }),
-              fetchWakeInbox({
-                healthUrl: access.healthUrl,
-                token: access.token,
-                fetchImpl: deps.fetchImpl,
-                timeoutMs,
-                signal: controller.signal,
-              }),
-            ]);
+            let listResult: Awaited<ReturnType<typeof fetchWakeTaskList>>;
+            let inboxResult: Awaited<ReturnType<typeof fetchWakeInbox>>;
+            if (deps.syncHub) {
+              const shared = latestSharedSnapshot ?? (await deps.syncHub.getActiveSnapshot());
+              if (shared.kind !== "ready") {
+                listResult = {
+                  ok: false,
+                  retryable: true,
+                  reason: shared.problem.state === "unauthorized"
+                    ? "unauthorized"
+                    : shared.problem.state === "forbidden"
+                      ? "forbidden"
+                      : "network",
+                  message: shared.problem.message,
+                };
+                inboxResult = { ok: false, retryable: true, reason: "network", message: shared.problem.message };
+              } else {
+                const parsedList = parseWakeTaskList(shared.tasksBody);
+                const parsedInbox = parseWakeInbox(shared.inboxBody);
+                listResult = parsedList
+                  ? { ok: true, items: parsedList }
+                  : { ok: false, retryable: true, reason: "unexpected", message: "Folio 任务列表格式无法识别。" };
+                inboxResult = parsedInbox
+                  ? { ok: true, items: parsedInbox }
+                  : { ok: false, retryable: true, reason: "unexpected", message: "Folio 收件箱格式无法识别。" };
+              }
+            } else {
+              [listResult, inboxResult] = await Promise.all([
+                fetchWakeTaskList({
+                  healthUrl: access.healthUrl,
+                  token: access.token,
+                  fetchImpl: deps.fetchImpl,
+                  timeoutMs,
+                  signal: controller.signal,
+                }),
+                fetchWakeInbox({
+                  healthUrl: access.healthUrl,
+                  token: access.token,
+                  fetchImpl: deps.fetchImpl,
+                  timeoutMs,
+                  signal: controller.signal,
+                }),
+              ]);
+            }
             if (!listResult.ok) {
               consecutiveFailures += 1;
               nextDelay = wakeBackoffMs(consecutiveFailures);
@@ -1110,6 +1185,7 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
             }
           }
         }
+        }
       }
     } catch (error) {
       consecutiveFailures += 1;
@@ -1121,6 +1197,10 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
     }
 
     await syncTimerFromStore(nextDelay);
+    if (repollRequested && !stopped) {
+      repollRequested = false;
+      void pollOnce();
+    }
   };
 
   const capturePaseo = (paseo: PaseoWakeApiLike | null | undefined) => {
@@ -1239,14 +1319,20 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
     start: async () => {
       stopped = false;
       const watches = await deps.store.read();
-      const hasActive = Object.values(watches).some((record) => isWakeActiveStatus(record.status));
+      const values = Object.values(watches);
+      const hasActive = values.some((record) => isWakeActiveStatus(record.status));
       if (hasActive) {
-        scheduleNext(initialDelayMs);
+        if (deps.syncHub) {
+          await syncTimerFromStore(initialDelayMs);
+        } else {
+          scheduleNext(initialDelayMs);
+        }
       }
     },
     stop: () => {
       stopped = true;
       clearTimer();
+      detachSyncHub();
       activeFetchController?.abort();
       activeFetchController = null;
     },
@@ -1255,6 +1341,6 @@ export function createWakeService(deps: WakeServiceDeps): WakeService {
     onAgentArchived,
     pollOnce,
     flushPending,
-    hasActiveTimer: () => timer !== null,
+    hasActiveTimer: () => timer !== null || unsubscribeSyncHub !== null,
   };
 }

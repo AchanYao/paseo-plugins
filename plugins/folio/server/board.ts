@@ -1,4 +1,4 @@
-import type { FolioBoard } from "../shared/contract.js";
+import type { FolioBoard, FolioBoardScope } from "../shared/contract.js";
 import type { FetchLike } from "./probe.js";
 import { resolveFolioAccess } from "./access.js";
 import { fetchTaskBoard } from "./tasks.js";
@@ -7,6 +7,7 @@ export async function loadFolioBoard(input: {
   savedUrl: string;
   savedHealthUrl: string;
   savedToken: string;
+  scope?: FolioBoardScope;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: FetchLike;
   now?: () => Date;
@@ -31,6 +32,7 @@ export async function loadFolioBoard(input: {
   const tasks = await fetchTaskBoard({
     healthUrl: access.site.healthUrl,
     token: access.token,
+    scope: input.scope ?? "active",
     fetchImpl: input.fetchImpl,
     timeoutMs: input.taskTimeoutMs,
   });

@@ -216,7 +216,7 @@ describe("createWorkspaceStatesHub", () => {
       expect(init.redirect).toBe("manual");
       expect(init.credentials).toBe("omit");
       if (url.endsWith("/health")) return health();
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return json(200, {
           tasks: [
             {
@@ -466,7 +466,7 @@ describe("createWorkspaceStatesHub", () => {
   it("B1: pushes a fresh snapshot on reconnect even when Folio state is unchanged", async () => {
     const fetchImpl: FetchLike = async (url) => {
       if (url.endsWith("/health")) return health();
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return json(200, {
           tasks: [
             {
@@ -537,7 +537,7 @@ describe("createWorkspaceStatesHub", () => {
       });
       const fetchImpl: FetchLike = async (url) => {
         if (url.endsWith("/health")) return health();
-        if (url.endsWith("/api/agent/v1/tasks")) {
+        if (new URL(url).pathname === "/api/agent/v1/tasks") {
           return json(200, {
             tasks: [{ id: "tsk_1", title: "活跃", status: "in_progress", workflowState: "running", currentStageName: "阶段一" }],
           });
@@ -609,7 +609,7 @@ describe("createWorkspaceStatesHub", () => {
 
     const fetchImpl: FetchLike = async (url, init) => {
       if (url.endsWith("/health")) return health();
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return json(200, {
           tasks: [1, 2, 3, 4, 5].map((n) => ({
             id: `tsk_${n}`,
@@ -688,7 +688,7 @@ describe("createWorkspaceStatesHub", () => {
     let hasLinked = true;
     const fetchImpl = vi.fn<FetchLike>(async (url) => {
       if (url.endsWith("/health")) return health();
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return json(200, { tasks: [{ id: "tsk_p2", title: "分页任务", status: "in_progress", workflowState: "running" }] });
       }
       return json(200, { items: [] });

@@ -41,7 +41,7 @@ function board(input: Partial<Parameters<typeof loadFolioBoard>[0]> = {}, handle
   const captured = capture((url) => {
     if (handler) return handler(url);
     if (url.endsWith("/health")) return health();
-    if (url.endsWith("/api/agent/v1/tasks")) {
+    if (url.includes("/api/agent/v1/tasks?")) {
       return json(200, {
         tasks: [{
           id: "tsk_1",
@@ -130,7 +130,7 @@ describe("loadFolioBoard", () => {
     expect(JSON.stringify(loaded)).not.toContain(TOKEN);
     expect(calls.map((call) => call.url)).toEqual([
       "http://127.0.0.1:47321/health",
-      "http://127.0.0.1:47321/api/agent/v1/tasks",
+      "http://127.0.0.1:47321/api/agent/v1/tasks?summary=true&activeOnly=true",
       "http://127.0.0.1:47321/api/agent/v1/inbox",
     ]);
     expect(header(calls[0]!.init, "authorization")).toBeNull();
@@ -164,7 +164,7 @@ describe("loadFolioBoard", () => {
       site: { url: "https://example.com/folio", healthUrl: "http://127.0.0.1:9" },
       tasks: { state: "ready" },
     });
-    expect(matched.calls[1]?.url).toBe("http://127.0.0.1:9/api/agent/v1/tasks");
+    expect(matched.calls[1]?.url).toBe("http://127.0.0.1:9/api/agent/v1/tasks?summary=true&activeOnly=true");
     expect(header(matched.calls[1]!.init, "authorization")).toBe(`Bearer ${TOKEN}`);
 
     const skipped = board({

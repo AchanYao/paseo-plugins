@@ -383,7 +383,7 @@ describe("server contribute integration", () => {
     expect(pushes[1]).toEqual({ shortcuts: [] });
 
     subCleanup();
-    expect(listeners.size).toBe(0);
+    expect(listeners.size).toBe(1);
 
     // Restore shortcut and verify agent.open.before
     settingsValues = { ...settingsValues, templateShortcuts: [SHORTCUT] };
@@ -419,6 +419,7 @@ describe("server contribute integration", () => {
     expect(stageAgent).toBeUndefined();
 
     void stop();
+    expect(listeners.size).toBe(0);
     vi.restoreAllMocks();
   });
 });

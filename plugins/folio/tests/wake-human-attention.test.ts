@@ -234,7 +234,7 @@ describe("wake-service human attention lifecycle", () => {
     };
 
     const fetchImpl = vi.fn(async (url: string) => {
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return jsonResponse({
           tasks: [
             {
@@ -516,7 +516,7 @@ describe("wake-service human attention lifecycle", () => {
           // Simulate older Folio / transient inbox failure
           return jsonResponse({ error: { message: "inbox unavailable" } }, 503);
         }
-        if (url.endsWith("/api/agent/v1/tasks")) {
+        if (new URL(url).pathname === "/api/agent/v1/tasks") {
           return jsonResponse({
             tasks: [
               {
@@ -570,7 +570,7 @@ describe("wake-service human attention lifecycle", () => {
     let inboxStatus = 200;
     let reason: "needs_check" | "permission" = "needs_check";
     const fetchImpl = vi.fn(async (url: string) => {
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return jsonResponse({
           tasks: [
             {
@@ -675,7 +675,7 @@ describe("wake-service human attention lifecycle", () => {
 
     let inboxStatus = 503;
     const fetchImpl = vi.fn(async (url: string) => {
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         return jsonResponse({
           tasks: [
             {
@@ -775,7 +775,7 @@ describe("wake-service human attention lifecycle", () => {
     let runId = "run_1";
 
     const fetchImpl = vi.fn(async (url: string) => {
-      if (url.endsWith("/api/agent/v1/tasks")) {
+      if (new URL(url).pathname === "/api/agent/v1/tasks") {
         // Deliberately omit currentStageId / currentStageName / currentRunId
         return jsonResponse({
           tasks: [
@@ -886,7 +886,7 @@ describe("wake-service human attention lifecycle", () => {
       }),
       fetchImpl: async (url: string) => {
         if (url.endsWith("/api/agent/v1/inbox")) return jsonResponse({ items: [] });
-        if (url.endsWith("/api/agent/v1/tasks")) {
+        if (new URL(url).pathname === "/api/agent/v1/tasks") {
           return jsonResponse({
             tasks: [
               {

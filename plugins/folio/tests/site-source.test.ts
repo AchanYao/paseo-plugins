@@ -97,7 +97,7 @@ describe("configured site reads", () => {
       readFile: async () => JSON.stringify({ baseUrl: "https://folio.example/", token: TOKEN }),
       fetchImpl: async (url) => {
         if (url.endsWith("/health")) return health();
-        if (url.endsWith("/tasks")) return new Response(JSON.stringify({ tasks: [] }), { status: 200 });
+        if (new URL(url).pathname === "/api/agent/v1/tasks") return new Response(JSON.stringify({ tasks: [] }), { status: 200 });
         return new Response(JSON.stringify({ items: [] }), { status: 200 });
       },
     });

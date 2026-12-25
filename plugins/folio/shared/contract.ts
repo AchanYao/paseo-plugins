@@ -98,9 +98,15 @@ export const folioBoardTaskSchema = z.object({
 
 export type FolioBoardTask = z.infer<typeof folioBoardTaskSchema>;
 
+export const folioBoardScopeSchema = z.enum(["active", "all"]);
+export type FolioBoardScope = z.infer<typeof folioBoardScopeSchema>;
+
 export const folioBoardRpc = defineRpc({
   name: "folio.board",
-  input: z.object({}),
+  input: z.object({
+    scope: folioBoardScopeSchema.optional(),
+    force: z.boolean().optional(),
+  }),
   output: z.object({
     site: folioStatusSchema,
     tasks: z.discriminatedUnion("state", [
@@ -115,6 +121,26 @@ export const folioBoardRpc = defineRpc({
 });
 
 export type FolioBoard = z.infer<typeof folioBoardRpc.output>;
+
+export const folioBoardStateEventSchema = z.object({
+  version: z.number(),
+  state: z.enum(["ready", "missing_token", "unauthorized", "forbidden", "unavailable", "unexpected"]),
+  attentionCount: z.number(),
+  activeCount: z.number(),
+  checkedAt: z.string(),
+  message: z.string(),
+  siteUrl: z.string(),
+  siteState: z.enum(["online", "offline", "error"]),
+});
+export type FolioBoardStateEvent = z.infer<typeof folioBoardStateEventSchema>;
+
+export const folioBoardStateSub = defineSubscription({
+  name: "folio.board_state",
+  input: z.object({
+    kind: z.enum(["sidebar", "board"]).optional(),
+  }),
+  event: folioBoardStateEventSchema,
+});
 
 const folioProblemOptions = [
   z.object({ state: z.literal("missing_token"), message: z.string() }),

@@ -1,12 +1,18 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { invalidSettingsStatus, probeFolioStatus } from "./server/probe.js";
-import { loadFolioBoard } from "./server/board.js";
 import { buildFolioTools, sessionInjectionForOpen, type FolioToolDeps } from "./server/agent-tools.js";
 import { createFolioTask, loadFolioCreateMeta } from "./server/create.js";
 import { createTaskWithWake } from "./server/create-flow.js";
 import { applyHostIdentity, readHostIdentity } from "./server/host.js";
-import { resolveFolioAccess } from "./server/access.js";
+import {
+  classifyAgentArchiveAfterHook,
+  classifyAgentCloseAfterHook,
+  classifyAgentCreateAfterHook,
+  classifyAgentTurnAfterHook,
+  classifyWorkspaceArchiveAfterHook,
+} from "./server/hook-filter.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./server/site.js";
+import { createFolioSyncHub } from "./server/sync-hub.js";
 import { appendTaskCard } from "./server/timeline.js";
 import {
   addFolioTaskComment,
@@ -36,6 +42,7 @@ import { createWakeStore } from "./server/wake-store.js";
 import { createWorkspaceStatesHub } from "./server/workspace-states.js";
 import {
   folioBoardRpc,
+  folioBoardStateSub,
   folioCreateMetaRpc,
   folioCreateTaskRpc,
   folioSettings,
@@ -67,42 +74,53 @@ import { folioWorkspaceStatesSub } from "./shared/workspace-states.js";
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(folioSettings);
+  const readSyncSettings = async () => {
+    const read = await settings.read();
+    if (read.status !== "ready") return { status: "invalid" as const, error: read.error };
+    return {
+      status: "ready" as const,
+      values: {
+        url: read.values.url,
+        healthUrl: read.values.healthUrl,
+        token: read.values.token,
+      },
+    };
+  };
+  const syncHub = createFolioSyncHub({
+    readSettings: readSyncSettings,
+    env: process.env,
+  });
+  let lastSettingsSiteSig = "";
+  const offSettingsSync = settings.subscribe((state) => {
+    const nextSig =
+      state.status === "ready"
+        ? JSON.stringify([state.values.url, state.values.healthUrl, state.values.token])
+        : `invalid:${state.error}`;
+    if (lastSettingsSiteSig !== "" && nextSig === lastSettingsSiteSig) return;
+    const isInitial = lastSettingsSiteSig === "";
+    lastSettingsSiteSig = nextSig;
+    if (!isInitial) {
+      syncHub.onSettingsChanged();
+    }
+  });
   const workspaceStatesHub = createWorkspaceStatesHub({
-    readSettings: async () => {
-      const read = await settings.read();
-      if (read.status !== "ready") return { status: "invalid", error: read.error };
-      return {
-        status: "ready",
-        values: {
-          url: read.values.url,
-          healthUrl: read.values.healthUrl,
-          token: read.values.token,
-        },
-      };
-    },
+    readSettings: readSyncSettings,
+    syncHub,
     env: process.env,
   });
   const wakeStore = createWakeStore({ env: process.env });
   const wakeService = createWakeService({
     store: wakeStore,
+    syncHub,
     env: process.env,
     resolveAccess: async () => {
-      const read = await settings.read();
-      if (read.status !== "ready") {
-        return { ok: false, message: invalidSettingsStatus(read.error).message };
-      }
-      const access = await resolveFolioAccess({
-        savedUrl: read.values.url,
-        savedHealthUrl: read.values.healthUrl,
-        savedToken: read.values.token,
-        env: process.env,
-      });
+      const access = await syncHub.getAccessForCurrentSite();
       if (!access.ok) {
         return { ok: false, message: access.problem.message };
       }
       return {
         ok: true,
-        healthUrl: access.site.healthUrl,
+        healthUrl: access.healthUrl,
         siteUrl: access.site.url,
         token: access.token,
       };
@@ -146,18 +164,21 @@ export default function contribute(server: PluginServerContext) {
       configBaseUrl,
     });
   });
-  server.handle(folioBoardRpc, async (_input, context) => {
+  server.handle(folioBoardRpc, async (input, context) => {
     wakeService.capturePaseo(context.paseo);
-    const read = await settings.read();
-    if (read.status !== "ready") {
-      const site = invalidSettingsStatus(read.error);
-      return { site, tasks: { state: "unavailable" as const, message: site.message } };
-    }
-    return loadFolioBoard({
-      savedUrl: read.values.url,
-      savedHealthUrl: read.values.healthUrl,
-      savedToken: read.values.token,
-      env: process.env,
+    return syncHub.loadBoard({
+      scope: input.scope,
+      force: input.force,
+    });
+  });
+  server.handle(folioBoardStateSub, (input, { paseo, push, signal }) => {
+    wakeService.capturePaseo(paseo);
+    const kind = input.kind === "board" ? "board" : "sidebar";
+    return syncHub.subscribeBoardState(kind, (event) => {
+      if (signal.aborted) return;
+      void push(event).catch(() => {
+        // Subscriber may have disconnected concurrently.
+      });
     });
   });
   server.handle(folioCreateMetaRpc, async (_input, context) => {
@@ -183,7 +204,7 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    return createFolioTask({
+    const outcome = await createFolioTask({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
@@ -191,6 +212,10 @@ export default function contribute(server: PluginServerContext) {
       input,
       signal,
     });
+    if (outcome.result.state === "created") {
+      syncHub.notifyMutation({ taskId: outcome.result.task.id });
+    }
+    return outcome;
   };
   server.handle(folioCreateTaskRpc, async (input, context) => {
     wakeService.capturePaseo(context.paseo);
@@ -243,7 +268,7 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    return addFolioTaskComment({
+    const outcome = await addFolioTaskComment({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
@@ -252,6 +277,10 @@ export default function contribute(server: PluginServerContext) {
       body: input.body,
       kind: input.kind,
     });
+    if (outcome.result.state === "ok") {
+      syncHub.notifyMutation({ taskId: input.taskId });
+    }
+    return outcome;
   });
   server.handle(folioTaskUpdateRpc, async (input, context) => {
     wakeService.capturePaseo(context.paseo);
@@ -260,7 +289,7 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    return updateFolioTask({
+    const outcome = await updateFolioTask({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
@@ -272,6 +301,10 @@ export default function contribute(server: PluginServerContext) {
       nextAction: input.nextAction,
       priority: input.priority,
     });
+    if (outcome.result.state === "ok") {
+      syncHub.notifyMutation({ taskId: input.taskId });
+    }
+    return outcome;
   });
   server.handle(folioTaskCloseRpc, async (input, context) => {
     wakeService.capturePaseo(context.paseo);
@@ -280,7 +313,7 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    return closeFolioTask({
+    const outcome = await closeFolioTask({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
@@ -289,6 +322,10 @@ export default function contribute(server: PluginServerContext) {
       reason: input.reason,
       expectedRunId: input.expectedRunId,
     });
+    if (outcome.result.state === "ok") {
+      syncHub.notifyMutation({ taskId: input.taskId });
+    }
+    return outcome;
   });
   server.handle(folioTaskAgentsRpc, async (input, context) => {
     wakeService.capturePaseo(context.paseo);
@@ -448,13 +485,17 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    return decideFolioReviewBrief({
+    const outcome = await decideFolioReviewBrief({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
       env: process.env,
       ...input,
     });
+    if (outcome.result.state === "ok") {
+      syncHub.notifyMutation({ taskId: input.taskId });
+    }
+    return outcome;
   });
 
   server.handle(folioReviewBriefAnnotationStatusRpc, async (input, context) => {
@@ -464,7 +505,7 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    return updateFolioReviewBriefAnnotationStatus({
+    const outcome = await updateFolioReviewBriefAnnotationStatus({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
@@ -474,6 +515,10 @@ export default function contribute(server: PluginServerContext) {
       annotationId: input.annotationId,
       status: input.status,
     });
+    if (outcome.result.state === "ok") {
+      syncHub.notifyMutation({ taskId: input.taskId });
+    }
+    return outcome;
   });
 
   server.handle(folioOrdinaryTaskActionRpc, async (input, context) => {
@@ -483,20 +528,21 @@ export default function contribute(server: PluginServerContext) {
       const site = invalidSettingsStatus(read.error);
       return { site, result: { state: "unavailable" as const, message: site.message } };
     }
-    return executeOrdinaryTaskAction({
+    const outcome = await executeOrdinaryTaskAction({
       savedUrl: read.values.url,
       savedHealthUrl: read.values.healthUrl,
       savedToken: read.values.token,
       env: process.env,
       ...input,
     });
+    if (outcome.result.state === "ok") {
+      syncHub.notifyMutation({ taskId: input.taskId });
+    }
+    return outcome;
   });
 
   server.handle(folioWorkspaceStatesSub, (_input, { paseo, push, signal }) => {
     wakeService.capturePaseo(paseo);
-    const offSettings = settings.subscribe(() => {
-      workspaceStatesHub.triggerRefresh({ debounced: true });
-    });
     const unsubscribe = workspaceStatesHub.subscribe(paseo, (event) => {
       if (signal.aborted) return;
       void push(event).catch(() => {
@@ -504,7 +550,6 @@ export default function contribute(server: PluginServerContext) {
       });
     });
     return () => {
-      offSettings();
       unsubscribe();
     };
   });
@@ -589,42 +634,60 @@ export default function contribute(server: PluginServerContext) {
         : {}),
     };
   });
-  const offCreate = server.addHook("agent.create.after", async (_payload, context) => {
+  const isKnownFolioWorkspace = (workspaceId: string) =>
+    workspaceStatesHub.hasKnownWorkspace(workspaceId);
+  const offCreate = server.addHook("agent.create.after", async (payload, context) => {
     wakeService.capturePaseo(context?.paseo);
     workspaceStatesHub.capturePaseo(context?.paseo);
-    workspaceStatesHub.triggerRefresh({ debounced: true });
+    if (classifyAgentCreateAfterHook({ agent: payload.agent }) === "check_associations") {
+      workspaceStatesHub.triggerAssociationCheck({ debounced: true });
+    }
   });
   const offTurnBefore = server.addHook("agent.turn.before", async (_payload, context) => {
     wakeService.capturePaseo(context?.paseo);
     workspaceStatesHub.capturePaseo(context?.paseo);
   });
-  const offTurnAfter = server.addHook("agent.turn.after", async (_payload, context) => {
+  const offTurnAfter = server.addHook("agent.turn.after", async (payload, context) => {
     wakeService.capturePaseo(context?.paseo);
     workspaceStatesHub.capturePaseo(context?.paseo);
-    workspaceStatesHub.triggerRefresh({ debounced: true });
+    const decision = classifyAgentTurnAfterHook({
+      agent: payload.agent,
+      isKnownFolioWorkspace,
+      isSseHealthy: syncHub.isSseHealthy(),
+    });
+    if (decision === "refresh_if_fallback") {
+      syncHub.requestRefresh({ debounced: true });
+    }
   });
   const offArchive = server.addHook("agent.archive.after", async (payload, context) => {
     wakeService.capturePaseo(context?.paseo);
     workspaceStatesHub.capturePaseo(context?.paseo);
-    workspaceStatesHub.triggerRefresh({ debounced: true });
+    if (classifyAgentArchiveAfterHook({ agent: payload.agent, isKnownFolioWorkspace }) === "check_associations") {
+      workspaceStatesHub.triggerAssociationCheck({ debounced: true });
+    }
     await wakeService.onAgentArchived(payload.agent.id);
   });
-  const offClose = server.addHook("agent.close.after", async (_payload, context) => {
+  const offClose = server.addHook("agent.close.after", async (payload, context) => {
     wakeService.capturePaseo(context?.paseo);
     workspaceStatesHub.capturePaseo(context?.paseo);
-    workspaceStatesHub.triggerRefresh({ debounced: true });
+    if (classifyAgentCloseAfterHook({ agent: payload.agent, isKnownFolioWorkspace }) === "check_associations") {
+      workspaceStatesHub.triggerAssociationCheck({ debounced: true });
+    }
   });
   const offWorkspaceCreate = server.addHook("workspace.create.after", async (_payload, context) => {
     wakeService.capturePaseo(context?.paseo);
     workspaceStatesHub.capturePaseo(context?.paseo);
-    workspaceStatesHub.triggerRefresh({ debounced: true });
+    // An empty workspace has no Folio-labeled agent yet; agent.create.after handles association discovery.
   });
-  const offWorkspaceArchive = server.addHook("workspace.archive.after", async (_payload, context) => {
+  const offWorkspaceArchive = server.addHook("workspace.archive.after", async (payload, context) => {
     wakeService.capturePaseo(context?.paseo);
     workspaceStatesHub.capturePaseo(context?.paseo);
-    workspaceStatesHub.triggerRefresh({ debounced: true });
+    if (classifyWorkspaceArchiveAfterHook({ workspaceId: payload.workspace.id, isKnownFolioWorkspace }) === "check_associations") {
+      workspaceStatesHub.triggerAssociationCheck({ debounced: true });
+    }
   });
   return () => {
+    offSettingsSync();
     offOpen();
     offCreate();
     offTurnBefore();
@@ -635,5 +698,6 @@ export default function contribute(server: PluginServerContext) {
     offWorkspaceArchive();
     workspaceStatesHub.stop();
     wakeService.stop();
+    syncHub.stop();
   };
 }

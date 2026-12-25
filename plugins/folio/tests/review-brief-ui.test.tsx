@@ -17,11 +17,20 @@ let mockQueryResponder: (opts: { queryKey: unknown[]; enabled?: boolean }) => {
   refetch: () => void;
 } = () => ({ isPending: false, isError: false, data: undefined, error: null, refetch: vi.fn() });
 
+let mockSidebarInitialState: unknown = undefined;
+
 vi.mock("react", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
   return {
     ...actual,
-    useState: (init: unknown) => [typeof init === "function" ? (init as () => unknown)() : init, vi.fn()],
+    useState: (init: unknown) => [
+      mockSidebarInitialState !== undefined
+        ? mockSidebarInitialState
+        : typeof init === "function"
+          ? (init as () => unknown)()
+          : init,
+      vi.fn(),
+    ],
     useRef: (init: unknown) => ({ current: init }),
     useMemo: (fn: () => unknown) => fn(),
     useCallback: (fn: unknown) => fn,
@@ -50,12 +59,21 @@ vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({ invalidateQueries: vi.fn(async () => {}) }),
 }));
 
+let mockSubStatus: "connecting" | "live" | "closed" | "error" = "live";
+let mockSubEvent: unknown = null;
+
 vi.mock("@getpaseo/plugin/client", () => ({
   openExternalUrl: vi.fn(async () => {}),
   useAgent: (_id: string, selector: (agent: { labels?: Record<string, string> }) => unknown) =>
     selector(mockAgentLabelTaskId ? { labels: { "folio.task_id": mockAgentLabelTaskId } } : {}),
   useAgents: () => [],
   useRpc: () => mockRpc,
+  useSubscription: (_contract: unknown, _input: unknown, onEvent: (event: unknown) => void) => {
+    if (mockSubEvent !== null) {
+      onEvent(mockSubEvent);
+    }
+    return { status: mockSubStatus };
+  },
   useWorkspaceLayout: () => ({}),
   defineTranslations: (v: unknown) => v,
 }));
@@ -234,23 +252,18 @@ function makeBrief(overrides: Partial<FolioReviewBriefDetail> = {}): FolioReview
 
 describe("review brief UI surfaces and single-frame discipline", () => {
   it("renders sidebar attention count badge when > 0 and hides when 0 or offline", () => {
-    mockQueryResponder = () => ({
-      isPending: false,
-      isError: false,
-      data: {
-        site: { state: "online" },
-        tasks: {
-          state: "ready",
-          items: [
-            { id: "1", attention: { reason: "awaiting_review", stageName: "设计", stageKind: "agent" } },
-            { id: "2", attention: { reason: "paseo_unreachable", stageName: "验证", stageKind: "agent" } },
-            { id: "3", attention: null },
-          ],
-        },
-      },
-      error: null,
-      refetch: vi.fn(),
-    });
+    mockSubStatus = "live";
+    mockSubEvent = null;
+    mockSidebarInitialState = {
+      version: 1,
+      state: "ready",
+      attentionCount: 2,
+      activeCount: 3,
+      checkedAt: "2026-12-26T00:00:00.000Z",
+      message: "",
+      siteUrl: "http://127.0.0.1:47321",
+      siteState: "online",
+    };
     const withBadge = renderTree(
       React.createElement(FolioSidebarItem, {
         currentScreen: null,
@@ -263,13 +276,17 @@ describe("review brief UI surfaces and single-frame discipline", () => {
     );
     expect(withBadge.text).toContain("2");
 
-    mockQueryResponder = () => ({
-      isPending: false,
-      isError: true,
-      data: undefined,
-      error: new Error("offline"),
-      refetch: vi.fn(),
-    });
+    mockSubStatus = "live";
+    mockSidebarInitialState = {
+      version: 2,
+      state: "unavailable",
+      attentionCount: 0,
+      activeCount: 0,
+      checkedAt: "2026-12-26T00:00:01.000Z",
+      message: "offline",
+      siteUrl: "http://127.0.0.1:47321",
+      siteState: "offline",
+    };
     const offline = renderTree(
       React.createElement(FolioSidebarItem, {
         currentScreen: null,
@@ -281,6 +298,7 @@ describe("review brief UI surfaces and single-frame discipline", () => {
       } as never),
     );
     expect(offline.text.trim()).toBe("");
+    mockSidebarInitialState = undefined;
   });
 
   it("renders FolioReviewBriefCard with single HtmlFrame, SVG & deleted fallbacks, and continue_stage CTA", () => {

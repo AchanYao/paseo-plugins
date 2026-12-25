@@ -1,7 +1,13 @@
-import type { FolioBoard, FolioBoardTask } from "../shared/contract.js";
+import type { FolioBoard, FolioBoardScope, FolioBoardTask } from "../shared/contract.js";
 import { parseReviewBriefSummary } from "./review-briefs.js";
 
 export type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+
+export function buildTasksListUrl(healthUrl: string, scope: FolioBoardScope = "active"): string {
+  return scope === "all"
+    ? `${healthUrl}/api/agent/v1/tasks?summary=true`
+    : `${healthUrl}/api/agent/v1/tasks?summary=true&activeOnly=true`;
+}
 
 type Attention = NonNullable<FolioBoardTask["attention"]>;
 type TaskProblem = Exclude<FolioBoard["tasks"], { state: "ready" }>;
@@ -156,51 +162,80 @@ async function callJson(fetchImpl: FetchLike, url: string, token: string, signal
   return { kind: "status", status: response.status, code: errorCode(body) };
 }
 
-function combine(tasksCall: CallResult, inboxCall: CallResult): FolioBoard["tasks"] {
-  const calls = [tasksCall, inboxCall];
-  if (calls.some((call) => call.kind === "timeout")) return problem("unavailable", TIMEOUT_MESSAGE);
-  if (calls.some((call) => call.kind === "network")) return problem("unavailable", NETWORK_MESSAGE);
-  if (calls.some((call) => call.kind === "redirect")) return problem("unexpected", REDIRECT_MESSAGE);
-  const statuses = calls.filter((call): call is Extract<CallResult, { kind: "status" }> => call.kind === "status");
-  if (statuses.some((call) => call.status === 401)) return problem("unauthorized", UNAUTHORIZED_MESSAGE);
-  const forbidden = statuses.find((call) => call.status === 403);
-  if (forbidden) {
-    if (forbidden.code === "admin_required") return problem("forbidden", ADMIN_MESSAGE);
-    if (forbidden.code === "loopback_only") return problem("forbidden", LOOPBACK_MESSAGE);
-    return problem("forbidden", FORBIDDEN_MESSAGE);
+export type RawTaskBoardFetchResult =
+  | { kind: "ready"; tasksBody: unknown; inboxBody: unknown; items: FolioBoardTask[] }
+  | { kind: "problem"; problem: TaskProblem };
+
+export async function fetchRawTaskBoard(input: {
+  healthUrl: string;
+  token: string;
+  scope?: FolioBoardScope;
+  fetchImpl?: FetchLike;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}): Promise<RawTaskBoardFetchResult> {
+  const timeoutMs = input.timeoutMs ?? 8_000;
+  const controller = new AbortController();
+  const onOuterAbort = () => controller.abort();
+  if (input.signal) {
+    if (input.signal.aborted) controller.abort();
+    else input.signal.addEventListener("abort", onOuterAbort, { once: true });
   }
-  const serverError = statuses.find((call) => call.status >= 500 && call.status < 600);
-  if (serverError) return problem("unavailable", `Folio 任务接口暂时不可用（HTTP ${serverError.status}）。`);
-  if (statuses.length > 0 || calls.some((call) => call.kind === "unexpected")) {
-    const status = statuses[0];
-    const suffix = status ? `（HTTP ${status.status}）` : "";
-    return problem("unexpected", `Folio 返回了无法识别的任务数据${suffix}。已停止展示之前的任务列表。`);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const tasksUrl = buildTasksListUrl(input.healthUrl, input.scope ?? "active");
+  try {
+    const [tasksCall, inboxCall] = await Promise.all([
+      callJson(fetchImpl, tasksUrl, input.token, controller.signal),
+      callJson(fetchImpl, `${input.healthUrl}/api/agent/v1/inbox`, input.token, controller.signal),
+    ]);
+    const calls = [tasksCall, inboxCall];
+    if (calls.some((call) => call.kind === "timeout")) return { kind: "problem", problem: problem("unavailable", TIMEOUT_MESSAGE) };
+    if (calls.some((call) => call.kind === "network")) return { kind: "problem", problem: problem("unavailable", NETWORK_MESSAGE) };
+    if (calls.some((call) => call.kind === "redirect")) return { kind: "problem", problem: problem("unexpected", REDIRECT_MESSAGE) };
+    const statuses = calls.filter((call): call is Extract<CallResult, { kind: "status" }> => call.kind === "status");
+    if (statuses.some((call) => call.status === 401)) return { kind: "problem", problem: problem("unauthorized", UNAUTHORIZED_MESSAGE) };
+    const forbidden = statuses.find((call) => call.status === 403);
+    if (forbidden) {
+      if (forbidden.code === "admin_required") return { kind: "problem", problem: problem("forbidden", ADMIN_MESSAGE) };
+      if (forbidden.code === "loopback_only") return { kind: "problem", problem: problem("forbidden", LOOPBACK_MESSAGE) };
+      return { kind: "problem", problem: problem("forbidden", FORBIDDEN_MESSAGE) };
+    }
+    const serverError = statuses.find((call) => call.status >= 500 && call.status < 600);
+    if (serverError) {
+      return { kind: "problem", problem: problem("unavailable", `Folio 任务接口暂时不可用（HTTP ${serverError.status}）。`) };
+    }
+    if (statuses.length > 0 || calls.some((call) => call.kind === "unexpected")) {
+      const status = statuses[0];
+      const suffix = status ? `（HTTP ${status.status}）` : "";
+      return {
+        kind: "problem",
+        problem: problem("unexpected", `Folio 返回了无法识别的任务数据${suffix}。已停止展示之前的任务列表。`),
+      };
+    }
+    if (tasksCall.kind !== "ok" || inboxCall.kind !== "ok") {
+      return { kind: "problem", problem: problem("unexpected", UNEXPECTED_MESSAGE) };
+    }
+    const parsed = parseTaskBoard(tasksCall.body, inboxCall.body);
+    if (!parsed.ok) return { kind: "problem", problem: problem("unexpected", UNEXPECTED_MESSAGE) };
+    return { kind: "ready", tasksBody: tasksCall.body, inboxBody: inboxCall.body, items: parsed.items };
+  } catch {
+    return { kind: "problem", problem: problem("unavailable", NETWORK_MESSAGE) };
+  } finally {
+    clearTimeout(timer);
+    input.signal?.removeEventListener("abort", onOuterAbort);
   }
-  if (tasksCall.kind !== "ok" || inboxCall.kind !== "ok") return problem("unexpected", UNEXPECTED_MESSAGE);
-  const parsed = parseTaskBoard(tasksCall.body, inboxCall.body);
-  if (!parsed.ok) return problem("unexpected", UNEXPECTED_MESSAGE);
-  return { state: "ready", items: parsed.items };
 }
 
 export async function fetchTaskBoard(input: {
   healthUrl: string;
   token: string;
+  scope?: FolioBoardScope;
   fetchImpl?: FetchLike;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<FolioBoard["tasks"]> {
-  const timeoutMs = input.timeoutMs ?? 8_000;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const fetchImpl = input.fetchImpl ?? fetch;
-  try {
-    const [tasksCall, inboxCall] = await Promise.all([
-      callJson(fetchImpl, `${input.healthUrl}/api/agent/v1/tasks`, input.token, controller.signal),
-      callJson(fetchImpl, `${input.healthUrl}/api/agent/v1/inbox`, input.token, controller.signal),
-    ]);
-    return combine(tasksCall, inboxCall);
-  } catch {
-    return problem("unavailable", NETWORK_MESSAGE);
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await fetchRawTaskBoard(input);
+  if (res.kind === "problem") return res.problem;
+  return { state: "ready", items: res.items };
 }

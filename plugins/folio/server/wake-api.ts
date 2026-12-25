@@ -1,5 +1,7 @@
+import type { FolioBoardScope } from "../shared/contract.js";
 import type { WakeTerminalKind } from "../shared/wake.js";
 import type { FetchLike } from "./probe.js";
+import { buildTasksListUrl } from "./tasks.js";
 
 export type WakeTaskListItem = {
   id: string;
@@ -378,12 +380,13 @@ async function fetchJsonGet(input: {
 export async function fetchWakeTaskList(input: {
   healthUrl: string;
   token: string;
+  scope?: FolioBoardScope;
   fetchImpl?: FetchLike;
   timeoutMs?: number;
   signal?: AbortSignal;
 }): Promise<WakeTaskListResult> {
   const res = await fetchJsonGet({
-    url: `${input.healthUrl}/api/agent/v1/tasks`,
+    url: buildTasksListUrl(input.healthUrl, input.scope ?? "active"),
     token: input.token,
     fetchImpl: input.fetchImpl ?? fetch,
     timeoutMs: input.timeoutMs ?? 8_000,

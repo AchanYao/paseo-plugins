@@ -19,7 +19,7 @@ export type ScreenToolbarProps = {
   canOpenSite: boolean;
   isFetching: boolean;
   showControls: boolean;
-  counts: { active: number; attention: number; all: number } | null;
+  counts: { active: number; attention: number; all: number | null } | null;
   view: TaskView;
   onChangeView: (view: TaskView) => void;
   query: string;
@@ -37,10 +37,11 @@ export type ScreenToolbarProps = {
   onOpenCompactMenu: () => void;
 };
 
-function viewCount(counts: { active: number; attention: number; all: number } | null, view: TaskView): string {
+function viewCount(counts: { active: number; attention: number; all: number | null } | null, view: TaskView): string {
   if (!counts) return "";
   if (view === "active") return ` ${counts.active}`;
   if (view === "attention") return ` ${counts.attention}`;
+  if (counts.all === null) return "";
   return ` ${counts.all}`;
 }
 

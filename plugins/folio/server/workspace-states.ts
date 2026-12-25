@@ -10,7 +10,9 @@ import {
 import { resolveFolioAccess } from "./access.js";
 import type { FetchLike } from "./probe.js";
 import { CONFIG_URL_UNREADABLE, loadHostFolioConfig, needsConfigForUrl } from "./site.js";
+import type { FolioSyncHub, FolioSyncResult } from "./sync-hub.js";
 import { fetchFolioTaskDetail } from "./task-agents.js";
+import { buildTasksListUrl } from "./tasks.js";
 
 const MAX_LOCAL_PAGES = 10;
 const LOCAL_PAGE_SIZE = 100;
@@ -20,6 +22,7 @@ const DEFAULT_DEBOUNCE_MS = 250;
 const DETAIL_CONCURRENCY = 3;
 const DETAIL_CACHE_MAX = 200;
 const NEGATIVE_CACHE_TTL_MS = 60_000;
+const TERMINAL_TASK_CACHE_TTL_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 8_000;
 
 export type WorkspaceAssociation = {
@@ -75,6 +78,11 @@ type StageCacheEntry = {
   name: string;
   kind: string;
   expiresAt: number; // 0 means valid indefinitely for this (siteOrigin, taskId, stageId)
+};
+
+type MissingTaskCacheEntry = {
+  task: TaskSummaryEntry | null;
+  expiresAt: number;
 };
 
 function jsonRecord(value: unknown): Record<string, unknown> | null {
@@ -451,6 +459,8 @@ export type WorkspaceStatesHub = {
     listener: (event: FolioWorkspaceStatesEvent) => void,
   ): () => void;
   capturePaseo(paseo: WorkspaceStatesPaseoLike | null | undefined): void;
+  hasKnownWorkspace(workspaceId: string): boolean;
+  triggerAssociationCheck(options?: { debounced?: boolean }): void;
   triggerRefresh(options?: { debounced?: boolean }): void;
   flush(): Promise<void>;
   stop(): void;
@@ -463,6 +473,7 @@ export type WorkspaceStatesHub = {
  */
 export function createWorkspaceStatesHub(options: {
   readSettings: () => Promise<WorkspaceStatesSettingsState>;
+  syncHub?: FolioSyncHub;
   env?: NodeJS.ProcessEnv;
   fetchImpl?: FetchLike;
   now?: () => Date;
@@ -476,6 +487,7 @@ export function createWorkspaceStatesHub(options: {
   const env = options.env ?? {};
   const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? (() => new Date());
+  const syncHub = options.syncHub;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const maxBackoffMs = options.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS;
   const debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
@@ -483,16 +495,23 @@ export function createWorkspaceStatesHub(options: {
 
   const listeners = new Set<(event: FolioWorkspaceStatesEvent) => void>();
   const stageCache = new Map<string, StageCacheEntry>();
+  const missingTaskCache = new Map<string, MissingTaskCacheEntry>();
+  const knownWorkspaceIds = new Set<string>();
   let currentSiteOrigin = "";
+  let currentSiteKey = "";
   let currentPaseo: WorkspaceStatesPaseoLike | null | undefined = null;
   let lastSnapshot: FolioWorkspaceStatesEvent | null = null;
   let lastSignature = "";
   let lastAssociationCount = 0;
+  let lastAssociationSignature = "";
+  let latestSharedSnapshot: FolioSyncResult | null = null;
+  let unsubscribeSyncHub: (() => void) | null = null;
   let consecutiveFailures = 0;
 
   let stopped = false;
   let running = false;
   let dirty = false;
+  let associationCheckOnly = false;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let activeRun: Promise<void> | null = null;
@@ -512,6 +531,29 @@ export function createWorkspaceStatesHub(options: {
     }
   }
 
+  function detachSyncHub() {
+    if (unsubscribeSyncHub) {
+      unsubscribeSyncHub();
+      unsubscribeSyncHub = null;
+    }
+    latestSharedSnapshot = null;
+  }
+
+  function associationSignatureOf(associations: Map<string, WorkspaceAssociation>): string {
+    return Array.from(associations.values())
+      .sort((a, b) => a.workspaceId.localeCompare(b.workspaceId))
+      .map((a) => `${a.workspaceId}\0${a.taskId}\0${a.stageId}\0${a.runId}\0${a.sourceArchived ? "1" : "0"}`)
+      .join("\n");
+  }
+
+  function updateKnownWorkspaces(associations: Map<string, WorkspaceAssociation>) {
+    knownWorkspaceIds.clear();
+    for (const workspaceId of associations.keys()) {
+      knownWorkspaceIds.add(workspaceId);
+    }
+    lastAssociationCount = associations.size;
+  }
+
   function touchStageCache(key: string, value: StageCacheEntry) {
     if (stageCache.has(key)) stageCache.delete(key);
     stageCache.set(key, value);
@@ -519,6 +561,26 @@ export function createWorkspaceStatesHub(options: {
       const oldest = stageCache.keys().next().value;
       if (oldest !== undefined) stageCache.delete(oldest);
     }
+  }
+
+  function touchMissingTaskCache(key: string, value: MissingTaskCacheEntry) {
+    if (missingTaskCache.has(key)) missingTaskCache.delete(key);
+    missingTaskCache.set(key, value);
+    if (missingTaskCache.size > DETAIL_CACHE_MAX) {
+      const oldest = missingTaskCache.keys().next().value;
+      if (oldest !== undefined) missingTaskCache.delete(oldest);
+    }
+  }
+
+  function getCachedMissingTask(origin: string, taskId: string, nowMs: number): MissingTaskCacheEntry | null {
+    const key = `${origin}\0${taskId}`;
+    const cached = missingTaskCache.get(key);
+    if (!cached) return null;
+    if (cached.expiresAt !== 0 && nowMs >= cached.expiresAt) {
+      missingTaskCache.delete(key);
+      return null;
+    }
+    return cached;
   }
 
   function getCachedStage(origin: string, taskId: string, stageId: string, nowMs: number): StageCacheEntry | null {
@@ -549,6 +611,8 @@ export function createWorkspaceStatesHub(options: {
 
   function scheduleNextPoll() {
     clearPollTimer();
+    // When backed by shared syncHub, SSE and syncHub's adaptive fallback poll drive refreshes.
+    if (syncHub) return;
     if (stopped || listeners.size === 0 || lastAssociationCount === 0) return;
     const delay =
       consecutiveFailures > 0
@@ -613,7 +677,78 @@ export function createWorkspaceStatesHub(options: {
     await Promise.all(workers);
   }
 
-  async function executeSingleRefresh(): Promise<void> {
+  async function resolveMissingTasks(input: {
+    siteOrigin: string;
+    healthUrl: string;
+    token: string;
+    taskIds: string[];
+    nowMs: number;
+    signal: AbortSignal;
+  }): Promise<void> {
+    if (input.taskIds.length === 0 || input.signal.aborted || stopped) return;
+    let index = 0;
+    const workers = Array.from({ length: Math.min(DETAIL_CONCURRENCY, input.taskIds.length) }, async () => {
+      while (index < input.taskIds.length && !input.signal.aborted && !stopped) {
+        const taskId = input.taskIds[index]!;
+        index += 1;
+        const key = `${input.siteOrigin}\0${taskId}`;
+        const detail = await fetchFolioTaskDetail({
+          healthUrl: input.healthUrl,
+          token: input.token,
+          taskId,
+          fetchImpl,
+          timeoutMs,
+          signal: input.signal,
+        });
+        if (input.signal.aborted || stopped || (!detail.ok && detail.aborted)) {
+          return;
+        }
+        if (detail.ok) {
+          const taskMeta = detail.detail.task;
+          const stageId = taskMeta?.currentStageId ?? "";
+          const stage = stageId ? detail.detail.stages.find((entry) => entry.id === stageId) : undefined;
+          const entry: TaskSummaryEntry = {
+            id: detail.detail.taskId || taskId,
+            title: detail.detail.taskTitle,
+            status: taskMeta?.status ?? "",
+            workflowState: taskMeta?.workflowState ?? "",
+            currentStageId: stageId,
+            currentStageName: stage?.name ?? "",
+            currentStageKind: stage?.kind ?? "",
+            attention: null,
+          };
+          const terminal = isTerminalTask(entry.status, entry.workflowState);
+          touchMissingTaskCache(key, {
+            task: entry,
+            expiresAt: input.nowMs + (terminal ? TERMINAL_TASK_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS),
+          });
+        } else {
+          const notFound = detail.message.includes("未找到");
+          touchMissingTaskCache(key, {
+            task: null,
+            expiresAt: input.nowMs + (notFound ? TERMINAL_TASK_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS),
+          });
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  function ensureSyncHubSubscription() {
+    if (!syncHub || unsubscribeSyncHub || stopped || listeners.size === 0) return;
+    unsubscribeSyncHub = syncHub.subscribeSnapshot((snapshot, meta) => {
+      if (stopped || listeners.size === 0) return;
+      latestSharedSnapshot = snapshot;
+      if (meta.changedTaskIds.length > 0 && currentSiteOrigin) {
+        for (const taskId of meta.changedTaskIds) {
+          missingTaskCache.delete(`${currentSiteOrigin}\0${taskId}`);
+        }
+      }
+      void runRefresh();
+    });
+  }
+
+  async function executeSingleRefresh(checkOnly: boolean): Promise<void> {
     if (stopped || listeners.size === 0) return;
     clearPollTimer();
 
@@ -672,10 +807,14 @@ export function createWorkspaceStatesHub(options: {
       const associations = await resolveWorkspaceAssociations(currentPaseo);
       if (controller.signal.aborted || stopped || listeners.size === 0) return;
       knownAssociations = associations;
-      lastAssociationCount = associations.size;
+      const nextAssocSignature = associationSignatureOf(associations);
+      const assocChanged = nextAssocSignature !== lastAssociationSignature;
+      lastAssociationSignature = nextAssocSignature;
+      updateKnownWorkspaces(associations);
 
       // Zero Folio HTTP requests when no active workspace is linked to a Folio task.
       if (associations.size === 0) {
+        detachSyncHub();
         consecutiveFailures = 0;
         emit({
           siteUrl: effectiveSiteUrl,
@@ -688,8 +827,15 @@ export function createWorkspaceStatesHub(options: {
         return;
       }
 
+      // Hook-triggered association checks return immediately with zero HTTP calls when nothing changed
+      // (including degraded state, where syncHub's adaptive backoff owns recovery).
+      if (checkOnly && !assocChanged && lastSnapshot !== null) {
+        return;
+      }
+
       // Invalid/unconfigured site URL: skip network requests and surface siteError cleanly.
       if (effectiveSiteError || settings.status !== "ready") {
+        detachSyncHub();
         consecutiveFailures += 1;
         const message =
           effectiveSiteError || (settings.status === "invalid" ? settings.error : "Folio 地址未配置。");
@@ -704,83 +850,145 @@ export function createWorkspaceStatesHub(options: {
         return;
       }
 
-      const access = await resolveFolioAccess({
-        savedUrl: settings.values.url,
-        savedHealthUrl: settings.values.healthUrl,
-        savedToken: settings.values.token,
-        env,
-        fetchImpl,
-        now,
-        timeoutMs,
-        readFile: options.readFile,
-        home: options.home,
-      });
-      if (controller.signal.aborted || stopped || listeners.size === 0) return;
+      let resolvedSiteUrl = "";
+      let resolvedHealthUrl = "";
+      let resolvedSiteKey = "";
+      let resolvedToken = "";
+      let tasksBody: unknown;
+      let inboxBody: unknown;
 
-      if (!access.ok) {
-        consecutiveFailures += 1;
-        const resolvedUrl = access.site.url || effectiveSiteUrl;
-        const resolvedError = access.site.state === "error" ? access.site.message : "";
-        emit({
-          siteUrl: resolvedUrl,
-          siteError: resolvedError,
-          folioState: "degraded",
-          folioMessage: access.problem.message,
-          items: buildDegradedItems(associations, access.problem.message, resolvedUrl, resolvedError),
-          updatedAt: checkedAt,
+      if (syncHub) {
+        ensureSyncHubSubscription();
+        const shared = latestSharedSnapshot ?? (await syncHub.getActiveSnapshot());
+        if (controller.signal.aborted || stopped || listeners.size === 0) return;
+        if (shared.kind === "problem") {
+          if (shared.siteKey !== currentSiteKey) {
+            currentSiteKey = shared.siteKey;
+            stageCache.clear();
+            missingTaskCache.clear();
+          }
+          consecutiveFailures += 1;
+          const fallbackUrl = shared.site.url || effectiveSiteUrl;
+          const fallbackError = shared.site.state === "error" ? shared.site.message : "";
+          emit({
+            siteUrl: fallbackUrl,
+            siteError: fallbackError,
+            folioState: "degraded",
+            folioMessage: shared.problem.message,
+            items: buildDegradedItems(associations, shared.problem.message, fallbackUrl, fallbackError),
+            updatedAt: checkedAt,
+          });
+          return;
+        }
+        resolvedSiteUrl = shared.site.url;
+        resolvedHealthUrl = shared.healthUrl;
+        resolvedSiteKey = shared.siteKey;
+        tasksBody = shared.tasksBody;
+        inboxBody = shared.inboxBody;
+      } else {
+        const access = await resolveFolioAccess({
+          savedUrl: settings.values.url,
+          savedHealthUrl: settings.values.healthUrl,
+          savedToken: settings.values.token,
+          env,
+          fetchImpl,
+          now,
+          timeoutMs,
+          readFile: options.readFile,
+          home: options.home,
         });
-        return;
+        if (controller.signal.aborted || stopped || listeners.size === 0) return;
+
+        if (!access.ok) {
+          consecutiveFailures += 1;
+          const resolvedUrl = access.site.url || effectiveSiteUrl;
+          const resolvedError = access.site.state === "error" ? access.site.message : "";
+          emit({
+            siteUrl: resolvedUrl,
+            siteError: resolvedError,
+            folioState: "degraded",
+            folioMessage: access.problem.message,
+            items: buildDegradedItems(associations, access.problem.message, resolvedUrl, resolvedError),
+            updatedAt: checkedAt,
+          });
+          return;
+        }
+
+        resolvedSiteUrl = access.site.url;
+        resolvedHealthUrl = access.site.healthUrl;
+        resolvedToken = access.token;
+        resolvedSiteKey = `${resolvedSiteUrl}\0${resolvedHealthUrl}`;
+
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let tasksRes: Awaited<ReturnType<typeof fetchJsonSafe>>;
+        let inboxRes: Awaited<ReturnType<typeof fetchJsonSafe>>;
+        try {
+          [tasksRes, inboxRes] = await Promise.all([
+            fetchJsonSafe(fetchImpl, buildTasksListUrl(resolvedHealthUrl, "active"), resolvedToken, controller.signal),
+            fetchJsonSafe(fetchImpl, `${resolvedHealthUrl}/api/agent/v1/inbox`, resolvedToken, controller.signal),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+        if (controller.signal.aborted || stopped || listeners.size === 0) return;
+
+        if (!tasksRes.ok || !inboxRes.ok) {
+          consecutiveFailures += 1;
+          const message = !tasksRes.ok ? tasksRes.message : !inboxRes.ok ? inboxRes.message : "读取 Folio 任务失败。";
+          emit({
+            siteUrl: resolvedSiteUrl,
+            siteError: "",
+            folioState: "degraded",
+            folioMessage: message,
+            items: buildDegradedItems(associations, message, resolvedSiteUrl, ""),
+            updatedAt: checkedAt,
+          });
+          return;
+        }
+        tasksBody = tasksRes.body;
+        inboxBody = inboxRes.body;
       }
 
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      let tasksRes: Awaited<ReturnType<typeof fetchJsonSafe>>;
-      let inboxRes: Awaited<ReturnType<typeof fetchJsonSafe>>;
-      try {
-        [tasksRes, inboxRes] = await Promise.all([
-          fetchJsonSafe(fetchImpl, `${access.site.healthUrl}/api/agent/v1/tasks`, access.token, controller.signal),
-          fetchJsonSafe(fetchImpl, `${access.site.healthUrl}/api/agent/v1/inbox`, access.token, controller.signal),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-      if (controller.signal.aborted || stopped || listeners.size === 0) return;
-
-      if (!tasksRes.ok || !inboxRes.ok) {
-        consecutiveFailures += 1;
-        const message = !tasksRes.ok ? tasksRes.message : !inboxRes.ok ? inboxRes.message : "读取 Folio 任务失败。";
-        emit({
-          siteUrl: access.site.url,
-          siteError: "",
-          folioState: "degraded",
-          folioMessage: message,
-          items: buildDegradedItems(associations, message, access.site.url, ""),
-          updatedAt: checkedAt,
-        });
-        return;
-      }
-
-      const parsed = parseTaskSummaryMap(tasksRes.body, inboxRes.body);
+      const parsed = parseTaskSummaryMap(tasksBody, inboxBody);
       if (!parsed.ok) {
         consecutiveFailures += 1;
         const message = "Folio 返回了无法识别的任务数据。";
         emit({
-          siteUrl: access.site.url,
+          siteUrl: resolvedSiteUrl,
           siteError: "",
           folioState: "degraded",
           folioMessage: message,
-          items: buildDegradedItems(associations, message, access.site.url, ""),
+          items: buildDegradedItems(associations, message, resolvedSiteUrl, ""),
           updatedAt: checkedAt,
         });
         return;
       }
 
       consecutiveFailures = 0;
-      const origin = siteOriginOf(access.site.healthUrl);
-      if (origin !== currentSiteOrigin) {
+      const origin = siteOriginOf(resolvedHealthUrl);
+      if (origin !== currentSiteOrigin || resolvedSiteKey !== currentSiteKey) {
         currentSiteOrigin = origin;
+        currentSiteKey = resolvedSiteKey;
         stageCache.clear();
+        missingTaskCache.clear();
       }
       const nowMs = timestamp.getTime();
+
+      // Clear stale terminal cache for any task that reappeared in the active list.
+      for (const taskId of parsed.tasks.keys()) {
+        missingTaskCache.delete(`${origin}\0${taskId}`);
+      }
+
+      const missingTaskIds: string[] = [];
+      const missingTaskDedup = new Set<string>();
+      for (const assoc of associations.values()) {
+        if (parsed.tasks.has(assoc.taskId)) continue;
+        if (getCachedMissingTask(origin, assoc.taskId, nowMs)) continue;
+        if (!missingTaskDedup.has(assoc.taskId)) {
+          missingTaskDedup.add(assoc.taskId);
+          missingTaskIds.push(assoc.taskId);
+        }
+      }
 
       const missingStageLookups: Array<{ taskId: string; stageId: string }> = [];
       const lookupKeys = new Set<string>();
@@ -799,21 +1007,48 @@ export function createWorkspaceStatesHub(options: {
         }
       }
 
-      await resolveMissingStageNames({
-        siteOrigin: origin,
-        healthUrl: access.site.healthUrl,
-        token: access.token,
-        tasksToLookup: missingStageLookups,
-        nowMs,
-        signal: controller.signal,
-      });
-      if (controller.signal.aborted || stopped || listeners.size === 0) return;
+      if ((missingTaskIds.length > 0 || missingStageLookups.length > 0) && !resolvedToken && syncHub) {
+        const detailAccess = await syncHub.getAccessForCurrentSite();
+        if (controller.signal.aborted || stopped || listeners.size === 0) return;
+        // Guard against site-switch race: never query site A's taskIds against site B or poison site A's cache.
+        if (detailAccess.ok && detailAccess.siteKey === resolvedSiteKey) {
+          resolvedToken = detailAccess.token;
+          resolvedHealthUrl = detailAccess.healthUrl;
+        }
+      }
+
+      if (resolvedToken && missingTaskIds.length > 0) {
+        await resolveMissingTasks({
+          siteOrigin: origin,
+          healthUrl: resolvedHealthUrl,
+          token: resolvedToken,
+          taskIds: missingTaskIds,
+          nowMs,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || stopped || listeners.size === 0) return;
+      }
+
+      if (resolvedToken && missingStageLookups.length > 0) {
+        await resolveMissingStageNames({
+          siteOrigin: origin,
+          healthUrl: resolvedHealthUrl,
+          token: resolvedToken,
+          tasksToLookup: missingStageLookups,
+          nowMs,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || stopped || listeners.size === 0) return;
+      }
 
       const items = Array.from(associations.values())
         .sort((a, b) => a.workspaceId.localeCompare(b.workspaceId))
         .map((assoc): FolioWorkspaceStateEntry => {
-          const task = parsed.tasks.get(assoc.taskId);
-          const taskUrl = entryTaskUrl(access.site.url, assoc.taskId);
+          const cachedMissing = !parsed.tasks.has(assoc.taskId)
+            ? getCachedMissingTask(origin, assoc.taskId, nowMs)
+            : null;
+          const task = parsed.tasks.get(assoc.taskId) ?? cachedMissing?.task ?? undefined;
+          const taskUrl = entryTaskUrl(resolvedSiteUrl, assoc.taskId);
           if (!task || isTerminalTask(task.status, task.workflowState)) {
             return {
               workspaceId: assoc.workspaceId,
@@ -828,7 +1063,7 @@ export function createWorkspaceStatesHub(options: {
               showBadge: false,
               folioState: "ready",
               folioMessage: "",
-              siteUrl: access.site.url,
+              siteUrl: resolvedSiteUrl,
               siteError: "",
               taskUrl,
               sourceArchived: assoc.sourceArchived,
@@ -859,7 +1094,7 @@ export function createWorkspaceStatesHub(options: {
             showBadge: true,
             folioState: "ready",
             folioMessage: "",
-            siteUrl: access.site.url,
+            siteUrl: resolvedSiteUrl,
             siteError: "",
             taskUrl,
             sourceArchived: assoc.sourceArchived,
@@ -868,7 +1103,7 @@ export function createWorkspaceStatesHub(options: {
         });
 
       emit({
-        siteUrl: access.site.url,
+        siteUrl: resolvedSiteUrl,
         siteError: "",
         folioState: "ready",
         folioMessage: "",
@@ -897,18 +1132,22 @@ export function createWorkspaceStatesHub(options: {
     }
   }
 
-  function runRefresh(): Promise<void> {
+  function runRefresh(checkOnly = false): Promise<void> {
     if (stopped || listeners.size === 0) return Promise.resolve();
     if (running) {
       dirty = true;
+      if (!checkOnly) associationCheckOnly = false;
       return activeRun ?? Promise.resolve();
     }
     running = true;
+    associationCheckOnly = checkOnly;
     const loop = (async () => {
       try {
         do {
+          const nextCheckOnly = associationCheckOnly;
           dirty = false;
-          await executeSingleRefresh();
+          associationCheckOnly = true;
+          await executeSingleRefresh(nextCheckOnly);
         } while (dirty && !stopped && listeners.size > 0);
       } finally {
         running = false;
@@ -919,23 +1158,50 @@ export function createWorkspaceStatesHub(options: {
     return loop;
   }
 
+  let pendingCheckOnly = true;
+
   function triggerRefresh(opts?: { debounced?: boolean }) {
     if (stopped || listeners.size === 0) return;
     if (opts?.debounced) {
+      pendingCheckOnly = false;
       if (debounceTimer !== null) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
+        const checkOnly = pendingCheckOnly;
+        pendingCheckOnly = true;
         debounceTimer = null;
-        void runRefresh();
+        void runRefresh(checkOnly);
       }, debounceMs);
       return;
     }
+    pendingCheckOnly = true;
     clearDebounceTimer();
-    void runRefresh();
+    void runRefresh(false);
+  }
+
+  function triggerAssociationCheck(opts?: { debounced?: boolean }) {
+    if (stopped || listeners.size === 0) return;
+    if (opts?.debounced) {
+      if (debounceTimer === null) pendingCheckOnly = true;
+      if (debounceTimer !== null) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        const checkOnly = pendingCheckOnly;
+        pendingCheckOnly = true;
+        debounceTimer = null;
+        void runRefresh(checkOnly);
+      }, debounceMs);
+      return;
+    }
+    pendingCheckOnly = true;
+    clearDebounceTimer();
+    void runRefresh(true);
   }
 
   return {
     capturePaseo(paseo) {
       if (paseo) currentPaseo = paseo;
+    },
+    hasKnownWorkspace(workspaceId) {
+      return knownWorkspaceIds.has(workspaceId.trim());
     },
     subscribe(paseo, listener) {
       if (stopped) return () => {};
@@ -943,7 +1209,7 @@ export function createWorkspaceStatesHub(options: {
       const wasEmpty = listeners.size === 0;
       listeners.add(listener);
       if (wasEmpty) {
-        void runRefresh();
+        void runRefresh(false);
       } else if (lastSnapshot) {
         try {
           listener(lastSnapshot);
@@ -956,6 +1222,7 @@ export function createWorkspaceStatesHub(options: {
         if (listeners.size === 0) {
           clearPollTimer();
           clearDebounceTimer();
+          detachSyncHub();
           activeController?.abort();
           activeController = null;
           dirty = false;
@@ -965,11 +1232,14 @@ export function createWorkspaceStatesHub(options: {
         }
       };
     },
+    triggerAssociationCheck,
     triggerRefresh,
     async flush() {
       if (debounceTimer !== null) {
+        const checkOnly = pendingCheckOnly;
+        pendingCheckOnly = true;
         clearDebounceTimer();
-        await runRefresh();
+        await runRefresh(checkOnly);
         return;
       }
       if (activeRun) await activeRun;
@@ -978,13 +1248,17 @@ export function createWorkspaceStatesHub(options: {
       stopped = true;
       clearPollTimer();
       clearDebounceTimer();
+      detachSyncHub();
       activeController?.abort();
       activeController = null;
       listeners.clear();
       dirty = false;
       lastSnapshot = null;
       lastSignature = "";
+      lastAssociationSignature = "";
+      knownWorkspaceIds.clear();
       stageCache.clear();
+      missingTaskCache.clear();
     },
   };
 }

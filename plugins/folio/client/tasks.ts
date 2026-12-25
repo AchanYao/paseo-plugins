@@ -1,4 +1,4 @@
-import type { FolioBoard, FolioBoardTask } from "../shared/contract.js";
+import type { FolioBoard, FolioBoardScope, FolioBoardTask } from "../shared/contract.js";
 import type { StatusColor } from "./presentation.js";
 
 export type TaskView = "active" | "attention" | "all";
@@ -139,11 +139,16 @@ export function formatUpdatedAt(iso: string, timeZone?: string): string {
   return new Intl.DateTimeFormat("sv-SE", options).format(date);
 }
 
-export function boardView(input: { data: FolioBoard | undefined; failed: boolean; view: TaskView }): {
+export function boardView(input: {
+  data: FolioBoard | undefined;
+  failed: boolean;
+  view: TaskView;
+  scope?: FolioBoardScope;
+}): {
   site: FolioBoard["site"] | null;
   showTasks: boolean;
   tasks: FolioBoardTask[];
-  counts: { active: number; attention: number; all: number } | null;
+  counts: { active: number; attention: number; all: number | null } | null;
   tasksMessage: string | null;
   tasksTone: StatusColor | null;
 } {
@@ -163,11 +168,17 @@ export function boardView(input: { data: FolioBoard | undefined; failed: boolean
       tasksTone: tone,
     };
   }
+  const rawCounts = taskCounts(input.data.tasks.items);
+  const scope = input.scope ?? "all";
   return {
     site: input.data.site,
     showTasks: true,
     tasks: tasksForView(input.data.tasks.items, input.view),
-    counts: taskCounts(input.data.tasks.items),
+    counts: {
+      active: rawCounts.active,
+      attention: rawCounts.attention,
+      all: scope === "all" ? rawCounts.all : null,
+    },
     tasksMessage: null,
     tasksTone: null,
   };
