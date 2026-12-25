@@ -22,6 +22,33 @@ import {
 } from "./attach-session.js";
 import type { FetchLike } from "./probe.js";
 
+export const FOLIO_SOURCE_SERVER_HEADER = "x-folio-source-server-id";
+export const FOLIO_SOURCE_AGENT_HEADER = "x-folio-source-agent-id";
+const MAX_SOURCE_HEADER_LENGTH = 200;
+
+function normalizeSourceHeader(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_SOURCE_HEADER_LENGTH) return undefined;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f) return undefined;
+  }
+  return trimmed;
+}
+
+/** Builds sanitized soft-affinity source headers for task creation (fail-open). */
+export function buildDispatchSourceHeaders(
+  input: Pick<FolioCreateTaskInput, "hostId" | "agentId">,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const serverId = normalizeSourceHeader(input.hostId);
+  const agentId = normalizeSourceHeader(input.agentId);
+  if (serverId) headers[FOLIO_SOURCE_SERVER_HEADER] = serverId;
+  if (agentId) headers[FOLIO_SOURCE_AGENT_HEADER] = agentId;
+  return headers;
+}
+
 const TIMEOUT_META = "读取 Folio 项目超时。";
 const TIMEOUT_CREATE = "请求 Folio 超时。若是在创建任务，请先到 Folio 确认任务是否已建立，再决定是否重试。";
 const NETWORK_META = "连不上 Folio 的项目接口。";
@@ -123,6 +150,7 @@ async function callJson(input: {
   method: "GET" | "POST";
   token: string;
   body?: unknown;
+  extraHeaders?: Readonly<Record<string, string>>;
   okStatuses: readonly number[];
   signal: AbortSignal;
   timedOut: () => boolean;
@@ -130,7 +158,16 @@ async function callJson(input: {
 }): Promise<CallResult> {
   let response: Response;
   try {
-    const headers: Record<string, string> = { accept: "application/json", authorization: `Bearer ${input.token}` };
+    const headers: Record<string, string> = {};
+    if (input.extraHeaders) {
+      for (const [key, value] of Object.entries(input.extraHeaders)) {
+        const lower = key.toLowerCase();
+        if (lower === "accept" || lower === "authorization" || lower === "content-type") continue;
+        headers[lower] = value;
+      }
+    }
+    headers.accept = "application/json";
+    headers.authorization = `Bearer ${input.token}`;
     if (input.body !== undefined) headers["content-type"] = "application/json";
     response = await input.fetchImpl(input.url, {
       method: input.method,
@@ -509,6 +546,7 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
   if (input.input.templateId !== undefined) body.templateId = input.input.templateId.trim();
   if (attachBuilt) body.attachSession = attachBuilt.payload;
 
+  const extraHeaders = buildDispatchSourceHeaders(input.input);
   const timing = requestSignal({ timeoutMs, external: input.signal });
   try {
     const call = await callJson({
@@ -517,6 +555,7 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
       method: "POST",
       token: access.token,
       body,
+      extraHeaders,
       okStatuses: [201],
       signal: timing.signal,
       timedOut: timing.timedOut,
