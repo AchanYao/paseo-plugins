@@ -7,6 +7,7 @@ import { Pressable, Text, View } from "react-native";
 import { FOLIO_TASK_ID_LABEL } from "../shared/task-agents.js";
 import { folioTaskWorkbenchRpc } from "../shared/task-detail.js";
 import { enterModalHtmlFrame } from "./html-sandbox.js";
+import { closeTopActiveLightbox } from "./lightbox-logic.js";
 import { FolioOrdinaryTaskActionCard } from "./ordinary-task-panel.js";
 import {
   FolioDecisionReceiptBanner,
@@ -194,7 +195,14 @@ export function FolioChatFooterItem({
             : `任务直办 · ${detail?.task?.title || normalizedTaskId}`
         }
         open={modalVisible}
-        onOpenChange={setModalOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            // If a native RN image lightbox is open above this Modal, Escape hits AdaptiveModalSheet's
+            // capture-phase listener first; close only the lightbox and keep the review modal open.
+            if (closeTopActiveLightbox()) return;
+          }
+          setModalOpen(nextOpen);
+        }}
       >
         <Modal.Content style={{ padding: layout.compact ? 12 : 16 }}>
           {activeBrief ? (

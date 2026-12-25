@@ -26,6 +26,7 @@ vi.mock("react", async () => {
   return {
     ...actual,
     useState: (init: unknown) => [typeof init === "function" ? (init as () => unknown)() : init, () => {}],
+    useRef: (init: unknown) => ({ current: init }),
     useMemo: (fn: () => unknown) => fn(),
     useCallback: (fn: unknown) => fn,
     useEffect: () => {},
@@ -34,6 +35,9 @@ vi.mock("react", async () => {
 
 vi.mock("react-native", () => ({
   Platform: { OS: "ios" },
+  useWindowDimensions: () => ({ width: 1440, height: 900, scale: 2, fontScale: 1 }),
+  Modal: (props: Record<string, unknown>) =>
+    props.visible ? React.createElement("Modal", props, props.children as React.ReactNode) : null,
   View: (props: Record<string, unknown>) => React.createElement("View", props, props.children as React.ReactNode),
   Text: (props: Record<string, unknown>) => React.createElement("Text", props, props.children as React.ReactNode),
   Pressable: (props: Record<string, unknown>) => React.createElement("Pressable", props, props.children as React.ReactNode),

@@ -5,7 +5,7 @@ import {
   useAgent,
   useRpc,
 } from "@getpaseo/plugin/client";
-import { Icon, Markdown, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
@@ -44,7 +44,7 @@ import {
   briefStatusBadgeMeta,
   supportsReviewBriefs,
 } from "./review-brief-logic.js";
-import { subscribeLightboxKeys } from "./web.js";
+import { FolioImageLightboxModal } from "./visual-preview.js";
 
 function toneColor(theme: PluginTheme, tone: CardTone): string {
   if (tone === "success") return theme.colors.statusSuccess;
@@ -310,153 +310,6 @@ function ImageAttachmentTile({
   );
 }
 
-function LightboxImageStage({
-  taskId,
-  meta,
-  theme,
-  compact,
-  onOpenFolio,
-}: {
-  taskId: string;
-  meta: FolioTimelineAttachmentMeta;
-  theme: PluginTheme;
-  compact: boolean;
-  onOpenFolio: () => void;
-}) {
-  const fetchBytes = useRpc(folioAttachmentBytesRpc);
-  const smFont = theme.fontSize?.sm ?? 12;
-
-  const query = useQuery({
-    queryKey: ["folio-timeline-attachment", taskId, meta.id],
-    queryFn: async () => {
-      const bytes = await fetchBytes({ taskId, attachmentId: meta.id });
-      const uri = buildImageDataUri(bytes);
-      if (!uri) {
-        throw new Error("[NOT_RASTER] 非位图格式，不支持原地渲染");
-      }
-      return uri;
-    },
-    staleTime: 5 * 60_000,
-    gcTime: 10 * 60_000,
-    retry: false,
-  });
-
-  if (query.isPending) {
-    return (
-      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 8 }}>
-        <ActivityIndicator size="large" color={theme.colors.accent} />
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont }}>加载原图…</Text>
-      </View>
-    );
-  }
-
-  if (query.isError) {
-    const info = classifyAttachmentError(query.error);
-    return (
-      <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: 10, padding: 20 }}>
-        <Icon name="ImageOff" size={28} color={theme.colors.foregroundMuted} />
-        <Text style={{ color: theme.colors.foreground, fontSize: smFont + 1, fontWeight: "600" }}>
-          {info.message}
-        </Text>
-        <View style={{ flexDirection: "row", gap: 10 }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => void query.refetch()}
-            style={{
-              minHeight: compact ? 44 : 34,
-              paddingHorizontal: 14,
-              justifyContent: "center",
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface2,
-            }}
-          >
-            <Text style={{ color: theme.colors.foreground, fontSize: smFont }}>重试</Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            onPress={onOpenFolio}
-            style={{
-              minHeight: compact ? 44 : 34,
-              paddingHorizontal: 14,
-              justifyContent: "center",
-              borderRadius: 8,
-              backgroundColor: theme.colors.accent,
-            }}
-          >
-            <Text style={{ color: theme.colors.accentForeground, fontSize: smFont, fontWeight: "600" }}>
-              打开 Folio ↗
-            </Text>
-          </Pressable>
-        </View>
-      </View>
-    );
-  }
-
-  return (
-    <Image
-      source={{ uri: query.data }}
-      resizeMode="contain"
-      style={{ width: "100%", height: "100%" }}
-    />
-  );
-}
-
-function LightboxThumbnail({
-  taskId,
-  meta,
-  active,
-  theme,
-  onPress,
-}: {
-  taskId: string;
-  meta: FolioTimelineAttachmentMeta;
-  active: boolean;
-  theme: PluginTheme;
-  onPress: () => void;
-}) {
-  const fetchBytes = useRpc(folioAttachmentBytesRpc);
-  const query = useQuery({
-    queryKey: ["folio-timeline-attachment", taskId, meta.id],
-    queryFn: async () => {
-      const bytes = await fetchBytes({ taskId, attachmentId: meta.id });
-      const uri = buildImageDataUri(bytes);
-      if (!uri) throw new Error("[NOT_RASTER] 非位图格式");
-      return uri;
-    },
-    staleTime: 5 * 60_000,
-    gcTime: 10 * 60_000,
-    retry: false,
-  });
-
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={`切换到 ${meta.filename || meta.id}`}
-      onPress={onPress}
-      style={{
-        width: 56,
-        height: 36,
-        borderRadius: 5,
-        overflow: "hidden",
-        borderWidth: active ? 2 : 1,
-        borderColor: active ? theme.colors.accent : theme.colors.border,
-        backgroundColor: theme.colors.surface0,
-        opacity: active ? 1 : 0.65,
-        alignItems: "center",
-        justifyContent: "center",
-      }}
-    >
-      {query.data ? (
-        <Image source={{ uri: query.data }} resizeMode="cover" style={{ width: "100%", height: "100%" }} />
-      ) : (
-        <Icon name="Image" size={14} color={theme.colors.foregroundMuted} />
-      )}
-    </Pressable>
-  );
-}
-
 function FileChipRow({
   meta,
   reason,
@@ -596,34 +449,7 @@ function AttachmentGallery({
     }
   }, [lightboxIndex, rasterItems.length]);
 
-  const activeLightbox = lightboxIndex !== null ? rasterItems[lightboxIndex] ?? null : null;
-
-  const goPrev = useCallback(() => {
-    setLightboxIndex((prev) => {
-      if (prev === null || rasterItems.length <= 1) return prev;
-      return (prev - 1 + rasterItems.length) % rasterItems.length;
-    });
-  }, [rasterItems.length]);
-
-  const goNext = useCallback(() => {
-    setLightboxIndex((prev) => {
-      if (prev === null || rasterItems.length <= 1) return prev;
-      return (prev + 1) % rasterItems.length;
-    });
-  }, [rasterItems.length]);
-
-  useEffect(() => {
-    if (lightboxIndex === null) return;
-    return subscribeLightboxKeys({
-      onPrev: goPrev,
-      onNext: goNext,
-      onClose: () => setLightboxIndex(null),
-    });
-  }, [goNext, goPrev, lightboxIndex]);
-
   if (allMetas.length === 0) return null;
-
-  const smFont = theme.fontSize?.sm ?? 12;
 
   return (
     <View style={{ gap: 8 }}>
@@ -676,167 +502,18 @@ function AttachmentGallery({
         </View>
       ) : null}
 
-      {activeLightbox && lightboxIndex !== null ? (
-        <Modal
-          title={`${activeLightbox.filename || activeLightbox.id} · ${lightboxIndex + 1} / ${rasterItems.length}`}
-          open={true}
-          onOpenChange={(open) => {
-            if (!open) setLightboxIndex(null);
-          }}
-        >
-          <Modal.Content scrollable={false} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-            <View style={{ flex: 1, minHeight: 280, justifyContent: "space-between", padding: compact ? 10 : 16, gap: 12 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont }} numberOfLines={1}>
-                  {[
-                    activeLightbox.mimeType ? activeLightbox.mimeType.replace("image/", "").toUpperCase() : "",
-                    formatBytes(activeLightbox.sizeBytes),
-                  ]
-                    .filter(Boolean)
-                    .join(" · ") || activeLightbox.id}
-                </Text>
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={onOpenFolio}
-                  style={{
-                    minHeight: compact ? 44 : 28,
-                    paddingHorizontal: 10,
-                    justifyContent: "center",
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                  }}
-                >
-                  <Text style={{ color: theme.colors.accent, fontSize: smFont }}>打开 Folio ↗</Text>
-                </Pressable>
-              </View>
-
-              <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 8, minHeight: 220 }}>
-                {!compact && rasterItems.length > 1 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="上一张图片"
-                    onPress={goPrev}
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 18,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                    }}
-                  >
-                    <Icon name="ChevronLeft" size={18} color={theme.colors.foreground} />
-                  </Pressable>
-                ) : null}
-
-                <View
-                  style={{
-                    flex: 1,
-                    alignSelf: "stretch",
-                    minHeight: 220,
-                    borderRadius: 8,
-                    overflow: "hidden",
-                    backgroundColor: theme.colors.surface1,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                  }}
-                >
-                  <LightboxImageStage
-                    taskId={taskId}
-                    meta={activeLightbox}
-                    theme={theme}
-                    compact={compact}
-                    onOpenFolio={onOpenFolio}
-                  />
-                </View>
-
-                {!compact && rasterItems.length > 1 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="下一张图片"
-                    onPress={goNext}
-                    style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 18,
-                      alignItems: "center",
-                      justifyContent: "center",
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                    }}
-                  >
-                    <Icon name="ChevronRight" size={18} color={theme.colors.foreground} />
-                  </Pressable>
-                ) : null}
-              </View>
-
-              {compact ? (
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={rasterItems.length <= 1}
-                    onPress={goPrev}
-                    style={{
-                      minHeight: 44,
-                      paddingHorizontal: 14,
-                      justifyContent: "center",
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                      opacity: rasterItems.length <= 1 ? 0.45 : 1,
-                    }}
-                  >
-                    <Text style={{ color: theme.colors.foreground, fontSize: smFont }}>‹ 上一张</Text>
-                  </Pressable>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont }}>
-                    {lightboxIndex + 1} / {rasterItems.length}
-                  </Text>
-                  <Pressable
-                    accessibilityRole="button"
-                    disabled={rasterItems.length <= 1}
-                    onPress={goNext}
-                    style={{
-                      minHeight: 44,
-                      paddingHorizontal: 14,
-                      justifyContent: "center",
-                      borderRadius: 8,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                      opacity: rasterItems.length <= 1 ? 0.45 : 1,
-                    }}
-                  >
-                    <Text style={{ color: theme.colors.foreground, fontSize: smFont }}>下一张 ›</Text>
-                  </Pressable>
-                </View>
-              ) : (
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
-                    {rasterItems.map((meta, idx) => (
-                      <LightboxThumbnail
-                        key={meta.id}
-                        taskId={taskId}
-                        meta={meta}
-                        active={idx === lightboxIndex}
-                        theme={theme}
-                        onPress={() => setLightboxIndex(idx)}
-                      />
-                    ))}
-                  </ScrollView>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 1 }}>
-                    ← → 切换 · Esc 关闭
-                  </Text>
-                </View>
-              )}
-            </View>
-          </Modal.Content>
-        </Modal>
+      {rasterItems.length > 0 ? (
+        <FolioImageLightboxModal
+          taskId={taskId}
+          images={rasterItems}
+          open={lightboxIndex !== null}
+          initialIndex={lightboxIndex ?? 0}
+          initialMode="single"
+          theme={theme}
+          compact={compact}
+          onClose={() => setLightboxIndex(null)}
+          onOpenFolio={onOpenFolio}
+        />
       ) : null}
     </View>
   );
