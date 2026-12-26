@@ -9,6 +9,12 @@ import { parseSlashArgs, slashSourceFields } from "./client/create-logic.js";
 import { folioMessages } from "./client/i18n.js";
 import { FolioScreen, FolioSidebarItem } from "./client/screen.js";
 import { FolioChatFooterItem } from "./client/chat-footer.js";
+import { FolioReviewBriefPanel } from "./client/review-brief-panel.js";
+import {
+  type ReviewPanelOpenOptions,
+  type ReviewPanelOpenResult,
+  planReviewPanelPlacement,
+} from "./client/review-brief-panel-logic.js";
 import { FolioSettingsScreen } from "./client/settings.js";
 import { FolioTaskCardTimeline } from "./client/task-card.js";
 import { FolioToolCardTimeline } from "./client/timeline-tool-card.js";
@@ -21,10 +27,12 @@ import {
   createWorkspaceStatesStore,
 } from "./client/workspace-states-store.js";
 import {
+  FOLIO_REVIEW_BRIEF_PANEL_ID,
   FOLIO_TASK_CARD_KIND,
   FOLIO_TASK_CARD_VERSION,
   folioCreatePanelParamsSchema,
   folioCreateTaskRpc,
+  folioReviewBriefPanelParamsSchema,
   folioTaskCardSchema,
   folioTemplateShortcutsSub,
   folioWakeAttachRpc,
@@ -56,6 +64,15 @@ export default function contribute(client: PluginClientContext) {
     icon: "NotebookPen",
     params: folioCreatePanelParamsSchema,
     Component: FolioCreatePanel,
+  });
+  const stopReviewPanel = client.addWorkspacePanel({
+    id: FOLIO_REVIEW_BRIEF_PANEL_ID,
+    title: "Folio 审阅",
+    icon: "FileCheck2",
+    locations: ["workspace"],
+    params: folioReviewBriefPanelParamsSchema,
+    identity: (params) => params.taskId,
+    Component: FolioReviewBriefPanel,
   });
   client.addCommandCenterItem({
     id: "folio-create-task-agent",
@@ -114,12 +131,67 @@ export default function contribute(client: PluginClientContext) {
     schema: folioToolCardDataSchema,
     Component: (props) => <FolioToolCardTimeline {...props} onOpenFolioScreen={openFolioScreen} />,
   });
+  const openReviewPanel = (
+    workspaceId: string,
+    taskId: string,
+    options?: ReviewPanelOpenOptions,
+  ): ReviewPanelOpenResult => {
+    const wsLayout = client.workspaceLayout(workspaceId);
+    const sourceAgentId = (options?.sourceAgentId ?? "").trim();
+    const state = typeof wsLayout.get === "function" ? wsLayout.get() : null;
+    const plan = planReviewPanelPlacement(state, {
+      taskId,
+      sourceAgentId,
+      compact: options?.compact,
+    });
+    if (plan.kind === "not_in_workspace") {
+      return {
+        ok: false,
+        reason: "not_in_workspace",
+        message: "当前会话不在该工作区的可见标签中，无法在旁侧打开。",
+      };
+    }
+    const target = {
+      panelId: FOLIO_REVIEW_BRIEF_PANEL_ID,
+      params: sourceAgentId ? { taskId, sourceAgentId } : { taskId },
+    };
+    if (plan.kind === "reveal_and_move") {
+      wsLayout.open(target, { intent: "reveal" });
+      if (typeof wsLayout.move === "function") {
+        wsLayout.move(plan.existingTabId, plan.placement);
+      }
+      return { ok: true };
+    }
+    if (plan.kind === "open_and_ensure_split") {
+      const opened = wsLayout.open(target, {
+        placement: plan.placement,
+        intent: "reveal",
+      });
+      if (
+        opened?.paneId &&
+        opened.paneId === plan.sourcePaneId &&
+        typeof wsLayout.move === "function"
+      ) {
+        wsLayout.move(opened.tabId, { type: "split", paneId: plan.sourcePaneId, side: "right" });
+      }
+      return { ok: true };
+    }
+    wsLayout.open(
+      target,
+      plan.placement
+        ? { placement: plan.placement, intent: "reveal" }
+        : { intent: "reveal" },
+    );
+    return { ok: true };
+  };
   const maybeAddChatFooterItem = (client as Partial<PluginClientContext>).addChatFooterItem;
   const stopChatFooter =
     typeof maybeAddChatFooterItem === "function"
       ? maybeAddChatFooterItem.call(client, {
           id: "folio-review-banner",
-          Component: FolioChatFooterItem,
+          Component: (props) => (
+            <FolioChatFooterItem {...props} onOpenReviewPanel={openReviewPanel} />
+          ),
         })
       : () => {};
   const maybeAddTimelineTransformer = (client as Partial<PluginClientContext>).addTimelineTransformer;
@@ -214,6 +286,7 @@ export default function contribute(client: PluginClientContext) {
     slashSync.dispose();
     stopPill();
     stopChatFooter();
+    stopReviewPanel();
     stopToolCardTransformer();
     stopToolCardRenderer();
   };

@@ -167,8 +167,8 @@ vi.mock("@tanstack/react-query", () => ({
 
 vi.mock("@getpaseo/plugin/client", () => ({
   openExternalUrl: vi.fn(async () => {}),
-  useAgent: (_id: string, selector: (agent: { labels?: Record<string, string> }) => unknown) =>
-    selector(mockAgentTaskId ? { labels: { "folio.task_id": mockAgentTaskId } } : {}),
+  useAgent: (_id: string, selector: (agent: { labels?: Record<string, string>; workspaceId?: string }) => unknown) =>
+    selector(mockAgentTaskId ? { labels: { "folio.task_id": mockAgentTaskId }, workspaceId: "ws_1" } : {}),
   useAgents: () => [],
   useRpc: () => async () => new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   useWorkspaceLayout: () => ({}),
@@ -800,7 +800,7 @@ describe("unified FolioImageLightboxModal, B1 scrolling, B2 nested Esc, and Web 
     expect(taskTwoSnap.text).not.toContain("2560 × 1440");
   });
 
-  it("coordinates nested Escape in chat-footer Modal so first Esc closes only lightbox ([B2])", () => {
+  it("coordinates nested Escape in chat-footer acceptanceAction Modal so first Esc closes only lightbox ([B2])", () => {
     mockAgentTaskId = "tsk_demo";
     mockQueryResponder = (key) => {
       if (key[0] === "folio") {
@@ -811,54 +811,15 @@ describe("unified FolioImageLightboxModal, B1 scrolling, B2 nested Esc, and Web 
             taskId: "tsk_demo",
             folioState: "ready",
             folioUrl: "http://127.0.0.1:47321",
-            capabilities: { reviewBriefs: 1 },
-            activeBrief: {
-              id: "brf_1",
-              taskId: "tsk_demo",
-              taskStageId: "stg_1",
-              stageName: "设计",
-              stagePosition: 0,
-              kind: "decision",
-              latestRev: 1,
-              rev: 1,
-              status: "pending_review",
-              activeRunId: "run_1",
-              approvalEffect: "continue_stage",
-              title: "简报",
-              bottomLine: "结论",
-              decisionCount: 0,
-              openAnnotationCount: 0,
-              totalAnnotationCount: 0,
-              createdAt: "",
-              updatedAt: "",
-              revision: {
-                briefId: "brf_1",
-                rev: 1,
-                stageRunId: "run_1",
-                approvalEffect: "continue_stage",
-                title: "简报",
-                bottomLine: "结论",
-                sections: [],
-                decisions: [],
-                attachmentIds: [],
-                attachments: [],
-                changeSummary: "",
-                addressedAnnotationIds: [],
-                outcome: null,
-                outcomeBy: null,
-                outcomeAt: null,
-                outcomeNote: "",
-                outcomeCommentId: null,
-                actorType: "agent",
-                actorName: "designer",
-                createdAt: "",
-                choices: [],
-              },
-              revisions: [],
-              annotations: [],
+            capabilities: { adminAccept: true },
+            activeBrief: null,
+            acceptanceAction: {
+              kind: "accept_task",
+              stageId: "stg_final",
+              expectedRunId: "run_1",
             },
             stages: [],
-            task: { title: "Demo", currentStageName: "设计" },
+            task: { id: "tsk_demo", title: "Demo", currentStageName: "验收", status: "awaiting_review" },
           },
           error: null,
           refetch: vi.fn(),
@@ -878,7 +839,7 @@ describe("unified FolioImageLightboxModal, B1 scrolling, B2 nested Esc, and Web 
 
     let snap = renderTree(footerEl, "footer");
     flushEffects();
-    const openBtn = snap.pressables.find((p) => p.text.includes("立即审阅"));
+    const openBtn = snap.pressables.find((p) => p.text.includes("立即处理"));
     openBtn?.onPress?.();
     snap = renderTree(footerEl, "footer");
     flushEffects();

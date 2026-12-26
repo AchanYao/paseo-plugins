@@ -255,6 +255,7 @@ export const folioReviewBriefDecideInputSchema = z.object({
   note: z.string().optional(),
   targetStageId: z.string().nullable().optional(),
   notifyCurrentRun: z.boolean().optional(),
+  expectedApiUrl: z.string().optional(),
 });
 export type FolioReviewBriefDecideInput = z.infer<typeof folioReviewBriefDecideInputSchema>;
 
@@ -287,6 +288,7 @@ export const folioReviewBriefAnnotationStatusRpc = defineRpc({
     briefId: z.string().min(1).max(128),
     annotationId: z.string().min(1).max(128),
     status: z.enum(FOLIO_REVIEW_BRIEF_ANNOTATION_STATUSES),
+    expectedApiUrl: z.string().optional(),
   }),
   output: z.object({
     site: folioStatusSchema,

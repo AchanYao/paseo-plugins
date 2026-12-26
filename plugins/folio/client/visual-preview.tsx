@@ -65,10 +65,10 @@ export interface FolioLightboxImageItem {
   sizeBytes: number | null;
 }
 
-function useRasterImageUri(taskId: string, attachmentId: string, enabled: boolean) {
+function useRasterImageUri(taskId: string, attachmentId: string, enabled: boolean, siteKey = "") {
   const fetchBytes = useRpc(folioAttachmentBytesRpc);
   return useQuery({
-    queryKey: ["folio-timeline-attachment", taskId, attachmentId],
+    queryKey: ["folio-timeline-attachment", taskId, attachmentId, { siteKey }],
     queryFn: async () => {
       const bytes = await fetchBytes({ taskId, attachmentId });
       const uri = buildImageDataUri(bytes);
@@ -86,6 +86,7 @@ function useRasterImageUri(taskId: string, attachmentId: string, enabled: boolea
 
 function LightboxThumbnailButton({
   taskId,
+  siteKey = "",
   meta,
   active,
   badgeLabel,
@@ -94,6 +95,7 @@ function LightboxThumbnailButton({
   onPress,
 }: {
   taskId: string;
+  siteKey?: string;
   meta: FolioLightboxImageItem;
   active: boolean;
   badgeLabel: string;
@@ -101,7 +103,7 @@ function LightboxThumbnailButton({
   theme: PluginTheme;
   onPress: () => void;
 }) {
-  const query = useRasterImageUri(taskId, meta.id, true);
+  const query = useRasterImageUri(taskId, meta.id, true, siteKey);
   const smFont = theme.fontSize?.sm ?? 12;
 
   return (
@@ -155,6 +157,7 @@ function LightboxThumbnailButton({
 
 function LightboxImagePane({
   taskId,
+  siteKey = "",
   meta,
   badgeLabel,
   zoom,
@@ -168,6 +171,7 @@ function LightboxImagePane({
   onOpenFolio,
 }: {
   taskId: string;
+  siteKey?: string;
   meta: FolioLightboxImageItem;
   badgeLabel?: string;
   zoom: LightboxZoomState;
@@ -180,7 +184,7 @@ function LightboxImagePane({
   onToggleZoom: (attachmentId: string) => void;
   onOpenFolio: () => void;
 }) {
-  const query = useRasterImageUri(taskId, meta.id, true);
+  const query = useRasterImageUri(taskId, meta.id, true, siteKey);
   const [measuredViewport, setMeasuredViewport] = useState<LightboxSize | null>(null);
   const smFont = theme.fontSize?.sm ?? 12;
 
@@ -458,6 +462,7 @@ function LightboxImagePane({
  */
 export function FolioImageLightboxModal({
   taskId,
+  siteKey = "",
   images,
   open,
   initialIndex,
@@ -468,6 +473,7 @@ export function FolioImageLightboxModal({
   onOpenFolio,
 }: {
   taskId: string;
+  siteKey?: string;
   images: readonly FolioLightboxImageItem[];
   open: boolean;
   initialIndex: number;
@@ -953,6 +959,7 @@ export function FolioImageLightboxModal({
               >
                 <LightboxImagePane
                   taskId={taskId}
+                  siteKey={siteKey}
                   meta={itemA}
                   badgeLabel={`A · ${safeIndexA + 1}`}
                   zoom={zoom}
@@ -967,6 +974,7 @@ export function FolioImageLightboxModal({
                 />
                 <LightboxImagePane
                   taskId={taskId}
+                  siteKey={siteKey}
                   meta={itemB}
                   badgeLabel={`B · ${safeIndexB + 1}`}
                   zoom={zoom}
@@ -1037,6 +1045,7 @@ export function FolioImageLightboxModal({
                 </View>
                 <LightboxImagePane
                   taskId={taskId}
+                  siteKey={siteKey}
                   meta={activeAbItem}
                   badgeLabel={abShowingB ? `B · ${safeIndexB + 1}` : `A · ${safeIndexA + 1}`}
                   zoom={zoom}
@@ -1053,6 +1062,7 @@ export function FolioImageLightboxModal({
             ) : (
               <LightboxImagePane
                 taskId={taskId}
+                siteKey={siteKey}
                 meta={itemA}
                 zoom={zoom}
                 naturalSize={naturalSizes[sizeKey(itemA.id)] ?? null}
@@ -1114,6 +1124,7 @@ export function FolioImageLightboxModal({
                     <LightboxThumbnailButton
                       key={img.id}
                       taskId={taskId}
+                      siteKey={siteKey}
                       meta={img}
                       active={isA || isB}
                       badgeLabel={badge}
@@ -1182,6 +1193,7 @@ export function FolioImageLightboxModal({
  */
 export function FolioHtmlPreviewStage({
   taskId,
+  siteKey = "",
   htmlItems,
   defaultExpanded,
   surface = "workbench",
@@ -1191,9 +1203,10 @@ export function FolioHtmlPreviewStage({
   onAttachmentGone,
 }: {
   taskId: string;
+  siteKey?: string;
   htmlItems: readonly FolioReviewBriefAttachment[];
   defaultExpanded: boolean;
-  surface?: "workbench" | "timeline" | "modal";
+  surface?: "workbench" | "timeline" | "modal" | "panel";
   theme: PluginTheme;
   compact: boolean;
   onOpenFolio: () => void;
@@ -1234,7 +1247,7 @@ export function FolioHtmlPreviewStage({
 
   const shouldFetch = Boolean(activeItem && (expanded || fullscreenOpen));
   const query = useQuery({
-    queryKey: ["folio", "attachment-html", taskId, activeItem?.id ?? ""],
+    queryKey: ["folio", "attachment-html", taskId, activeItem?.id ?? "", { siteKey }],
     queryFn: () => fetchHtml({ taskId, attachmentId: activeItem!.id }),
     enabled: shouldFetch,
     staleTime: 5 * 60_000,
@@ -1673,6 +1686,7 @@ export function FolioHtmlPreviewStage({
 
 function ImageGalleryCard({
   taskId,
+  siteKey = "",
   meta,
   theme,
   compact,
@@ -1683,6 +1697,7 @@ function ImageGalleryCard({
   onAttachmentGone,
 }: {
   taskId: string;
+  siteKey?: string;
   meta: FolioReviewBriefAttachment;
   theme: PluginTheme;
   compact: boolean;
@@ -1692,7 +1707,7 @@ function ImageGalleryCard({
   onOpenFolio: () => void;
   onAttachmentGone?: (attachmentId: string) => void;
 }) {
-  const query = useRasterImageUri(taskId, meta.id, true);
+  const query = useRasterImageUri(taskId, meta.id, true, siteKey);
   const smFont = theme.fontSize?.sm ?? 12;
 
   useEffect(() => {
@@ -1818,21 +1833,25 @@ function ImageGalleryCard({
  */
 export function FolioVisualAttachments({
   taskId,
+  siteKey = "",
   attachmentIds,
   attachments,
   defaultHtmlExpanded,
   surface = "workbench",
   theme,
   compact,
+  lightboxCompact,
   onOpenFolio,
 }: {
   taskId: string;
+  siteKey?: string;
   attachmentIds: readonly string[];
   attachments: readonly FolioReviewBriefAttachment[];
   defaultHtmlExpanded: boolean;
-  surface?: "workbench" | "timeline" | "modal";
+  surface?: "workbench" | "timeline" | "modal" | "panel";
   theme: PluginTheme;
   compact: boolean;
+  lightboxCompact?: boolean;
   onOpenFolio: () => void;
 }) {
   const [goneIds, setGoneIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -1880,6 +1899,7 @@ export function FolioVisualAttachments({
       {partitioned.htmlItems.length > 0 ? (
         <FolioHtmlPreviewStage
           taskId={taskId}
+          siteKey={siteKey}
           htmlItems={partitioned.htmlItems}
           defaultExpanded={defaultHtmlExpanded}
           surface={surface}
@@ -1897,6 +1917,7 @@ export function FolioVisualAttachments({
             <ImageGalleryCard
               key={img.id}
               taskId={taskId}
+              siteKey={siteKey}
               meta={img}
               theme={theme}
               compact={compact}
@@ -2059,12 +2080,13 @@ export function FolioVisualAttachments({
       {partitioned.imageItems.length > 0 ? (
         <FolioImageLightboxModal
           taskId={taskId}
+          siteKey={siteKey}
           images={partitioned.imageItems}
           open={lightboxState.open}
           initialIndex={lightboxState.index}
           initialMode={lightboxState.mode}
           theme={theme}
-          compact={compact}
+          compact={lightboxCompact ?? compact}
           onClose={() => setLightboxState((prev) => ({ ...prev, open: false }))}
           onOpenFolio={onOpenFolio}
         />

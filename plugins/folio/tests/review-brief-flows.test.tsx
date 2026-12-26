@@ -143,15 +143,24 @@ vi.mock("@tanstack/react-query", () => ({
 
 vi.mock("@getpaseo/plugin/client", () => ({
   openExternalUrl: vi.fn(async () => {}),
-  useAgent: (_id: string, selector: (agent: { labels?: Record<string, string> }) => unknown) =>
-    selector(mockAgentTaskId ? { labels: { "folio.task_id": mockAgentTaskId } } : {}),
+  useAgent: (_id: string, selector: (agent: { labels?: Record<string, string>; workspaceId?: string }) => unknown) =>
+    selector(mockAgentTaskId ? { labels: { "folio.task_id": mockAgentTaskId }, workspaceId: "ws_1" } : {}),
   useAgents: () => [],
   useRpc: (contract: { name?: string }) => (input: unknown) => {
     const fn = rpcHandlers.get(contract?.name ?? "");
     return fn ? fn(input) : Promise.resolve({});
   },
   useSubscription: () => ({ status: "live" }),
-  useWorkspaceLayout: () => ({}),
+  useWorkspaceLayout: () => ({
+    get: () => ({ panes: [], tabs: [], focusedPaneId: null, focusedTabId: null, explorer: { visible: false } }),
+    focus: vi.fn(),
+    close: vi.fn(),
+    open: vi.fn(),
+    move: vi.fn(),
+    closePane: vi.fn(),
+    subscribe: () => () => {},
+    explorer: { show: vi.fn(), hide: vi.fn(), toggle: vi.fn() },
+  }),
   defineTranslations: (v: unknown) => v,
 }));
 
@@ -175,6 +184,7 @@ vi.mock("@getpaseo/plugin/client/ui", () => ({
 }));
 
 import { FolioChatFooterItem } from "../client/chat-footer.js";
+import { FolioReviewBriefPanel } from "../client/review-brief-panel.js";
 import { isModalHtmlFrameActive, resetModalHtmlFrameState } from "../client/html-sandbox.js";
 import { FolioReviewBriefCard } from "../client/review-brief-card.js";
 import { FolioTaskDetailPane } from "../client/screen-detail.js";
@@ -610,7 +620,9 @@ describe("stateful review-brief flows ([B2], [B3], [B5], [B6], [I2], [I3], [I5])
     expect(v1Tree.text).toContain("v1");
     expect(v1Tree.text).toContain("已替代");
 
-    // Active v2 timeline card + ChatFooterItem: opening footer review modal pauses timeline HtmlFrame!
+    // Active v2 timeline card + ChatFooterItem: clicking "立即审阅" opens beside panel
+    // instead of a Modal and leaves timeline inline HtmlFrame unpaused!
+    const openReviewPanel = vi.fn();
     const v2El = React.createElement(FolioToolCardView, {
       data: { ...baseCard, briefRev: 2 },
       theme: DARK_THEME,
@@ -624,6 +636,7 @@ describe("stateful review-brief flows ([B2], [B3], [B5], [B6], [I2], [I3], [I5])
       layout: { compact: false, platform: "web" },
       host: { id: "h1", label: "Mac", connected: true },
       openScreen: vi.fn(),
+      onOpenReviewPanel: openReviewPanel,
     } as never);
 
     let v2Tree = renderInteractive(v2El, "v2Card");
@@ -631,13 +644,18 @@ describe("stateful review-brief flows ([B2], [B3], [B5], [B6], [I2], [I3], [I5])
     expect(v2Tree.htmlFrameCount).toBe(1);
     expect(footerTree.htmlFrameCount).toBe(0);
 
-    // Click "立即审阅" in footer to open modal
+    // Click "立即审阅" in footer: routes to side panel without mounting a Modal or pausing timeline.
     footerTree.pressables.find((p) => p.label === "立即审阅待审简报")?.onPress?.();
     footerTree = renderInteractive(footerEl, "footer");
     v2Tree = renderInteractive(v2El, "v2Card");
-    expect(footerTree.htmlFrameCount).toBe(1);
-    expect(v2Tree.htmlFrameCount).toBe(0);
-    expect(v2Tree.text).toContain("正在审阅弹窗中预览");
+    expect(openReviewPanel).toHaveBeenCalledTimes(1);
+    expect(openReviewPanel).toHaveBeenCalledWith("ws_1", "tsk_1", {
+      sourceAgentId: "agt_1",
+      compact: false,
+    });
+    expect(footerTree.htmlFrameCount).toBe(0);
+    expect(v2Tree.htmlFrameCount).toBe(1);
+    expect(v2Tree.text).not.toContain("正在审阅弹窗中预览");
   });
 
   it("reuses idempotencyKey across network retry, preserves drafts on 409, and resets key after 409 ([I2])", async () => {
@@ -960,6 +978,8 @@ describe("stateful review-brief flows ([B2], [B3], [B5], [B6], [I2], [I3], [I5])
       isShellUpload: false,
     };
 
+    const openReviewPanel = vi.fn();
+    const panelTab = { id: "tab_b7", state: undefined, setState: vi.fn(), setModified: vi.fn(), setTitle: vi.fn() };
     const timelineEl = React.createElement(FolioToolCardView, {
       data: timelineCard,
       theme: DARK_THEME,
@@ -973,31 +993,47 @@ describe("stateful review-brief flows ([B2], [B3], [B5], [B6], [I2], [I3], [I5])
       layout: { compact: false, platform: "web" },
       host: { id: "h1", label: "Mac", connected: true },
       openScreen: vi.fn(),
+      onOpenReviewPanel: openReviewPanel,
     } as never);
+    const panelEl = React.createElement(FolioReviewBriefPanel, {
+      context: "workspace" as const,
+      workspaceId: "ws_1",
+      params: { taskId: "tsk_1" },
+      revision: 1,
+      tab: panelTab,
+      theme: DARK_THEME,
+      layout: { compact: false, platform: "web" },
+      host: { id: "h1", label: "Mac" },
+      openScreen: vi.fn(),
+    });
 
-    // 1. Open modal -> global modal frame lock active, timeline paused
+    // 1. Clicking footer opens beside panel -> global modal frame lock stays false, timeline stays active
     renderInteractive(timelineEl, "b7Timeline");
     let footerTree = renderInteractive(footerEl, "b7Footer");
     footerTree.pressables.find((p) => p.label === "立即审阅待审简报")?.onPress?.();
-    footerTree = renderInteractive(footerEl, "b7Footer");
-    expect(isModalHtmlFrameActive()).toBe(true);
-    expect(footerTree.htmlFrameCount).toBe(1);
+    expect(openReviewPanel).toHaveBeenCalledWith("ws_1", "tsk_1", {
+      sourceAgentId: "agt_1",
+      compact: false,
+    });
+    expect(isModalHtmlFrameActive()).toBe(false);
+    let panelTree = renderInteractive(panelEl, "b7Panel");
+    expect(panelTree.htmlFrameCount).toBe(1);
 
     // 2. Pick option and approve with warning continuation; refetch clears activeBrief = null
-    footerTree.pressables.find((p) => p.text.includes("原地展开"))?.onPress?.();
-    footerTree = renderInteractive(footerEl, "b7Footer");
-    footerTree.pressables.find((p) => p.label === "按此拍板并继续本阶段")?.onPress?.();
+    panelTree.pressables.find((p) => p.text.includes("原地展开"))?.onPress?.();
+    panelTree = renderInteractive(panelEl, "b7Panel");
+    panelTree.pressables.find((p) => p.label === "按此拍板并继续本阶段")?.onPress?.();
     await tick();
 
-    // 3. Re-render footer after activeBrief disappeared -> lock MUST release, receipt stays visible!
-    footerTree = renderInteractive(footerEl, "b7Footer");
+    // 3. Re-render panel & footer after activeBrief disappeared -> receipt stays visible, no lock!
+    panelTree = renderInteractive(panelEl, "b7Panel");
     footerTree = renderInteractive(footerEl, "b7Footer");
     expect(isModalHtmlFrameActive()).toBe(false);
-    expect(footerTree.htmlFrameCount).toBe(0);
-    expect(footerTree.text).toContain("未能自动续跑当前阶段会话");
+    expect(panelTree.htmlFrameCount).toBe(0);
+    expect(panelTree.text).toContain("未能自动续跑当前阶段会话");
+    expect(footerTree.text.trim()).toBe("");
 
-    // 4. When a brand new brief arrives later, modal MUST NOT auto-open (no ghost popup),
-    // and background timeline HtmlFrame renders cleanly!
+    // 4. When a brand new brief arrives later, no ghost modal auto-opens and timeline HtmlFrame renders cleanly!
     activeBrief = makeBrief({ id: "brf_02", rev: 1, latestRev: 1 });
     footerTree = renderInteractive(footerEl, "b7Footer");
     expect(footerTree.htmlFrameCount).toBe(0);

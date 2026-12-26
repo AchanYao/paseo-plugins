@@ -66,11 +66,22 @@ export const folioTaskDetailCountsSchema = z.object({
 });
 export type FolioTaskDetailCounts = z.infer<typeof folioTaskDetailCountsSchema>;
 
+export const folioErrorCodeSchema = z.enum([
+  "missing_token",
+  "unauthorized",
+  "forbidden",
+  "not_found",
+  "transient",
+]);
+export type FolioErrorCode = z.infer<typeof folioErrorCodeSchema>;
+
 export const folioTaskDetailOutputSchema = z.object({
   taskId: z.string(),
   folioState: z.enum(["ready", "degraded"]),
   folioMessage: z.string(),
+  folioErrorCode: folioErrorCodeSchema.optional(),
   folioUrl: z.string(),
+  folioApiUrl: z.string().optional(),
   hostLabel: z.string(),
   task: folioTaskDetailSummarySchema.nullable(),
   stages: z.array(folioTaskDetailStageSchema),

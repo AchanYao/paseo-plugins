@@ -367,6 +367,8 @@ function isAbort(error: unknown, signal: AbortSignal): boolean {
   return signal.aborted || (error instanceof Error && error.name === "AbortError");
 }
 
+export type FolioDetailFetchErrorCode = "unauthorized" | "forbidden" | "not_found" | "transient";
+
 export async function fetchFolioTaskDetail(input: {
   healthUrl: string;
   token: string;
@@ -374,7 +376,10 @@ export async function fetchFolioTaskDetail(input: {
   fetchImpl?: FetchLike;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<{ ok: true; detail: ParsedFolioTaskDetail } | { ok: false; message: string; aborted?: boolean }> {
+}): Promise<
+  | { ok: true; detail: ParsedFolioTaskDetail }
+  | { ok: false; message: string; code?: FolioDetailFetchErrorCode; aborted?: boolean }
+> {
   if (input.signal?.aborted) {
     return { ok: false, message: TIMEOUT_DETAIL, aborted: true };
   }
@@ -421,13 +426,21 @@ export async function fetchFolioTaskDetail(input: {
         return { ok: false, message: TIMEOUT_DETAIL, ...(externallyAborted ? { aborted: true } : {}) };
       }
       if (error instanceof SyntaxError) {
-        if (response.status === 200) return { ok: false, message: UNEXPECTED_DETAIL };
-        return { ok: false, message: classifyStatus(response.status, "") };
+        if (response.status === 200) return { ok: false, message: UNEXPECTED_DETAIL, code: "transient" };
+        return {
+          ok: false,
+          message: classifyStatus(response.status, ""),
+          code: classifyStatusCode(response.status),
+        };
       }
-      return { ok: false, message: NETWORK_DETAIL };
+      return { ok: false, message: NETWORK_DETAIL, code: "transient" };
     }
     if (response.status !== 200) {
-      return { ok: false, message: classifyStatus(response.status, errorCode(body)) };
+      return {
+        ok: false,
+        message: classifyStatus(response.status, errorCode(body)),
+        code: classifyStatusCode(response.status),
+      };
     }
     const parsed = parseFolioTaskDetail(body);
     if (!parsed.ok) return { ok: false, message: UNEXPECTED_DETAIL };
@@ -436,6 +449,13 @@ export async function fetchFolioTaskDetail(input: {
     clearTimeout(timer);
     input.signal?.removeEventListener("abort", onExternalAbort);
   }
+}
+
+function classifyStatusCode(status: number): FolioDetailFetchErrorCode {
+  if (status === 401) return "unauthorized";
+  if (status === 403) return "forbidden";
+  if (status === 404) return "not_found";
+  return "transient";
 }
 
 function classifyStatus(status: number, code: string): string {

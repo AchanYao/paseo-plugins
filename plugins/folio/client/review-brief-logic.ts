@@ -41,6 +41,7 @@ export interface UnsavedDraftSummary {
   annotationsCount: number;
   choicesCount: number;
   hasNote: boolean;
+  hasComposerDraft?: boolean;
   summaryText: string;
 }
 
@@ -234,21 +235,90 @@ export function summarizeUnsavedDraft(input: {
   draftAnnotations: readonly DraftReviewAnnotation[];
   draftChoices: Readonly<Record<string, DraftDecisionSelection>>;
   note: string;
+  composerBody?: string;
+  composerQuote?: string;
 }): UnsavedDraftSummary {
   const annotationsCount = input.draftAnnotations.length;
   const choicesCount = Object.values(input.draftChoices).filter((c) => Boolean(c.optionId.trim())).length;
   const hasNote = input.note.trim().length > 0;
-  const hasDraft = annotationsCount > 0 || choicesCount > 0 || hasNote;
+  const hasComposerDraft = Boolean(
+    (input.composerBody ?? "").trim().length > 0 || (input.composerQuote ?? "").trim().length > 0,
+  );
+  const hasDraft = annotationsCount > 0 || choicesCount > 0 || hasNote || hasComposerDraft;
 
   const parts: string[] = [];
   if (annotationsCount > 0) parts.push(`${annotationsCount} 条批注草稿`);
+  if (hasComposerDraft) parts.push("1 条编辑中的批注");
   if (choicesCount > 0) parts.push(`${choicesCount} 项待拍板选择`);
   if (hasNote && parts.length === 0) parts.push("未发送的补充说明");
   const summaryText = hasDraft
     ? `当前任务仍有 ${parts.join(" 与 ")} 尚未提交至 Folio。切换任务或返回列表将放弃这些本地草稿。`
     : "";
 
-  return { hasDraft, annotationsCount, choicesCount, hasNote, summaryText };
+  return { hasDraft, annotationsCount, choicesCount, hasNote, hasComposerDraft, summaryText };
+}
+
+/** True when local drafts/choices were authored on an older revision than the latest revision. */
+export function hasCrossRevisionDraftMismatch(input: {
+  hasDraft: boolean;
+  draftBaseRev: number;
+  latestRev: number;
+}): boolean {
+  return input.hasDraft && input.latestRev > input.draftBaseRev;
+}
+
+/** Partitions draft annotations into still-anchored vs orphaned (whose section was removed in target revision). */
+export function partitionDraftAnnotationsBySections(
+  annotations: readonly DraftReviewAnnotation[],
+  sections: FolioReviewBriefDetail["revision"]["sections"],
+): { valid: DraftReviewAnnotation[]; orphaned: DraftReviewAnnotation[] } {
+  const validIds = new Set(sections.map((s) => s.id));
+  const valid: DraftReviewAnnotation[] = [];
+  const orphaned: DraftReviewAnnotation[] = [];
+  for (const ann of annotations) {
+    if (!ann.sectionId || validIds.has(ann.sectionId)) {
+      valid.push(ann);
+    } else {
+      orphaned.push(ann);
+    }
+  }
+  return { valid, orphaned };
+}
+
+/** Converts orphaned section-anchored annotations into unanchored general drafts so nothing is silently lost or hidden. */
+export function detachOrphanedAnnotations(
+  annotations: readonly DraftReviewAnnotation[],
+  sections: FolioReviewBriefDetail["revision"]["sections"],
+): DraftReviewAnnotation[] {
+  const validIds = new Set(sections.map((s) => s.id));
+  return annotations.map((ann) =>
+    ann.sectionId && !validIds.has(ann.sectionId)
+      ? {
+          ...ann,
+          sectionId: null,
+          sectionHeading: ann.sectionHeading ? `${ann.sectionHeading}（原分节已删除）` : "原分节已删除",
+        }
+      : ann,
+  );
+}
+/** Keeps only decision choices whose decisionId and optionId still exist in the target revision. */
+export function pruneChoicesForDecisions(
+  choices: Readonly<Record<string, DraftDecisionSelection>>,
+  decisions: FolioReviewBriefDetail["revision"]["decisions"],
+): Record<string, DraftDecisionSelection> {
+  const validByDecision = new Map<string, Set<string>>();
+  for (const dec of decisions) {
+    validByDecision.set(dec.id, new Set(dec.options.map((opt) => opt.id)));
+  }
+  const next: Record<string, DraftDecisionSelection> = {};
+  for (const [decId, selection] of Object.entries(choices)) {
+    const allowed = validByDecision.get(decId);
+    if (!allowed) continue;
+    if (!selection.optionId.trim() || allowed.has(selection.optionId)) {
+      next[decId] = selection;
+    }
+  }
+  return next;
 }
 
 export function validateReviewDecisionSubmit(input: {

@@ -514,6 +514,7 @@ export default function contribute(server: PluginServerContext) {
       briefId: input.briefId,
       annotationId: input.annotationId,
       status: input.status,
+      expectedApiUrl: input.expectedApiUrl,
     });
     if (outcome.result.state === "ok") {
       syncHub.notifyMutation({ taskId: input.taskId });

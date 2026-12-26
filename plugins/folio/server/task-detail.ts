@@ -2,6 +2,7 @@ import type { FolioCapabilities } from "../shared/contract.js";
 import { FOLIO_SOURCE_HEADER } from "../shared/source.js";
 import type { FolioTaskAgentItem } from "../shared/task-agents.js";
 import type {
+  FolioErrorCode,
   FolioTaskDetailCounts,
   FolioTaskDetailOutput,
   FolioTaskDetailRun,
@@ -188,8 +189,10 @@ export function buildTaskDetailViewModel(input: {
   taskId: string;
   hostLabel: string;
   folioUrl: string;
+  folioApiUrl?: string;
   folioState: "ready" | "degraded";
   folioMessage: string;
+  folioErrorCode?: FolioErrorCode;
   capabilities?: FolioCapabilities;
   localAgents: readonly LocalAgentSnapshot[];
   extraLocalSnapshots?: ReadonlyMap<string, LocalAgentSnapshot>;
@@ -410,7 +413,9 @@ export function buildTaskDetailViewModel(input: {
     taskId: input.taskId,
     folioState: input.folioState,
     folioMessage: input.folioMessage,
+    ...(input.folioErrorCode ? { folioErrorCode: input.folioErrorCode } : {}),
     folioUrl: input.folioUrl,
+    ...(input.folioApiUrl ? { folioApiUrl: input.folioApiUrl } : {}),
     hostLabel: input.hostLabel,
     task: taskSummary,
     stages,
@@ -472,10 +477,14 @@ export async function loadFolioTaskDetail(input: {
         home: input.home,
       });
       if (!access.ok) {
+        const accessCode: FolioErrorCode =
+          access.problem.state === "missing_token" ? "missing_token" : "transient";
         return {
           folioState: "degraded" as const,
           folioMessage: access.problem.message,
+          folioErrorCode: accessCode,
           folioUrl: access.site.url,
+          folioApiUrl: access.site.healthUrl,
           capabilities: access.site.capabilities,
           detail: null as ParsedFolioTaskDetail | null,
         };
@@ -491,7 +500,9 @@ export async function loadFolioTaskDetail(input: {
         return {
           folioState: "degraded" as const,
           folioMessage: detail.message,
+          folioErrorCode: detail.code ?? "transient",
           folioUrl: access.site.url,
+          folioApiUrl: access.site.healthUrl,
           capabilities: access.site.capabilities,
           detail: null as ParsedFolioTaskDetail | null,
         };
@@ -499,7 +510,9 @@ export async function loadFolioTaskDetail(input: {
       return {
         folioState: "ready" as const,
         folioMessage: "",
+        folioErrorCode: undefined as FolioErrorCode | undefined,
         folioUrl: access.site.url,
+        folioApiUrl: access.site.healthUrl,
         capabilities: access.site.capabilities,
         detail: detail.detail,
       };
@@ -534,8 +547,10 @@ export async function loadFolioTaskDetail(input: {
     taskId,
     hostLabel: host.hostLabel || host.hostId || "",
     folioUrl: folioOutcome.folioUrl,
+    ...(folioOutcome.folioApiUrl ? { folioApiUrl: folioOutcome.folioApiUrl } : {}),
     folioState: folioOutcome.folioState,
     folioMessage: folioOutcome.folioMessage,
+    ...(folioOutcome.folioErrorCode ? { folioErrorCode: folioOutcome.folioErrorCode } : {}),
     ...(folioOutcome.capabilities ? { capabilities: folioOutcome.capabilities } : {}),
     localAgents,
     extraLocalSnapshots,

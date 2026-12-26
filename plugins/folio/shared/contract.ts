@@ -325,6 +325,14 @@ export const folioCreatePanelParamsSchema = z.object({
 });
 export type FolioCreatePanelParams = z.infer<typeof folioCreatePanelParamsSchema>;
 
+export const FOLIO_REVIEW_BRIEF_PANEL_ID = "review-brief";
+
+export const folioReviewBriefPanelParamsSchema = z.object({
+  taskId: z.string().trim().min(1),
+  sourceAgentId: z.string().trim().min(1).optional(),
+});
+export type FolioReviewBriefPanelParams = z.infer<typeof folioReviewBriefPanelParamsSchema>;
+
 export const folioWakeAttachRpc = defineRpc({
   name: "folio.wake_attach",
   input: z.object({}),

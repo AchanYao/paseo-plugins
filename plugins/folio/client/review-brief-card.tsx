@@ -28,12 +28,17 @@ import {
   collectRejectStageTargets,
   countBriefAnnotations,
   createReviewIdempotencyKey,
+  detachOrphanedAnnotations,
   filterBriefAnnotations,
   formatReviewDecisionReceipt,
+  hasCrossRevisionDraftMismatch,
   invalidateFolioReviewQueries,
+  partitionDraftAnnotationsBySections,
+  pruneChoicesForDecisions,
   summarizeUnsavedDraft,
   validateReviewDecisionSubmit,
 } from "./review-brief-logic.js";
+import { type ReviewBriefDraftSnapshot, type ReviewTerminalLock, normalizeSiteKey } from "./review-brief-panel-logic.js";
 import { FolioVisualAttachments } from "./visual-preview.js";
 import { readWebSelectionText } from "./web.js";
 
@@ -116,6 +121,33 @@ export function FolioDecisionReceiptBanner({
   );
 }
 
+export interface ReviewBriefReceiptMeta {
+  briefId: string;
+  rev: number;
+  title: string;
+  stageName: string;
+}
+
+export interface ReviewBriefActiveRevisionMeta {
+  briefId: string;
+  rev: number;
+  title: string;
+  isHistorical: boolean;
+}
+
+export interface ReviewBriefTerminalOutcome {
+  briefId: string;
+  rev: number;
+  siteKey: string;
+  action: "approve" | "reject";
+  ok: boolean;
+  title: string;
+  stageName: string;
+  receipt?: ReviewDecisionReceipt;
+  remainingDraft?: ReviewBriefDraftSnapshot | null;
+  authDeniedMessage?: string;
+}
+
 export interface FolioReviewBriefCardProps {
   taskId: string;
   brief: FolioReviewBriefDetail;
@@ -123,14 +155,31 @@ export interface FolioReviewBriefCardProps {
   taskCurrentStageId?: string | null;
   taskCurrentRunId?: string | null;
   siteUrl: string;
+  siteKey?: string;
   theme: PluginTheme;
   compact: boolean;
-  surface: "workbench" | "timeline" | "modal";
+  lightboxCompact?: boolean;
+  surface: "workbench" | "timeline" | "modal" | "panel";
   readOnly?: boolean;
   defaultHtmlExpanded?: boolean;
+  submitBlockedReason?: string;
+  initialDraft?: ReviewBriefDraftSnapshot | null;
+  externalTerminalLock?: ReviewTerminalLock | null;
+  preserveDraftOnUnmount?: boolean;
   onOpenFolioScreen?: (taskId: string) => void;
   onDraftChange?: (summary: UnsavedDraftSummary | null) => void;
-  onReceipt?: (receipt: ReviewDecisionReceipt, action: FolioReviewBriefAction) => void;
+  onDraftSnapshotChange?: (snapshot: ReviewBriefDraftSnapshot | null) => void;
+  onActiveRevisionChange?: (meta: ReviewBriefActiveRevisionMeta) => void;
+  onAuthDenied?: (message: string) => void;
+  /** Tab-scoped auth-denial reporter invoked directly when an RPC returns so unmounted moved panes still lock. */
+  onAuthDeniedResult?: (message: string, siteKey: string) => void;
+  onTerminalLockChange?: (lock: ReviewTerminalLock | null) => void;
+  onTerminalComplete?: (outcome: ReviewBriefTerminalOutcome) => void;
+  onReceipt?: (
+    receipt: ReviewDecisionReceipt,
+    action: FolioReviewBriefAction,
+    meta: ReviewBriefReceiptMeta,
+  ) => void;
   onDecided?: (receipt: ReviewDecisionReceipt, action: FolioReviewBriefAction) => void;
 }
 
@@ -141,13 +190,25 @@ export function FolioReviewBriefCard({
   taskCurrentStageId,
   taskCurrentRunId,
   siteUrl,
+  siteKey,
   theme,
   compact,
+  lightboxCompact,
   surface,
   readOnly = false,
   defaultHtmlExpanded,
+  submitBlockedReason = "",
+  initialDraft = null,
+  externalTerminalLock = null,
+  preserveDraftOnUnmount = false,
   onOpenFolioScreen,
   onDraftChange,
+  onDraftSnapshotChange,
+  onActiveRevisionChange,
+  onAuthDenied,
+  onAuthDeniedResult,
+  onTerminalLockChange,
+  onTerminalComplete,
   onReceipt,
   onDecided,
 }: FolioReviewBriefCardProps) {
@@ -155,22 +216,74 @@ export function FolioReviewBriefCard({
   const fetchBriefDetail = useRpc(folioReviewBriefDetailRpc);
   const decideRpc = useRpc(folioReviewBriefDecideRpc);
   const updateAnnotationStatusRpc = useRpc(folioReviewBriefAnnotationStatusRpc);
+  const explicitApiSiteKey = normalizeSiteKey(siteKey);
+  const effectiveCardSiteKey = explicitApiSiteKey || normalizeSiteKey(siteUrl);
 
-  const [selectedRev, setSelectedRev] = useState<number>(brief.rev);
+  const seedDraft = initialDraft && initialDraft.briefId === brief.id ? initialDraft : null;
+  // `null` tracks the live `brief.rev` synchronously so polling bumps (v1 -> v2) never flash read-only.
+  const [viewedHistoricalRev, setViewedHistoricalRev] = useState<number | null>(null);
+  const selectedRev = viewedHistoricalRev !== null && viewedHistoricalRev !== brief.rev
+    ? viewedHistoricalRev
+    : brief.rev;
+  const selectedRevRef = useRef<number>(selectedRev);
+  selectedRevRef.current = selectedRev;
   const [annotationFilter, setAnnotationFilter] = useState<ReviewBriefAnnotationFilter>("open");
-  const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
-  const [draftAnnotations, setDraftAnnotations] = useState<DraftReviewAnnotation[]>([]);
-  const [draftChoices, setDraftChoices] = useState<Record<string, DraftDecisionSelection>>({});
-  const [generalNote, setGeneralNote] = useState("");
+  const [openSections, setOpenSections] = useState<Record<string, boolean>>(() =>
+    seedDraft?.composerSectionId ? { [seedDraft.composerSectionId]: true } : {},
+  );
+  const [draftAnnotations, setDraftAnnotations] = useState<DraftReviewAnnotation[]>(
+    () => seedDraft?.draftAnnotations ?? [],
+  );
+  const [draftChoices, setDraftChoices] = useState<Record<string, DraftDecisionSelection>>(
+    () => seedDraft?.draftChoices ?? {},
+  );
+  const [generalNote, setGeneralNote] = useState(() => seedDraft?.generalNote ?? "");
+  const [draftBaseRev, setDraftBaseRev] = useState<number>(
+    () => seedDraft?.baseRev ?? brief.latestRev,
+  );
   const [selectedRejectTargetId, setSelectedRejectTargetId] = useState<string>("");
   const [showTargetPicker, setShowTargetPicker] = useState(false);
+  const [pendingUnstagedConfirmAction, setPendingUnstagedConfirmAction] = useState<{
+    action: "approve" | "reject";
+    briefId: string;
+    rev: number;
+  } | null>(null);
+  const [terminalSubmitting, setTerminalSubmitting] = useState<{ briefId: string; rev: number } | null>(null);
+  const pendingTerminalRef = useRef<{ briefId: string; rev: number } | null>(null);
+  const externalTerminalLockRef = useRef<ReviewTerminalLock | null>(externalTerminalLock);
+  externalTerminalLockRef.current = externalTerminalLock;
+  const onAuthDeniedRef = useRef(onAuthDenied);
+  onAuthDeniedRef.current = onAuthDenied;
+  const onAuthDeniedResultRef = useRef(onAuthDeniedResult);
+  onAuthDeniedResultRef.current = onAuthDeniedResult;
+  const onTerminalLockChangeRef = useRef(onTerminalLockChange);
+  onTerminalLockChangeRef.current = onTerminalLockChange;
+  const onTerminalCompleteRef = useRef(onTerminalComplete);
+  onTerminalCompleteRef.current = onTerminalComplete;
 
   // Inline annotation composer state (one active section at a time)
-  const [composerSectionId, setComposerSectionId] = useState<string | null>(null);
-  const [editingDraftId, setEditingDraftId] = useState<string | null>(null);
-  const [composerAnchorType, setComposerAnchorType] = useState<"section" | "excerpt">("section");
-  const [composerQuote, setComposerQuote] = useState("");
-  const [composerBody, setComposerBody] = useState("");
+  const [composerSectionId, setComposerSectionId] = useState<string | null>(
+    () => seedDraft?.composerSectionId ?? null,
+  );
+  const [editingDraftId, setEditingDraftId] = useState<string | null>(
+    () => seedDraft?.editingDraftId ?? null,
+  );
+  const [composerAnchorType, setComposerAnchorType] = useState<"section" | "excerpt">(
+    () => seedDraft?.composerAnchorType ?? "section",
+  );
+  const [composerQuote, setComposerQuote] = useState(() => seedDraft?.composerQuote ?? "");
+  const [composerBody, setComposerBody] = useState(() => seedDraft?.composerBody ?? "");
+  const prevBriefIdRef = useRef<string>(brief.id);
+  const latestBriefRef = useRef({
+    id: brief.id,
+    latestRev: brief.latestRev,
+    approvalEffect: brief.approvalEffect,
+  });
+  latestBriefRef.current = {
+    id: brief.id,
+    latestRev: brief.latestRev,
+    approvalEffect: brief.approvalEffect,
+  };
 
   // Validation, conflict, and honest receipt state
   const [validationError, setValidationError] = useState("");
@@ -181,48 +294,101 @@ export function FolioReviewBriefCard({
   const [busyAnnotationId, setBusyAnnotationId] = useState<string | null>(null);
   const idempotencyRef = useRef<{ sig: string; key: string } | null>(null);
 
-  // Sync selectedRev when a different brief or newer rev arrives externally (without wiping drafts!)
+  // Reset explicit historical view and clear stale unstaged confirm when brief or revision changes.
   useEffect(() => {
-    setSelectedRev(brief.rev);
+    setViewedHistoricalRev(null);
+    setPendingUnstagedConfirmAction(null);
   }, [brief.id, brief.rev]);
 
-  // Reset drafts only when switching to a completely different brief ID
+  // Clear unstaged confirm whenever the user switches revision tabs (e.g. v2 -> v1 read-only).
   useEffect(() => {
+    setPendingUnstagedConfirmAction((prev) =>
+      prev && (prev.briefId !== brief.id || prev.rev !== selectedRev) ? null : prev,
+    );
+  }, [brief.id, selectedRev]);
+
+  // Reset drafts only when switching to a genuinely different brief ID (never wipe seeded initialDraft on mount!)
+  useEffect(() => {
+    if (prevBriefIdRef.current === brief.id) return;
+    prevBriefIdRef.current = brief.id;
     setDraftAnnotations([]);
     setDraftChoices({});
     setGeneralNote("");
+    setDraftBaseRev(brief.latestRev);
     setComposerSectionId(null);
     setEditingDraftId(null);
+    setComposerAnchorType("section");
+    setComposerQuote("");
+    setComposerBody("");
     setValidationError("");
     setMissingDecisionIds([]);
     setConflictError(null);
     setReceipt(null);
     setSelectedRejectTargetId("");
     setShowTargetPicker(false);
+    setPendingUnstagedConfirmAction(null);
+    setTerminalSubmitting(null);
+    pendingTerminalRef.current = null;
     idempotencyRef.current = null;
   }, [brief.id]);
 
-  // Load historical revision on demand when user clicks an older rev pill
+  // Load historical revision on demand when user clicks an older rev pill (isolated per siteKey!)
   const needsHistoricalFetch = selectedRev !== brief.rev;
   const historicalQuery = useQuery({
-    queryKey: ["folio", "review-brief", taskId, brief.id, selectedRev],
+    queryKey: ["folio", "review-brief", taskId, brief.id, selectedRev, { siteKey: effectiveCardSiteKey }],
     queryFn: () => fetchBriefDetail({ taskId, briefId: brief.id, rev: selectedRev }),
     enabled: needsHistoricalFetch,
     staleTime: 60_000,
     retry: false,
   });
 
+  useEffect(() => {
+    const resState = historicalQuery.data?.result?.state;
+    if (resState === "unauthorized" || resState === "forbidden" || resState === "missing_token") {
+      if (onAuthDeniedRef.current) {
+        onAuthDeniedRef.current(historicalQuery.data!.result.message);
+      } else {
+        setValidationError(historicalQuery.data!.result.message);
+      }
+    }
+  }, [historicalQuery.data?.result]);
+
   const activeBrief: FolioReviewBriefDetail =
-    needsHistoricalFetch && historicalQuery.data?.result.state === "ready"
+    needsHistoricalFetch && historicalQuery.data?.result?.state === "ready"
       ? historicalQuery.data.result.brief
       : brief;
 
-  const isHistorical = activeBrief.rev < brief.latestRev;
+  const isHistorical = selectedRev < brief.latestRev || activeBrief.rev < brief.latestRev;
   const isPendingReview = brief.status === "pending_review" && !isHistorical && !readOnly;
   const canAskOnly =
     !isHistorical &&
     !readOnly &&
     (brief.status === "approved" || brief.status === "informational");
+  const isTerminalLockedForBrief = (targetBriefId: string, targetRev: number): boolean =>
+    Boolean(
+      (pendingTerminalRef.current &&
+        pendingTerminalRef.current.briefId === targetBriefId &&
+        pendingTerminalRef.current.rev === targetRev) ||
+        (externalTerminalLockRef.current &&
+          externalTerminalLockRef.current.briefId === targetBriefId &&
+          externalTerminalLockRef.current.rev === targetRev),
+    );
+  const isTerminalSubmitting = Boolean(
+    (terminalSubmitting &&
+      terminalSubmitting.briefId === brief.id &&
+      terminalSubmitting.rev === brief.latestRev) ||
+      isTerminalLockedForBrief(brief.id, brief.latestRev),
+  );
+  const activeUnstagedConfirm =
+    !isHistorical &&
+    isPendingReview &&
+    pendingUnstagedConfirmAction &&
+    pendingUnstagedConfirmAction.briefId === activeBrief.id &&
+    pendingUnstagedConfirmAction.rev === activeBrief.rev
+      ? pendingUnstagedConfirmAction
+      : null;
+  const canToggleAnnotationStatus =
+    !readOnly && !isHistorical && !submitBlockedReason.trim() && !isTerminalSubmitting;
 
   // Initialize section open state for newly displayed revision
   useEffect(() => {
@@ -234,37 +400,160 @@ export function FolioReviewBriefCard({
         // Default: first section expanded on workbench/modal, compact collapsed on timeline unless 1 section
         initial[sec.id] = surface === "timeline" ? activeBrief.revision.sections.length === 1 : index === 0;
       }
+      if (composerSectionId && sec.id === composerSectionId) {
+        initial[sec.id] = true;
+      }
     });
     setOpenSections(initial);
   }, [activeBrief.id, activeBrief.rev, surface]);
 
-  // Report unsaved drafts upward to guard navigation in FolioScreen
+  // Report unsaved drafts upward (including unstaged section composer text) to guard navigation & tab close
   const draftSummary = useMemo(
     () =>
       summarizeUnsavedDraft({
         draftAnnotations,
         draftChoices,
         note: generalNote,
+        composerBody,
+        composerQuote,
       }),
-    [draftAnnotations, draftChoices, generalNote],
+    [draftAnnotations, draftChoices, generalNote, composerBody, composerQuote],
   );
+
+  // Sync draftBaseRev automatically when there are no local drafts; keep latched when drafts exist
+  // so upgrading v1 -> v2 NEVER silently submits old choices under the new expectedRev.
+  useEffect(() => {
+    if (!draftSummary.hasDraft && draftBaseRev !== brief.latestRev) {
+      setDraftBaseRev(brief.latestRev);
+    }
+  }, [draftSummary.hasDraft, draftBaseRev, brief.latestRev]);
+
+  const hasCrossRevMismatch = hasCrossRevisionDraftMismatch({
+    hasDraft: draftSummary.hasDraft,
+    draftBaseRev,
+    latestRev: brief.latestRev,
+  });
+  const effectiveSubmitBlock =
+    submitBlockedReason.trim() ||
+    (hasCrossRevMismatch
+      ? `简报已从 v${draftBaseRev} 更新至 v${brief.latestRev}，请先核对并确认应用或清空旧草稿后再提交。`
+      : "");
+  const isSubmitBlocked = Boolean(effectiveSubmitBlock);
+
+  const draftPartition = useMemo(
+    () => partitionDraftAnnotationsBySections(draftAnnotations, brief.revision.sections),
+    [draftAnnotations, brief.revision.sections],
+  );
+  const orphanedDraftAnnotations = hasCrossRevMismatch ? draftPartition.orphaned : [];
 
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
+  const onDraftSnapshotChangeRef = useRef(onDraftSnapshotChange);
+  onDraftSnapshotChangeRef.current = onDraftSnapshotChange;
+  const preserveDraftOnUnmountRef = useRef(preserveDraftOnUnmount);
+  preserveDraftOnUnmountRef.current = preserveDraftOnUnmount;
+
+  const buildCurrentSnapshot = useCallback(
+    (overrides?: Partial<ReviewBriefDraftSnapshot>): ReviewBriefDraftSnapshot => ({
+      briefId: overrides?.briefId ?? brief.id,
+      baseRev: overrides?.baseRev ?? draftBaseRev,
+      draftAnnotations: overrides?.draftAnnotations ?? draftAnnotations,
+      draftChoices: overrides?.draftChoices ?? draftChoices,
+      generalNote: overrides?.generalNote ?? generalNote,
+      composerSectionId:
+        overrides?.composerSectionId !== undefined ? overrides.composerSectionId : composerSectionId,
+      editingDraftId:
+        overrides?.editingDraftId !== undefined ? overrides.editingDraftId : editingDraftId,
+      composerAnchorType: overrides?.composerAnchorType ?? composerAnchorType,
+      composerQuote: overrides?.composerQuote ?? composerQuote,
+      composerBody: overrides?.composerBody ?? composerBody,
+    }),
+    [
+      brief.id,
+      draftBaseRev,
+      draftAnnotations,
+      draftChoices,
+      generalNote,
+      composerSectionId,
+      editingDraftId,
+      composerAnchorType,
+      composerQuote,
+      composerBody,
+    ],
+  );
+
+  const notifyDraftNow = useCallback(
+    (overrides?: { note?: string; composerBody?: string; composerQuote?: string }) => {
+      const nextNote = overrides?.note ?? generalNote;
+      const nextComposerBody = overrides?.composerBody ?? composerBody;
+      const nextComposerQuote = overrides?.composerQuote ?? composerQuote;
+      const next = summarizeUnsavedDraft({
+        draftAnnotations,
+        draftChoices,
+        note: nextNote,
+        composerBody: nextComposerBody,
+        composerQuote: nextComposerQuote,
+      });
+      onDraftChangeRef.current?.(next.hasDraft ? next : null);
+      onDraftSnapshotChangeRef.current?.(
+        next.hasDraft
+          ? buildCurrentSnapshot({
+              generalNote: nextNote,
+              composerBody: nextComposerBody,
+              composerQuote: nextComposerQuote,
+            })
+          : null,
+      );
+    },
+    [
+      draftAnnotations,
+      draftChoices,
+      generalNote,
+      composerBody,
+      composerQuote,
+      buildCurrentSnapshot,
+    ],
+  );
 
   useEffect(() => {
     onDraftChangeRef.current?.(draftSummary.hasDraft ? draftSummary : null);
+    onDraftSnapshotChangeRef.current?.(draftSummary.hasDraft ? buildCurrentSnapshot() : null);
   }, [
     draftSummary.hasDraft,
     draftSummary.annotationsCount,
     draftSummary.choicesCount,
     draftSummary.hasNote,
+    draftSummary.hasComposerDraft,
     draftSummary.summaryText,
+    draftBaseRev,
+    brief.id,
+    composerSectionId,
+    editingDraftId,
+    composerAnchorType,
+    composerQuote,
+    composerBody,
+    draftAnnotations,
+    draftChoices,
+    generalNote,
   ]);
+
+  const onActiveRevisionChangeRef = useRef(onActiveRevisionChange);
+  onActiveRevisionChangeRef.current = onActiveRevisionChange;
+
+  useEffect(() => {
+    onActiveRevisionChangeRef.current?.({
+      briefId: activeBrief.id,
+      rev: activeBrief.rev,
+      title: activeBrief.revision.title || activeBrief.title,
+      isHistorical,
+    });
+  }, [activeBrief.id, activeBrief.rev, activeBrief.revision.title, activeBrief.title, isHistorical]);
 
   useEffect(() => {
     return () => {
-      onDraftChangeRef.current?.(null);
+      if (!preserveDraftOnUnmountRef.current) {
+        onDraftChangeRef.current?.(null);
+      }
     };
   }, []);
 
@@ -275,8 +564,407 @@ export function FolioReviewBriefCard({
     }
   }, [siteUrl, taskId]);
 
+  function annotationFingerprint(ann: DraftReviewAnnotation): string {
+    return JSON.stringify([ann.anchorType, ann.sectionId, ann.quote.trim(), ann.body.trim()]);
+  }
+
+  type DecideMutationPayload = {
+    action: FolioReviewBriefAction;
+    requestBriefId: string;
+    requestRev: number;
+    requestApprovalEffect: string | null | undefined;
+    requestTitle: string;
+    requestStageName: string;
+    expectedStageId: string | null;
+    expectedRunId: string | null;
+    expectedStatus: string;
+    idempotencyKey: string;
+    choices: Array<{ decisionId: string; optionId: string; note?: string }>;
+    annotations: Array<{
+      anchorType: "section" | "excerpt";
+      sectionId: string | null;
+      quote?: string;
+      body: string;
+    }>;
+    sentDraftAnnotationSnapshot: Record<string, string>;
+    sentChoices: Record<string, DraftDecisionSelection>;
+    note: string;
+    targetStageId: string;
+    expectedApiUrl?: string;
+    requestSiteKey: string;
+    hadUnstagedComposer: boolean;
+  };
+
+  const draftAnnotationsRef = useRef(draftAnnotations);
+  draftAnnotationsRef.current = draftAnnotations;
+  const draftChoicesRef = useRef(draftChoices);
+  draftChoicesRef.current = draftChoices;
+  const generalNoteRef = useRef(generalNote);
+  generalNoteRef.current = generalNote;
+  const composerBodyRef = useRef(composerBody);
+  composerBodyRef.current = composerBody;
+  const composerQuoteRef = useRef(composerQuote);
+  composerQuoteRef.current = composerQuote;
+  const editingDraftIdRef = useRef(editingDraftId);
+  editingDraftIdRef.current = editingDraftId;
+
   const decideMutation = useMutation({
-    mutationFn: async (action: FolioReviewBriefAction) => {
+    mutationFn: async (payload: DecideMutationPayload) => {
+      const isTerminalPayload = payload.action === "approve" || payload.action === "reject";
+      try {
+        const response = await decideRpc({
+          taskId,
+          briefId: payload.requestBriefId,
+          action: payload.action,
+          expectedStageId: payload.expectedStageId,
+          expectedRunId: payload.expectedRunId,
+          expectedRev: payload.requestRev,
+          expectedStatus: payload.expectedStatus,
+          idempotencyKey: payload.idempotencyKey,
+          ...(payload.expectedApiUrl ? { expectedApiUrl: payload.expectedApiUrl } : {}),
+          ...(payload.choices.length > 0 ? { choices: payload.choices } : {}),
+          ...(payload.annotations.length > 0 ? { annotations: payload.annotations } : {}),
+          ...(payload.note.trim() ? { note: payload.note.trim() } : {}),
+          ...(payload.targetStageId ? { targetStageId: payload.targetStageId } : {}),
+        });
+        const res = response.result;
+        const isAuthDenial =
+          res.state === "unauthorized" ||
+          res.state === "forbidden" ||
+          res.state === "missing_token";
+        if (isAuthDenial) {
+          // Report auth denial ONCE at the RPC completion boundary for ALL actions
+          // (approve, reject, AND ask) so cross-pane `move()` unmounts never drop 401/403/missing_token!
+          onAuthDeniedResultRef.current?.(res.message, payload.requestSiteKey);
+        }
+        // Run terminal session completion inside mutationFn so cross-pane `move()` unmounts
+        // (which detach TanStack Query MutationObserver callbacks) STILL clear the lock,
+        // deliver the honest receipt, and preserve/clear drafts reliably!
+        if (isTerminalPayload) {
+          if (res.state === "ok") {
+            const baseReceipt = formatReviewDecisionReceipt({
+              action: payload.action,
+              approvalEffect: payload.requestApprovalEffect,
+              taskStatus: res.taskStatus,
+              continuation: res.continuation,
+              notification: res.notification,
+            });
+            onTerminalCompleteRef.current?.({
+              briefId: payload.requestBriefId,
+              rev: payload.requestRev,
+              siteKey: payload.requestSiteKey,
+              action: payload.action as "approve" | "reject",
+              ok: true,
+              title: payload.requestTitle,
+              stageName: payload.requestStageName,
+              receipt: baseReceipt,
+              remainingDraft: null,
+            });
+          } else {
+            onTerminalCompleteRef.current?.({
+              briefId: payload.requestBriefId,
+              rev: payload.requestRev,
+              siteKey: payload.requestSiteKey,
+              action: payload.action as "approve" | "reject",
+              ok: false,
+              title: payload.requestTitle,
+              stageName: payload.requestStageName,
+              ...(isAuthDenial && !onAuthDeniedResultRef.current
+                ? { authDeniedMessage: res.message }
+                : {}),
+            });
+          }
+        }
+        return response;
+      } catch (error) {
+        if (isTerminalPayload) {
+          onTerminalCompleteRef.current?.({
+            briefId: payload.requestBriefId,
+            rev: payload.requestRev,
+            siteKey: payload.requestSiteKey,
+            action: payload.action as "approve" | "reject",
+            ok: false,
+            title: payload.requestTitle,
+            stageName: payload.requestStageName,
+          });
+        }
+        throw error;
+      }
+    },
+    onSuccess: (response, payload) => {
+      // Strictly compare against the latest live brief ref so a late response for v1/brf_A
+      // NEVER wipes drafts, sets errors, or overwrites state for v2/brf_B!
+      const matchesCurrent =
+        latestBriefRef.current.id === payload.requestBriefId &&
+        latestBriefRef.current.latestRev === payload.requestRev;
+
+      const isTerminalPayload = payload.action === "approve" || payload.action === "reject";
+      if (
+        isTerminalPayload &&
+        pendingTerminalRef.current?.briefId === payload.requestBriefId &&
+        pendingTerminalRef.current?.rev === payload.requestRev
+      ) {
+        pendingTerminalRef.current = null;
+        setTerminalSubmitting(null);
+      }
+
+      if (
+        response.result.state === "unauthorized" ||
+        response.result.state === "forbidden" ||
+        response.result.state === "missing_token"
+      ) {
+        if (!onAuthDeniedResultRef.current && matchesCurrent) {
+          if (onAuthDeniedRef.current) {
+            onAuthDeniedRef.current(response.result.message);
+          } else {
+            setValidationError(response.result.message);
+          }
+        }
+        return;
+      }
+
+      if (response.result.state === "ok") {
+        // Compute remaining drafts preserving ANY new edits made while a non-terminal request was in flight.
+        const remainingAnnotations = draftAnnotationsRef.current.filter((item) => {
+          const sentFp = payload.sentDraftAnnotationSnapshot[item.id];
+          return sentFp === undefined || annotationFingerprint(item) !== sentFp;
+        });
+        const remainingChoices: Record<string, DraftDecisionSelection> = {};
+        for (const [decId, sel] of Object.entries(draftChoicesRef.current)) {
+          const sentSel = payload.sentChoices[decId];
+          if (!sentSel || sentSel.optionId !== sel.optionId || sentSel.note !== sel.note) {
+            remainingChoices[decId] = sel;
+          }
+        }
+        const remainingNote = generalNoteRef.current === payload.note ? "" : generalNoteRef.current;
+        const hasRemainingMidFlightDrafts =
+          remainingAnnotations.length > 0 ||
+          Object.values(remainingChoices).some((c) => Boolean(c.optionId.trim())) ||
+          remainingNote.trim().length > 0;
+        const keptUnstagedForAsk = payload.action === "ask" && payload.hadUnstagedComposer;
+
+        const baseReceipt = formatReviewDecisionReceipt({
+          action: payload.action,
+          approvalEffect: payload.requestApprovalEffect,
+          taskStatus: response.result.taskStatus,
+          continuation: response.result.continuation,
+          notification: response.result.notification,
+        });
+        const extraNotes: string[] = [];
+        if (keptUnstagedForAsk) extraNotes.push("未暂存批注仍保留在编辑框中");
+        if (hasRemainingMidFlightDrafts) extraNotes.push("请求期间新增的本地修改未随本次发送，已保留");
+        const nextReceipt: ReviewDecisionReceipt =
+          extraNotes.length > 0
+            ? { ...baseReceipt, secondary: `${baseReceipt.secondary} · ${extraNotes.join(" · ")}` }
+            : baseReceipt;
+        const receiptMeta: ReviewBriefReceiptMeta = {
+          briefId: payload.requestBriefId,
+          rev: payload.requestRev,
+          title: payload.requestTitle,
+          stageName: payload.requestStageName,
+        };
+
+        const effectiveComposerBody = payload.action === "ask" ? composerBodyRef.current : "";
+        const effectiveComposerQuote = payload.action === "ask" ? composerQuoteRef.current : "";
+        const editingIdNow = editingDraftIdRef.current;
+        const editingDraftRemoved =
+          Boolean(editingIdNow) && !remainingAnnotations.some((item) => item.id === editingIdNow);
+        const nextEditingDraftId =
+          payload.action !== "ask" || editingDraftRemoved ? null : editingIdNow;
+        const remainingSummary = summarizeUnsavedDraft({
+          draftAnnotations: remainingAnnotations,
+          draftChoices: remainingChoices,
+          note: remainingNote,
+          composerBody: effectiveComposerBody,
+          composerQuote: effectiveComposerQuote,
+        });
+        const remainingSnapshot = remainingSummary.hasDraft
+          ? buildCurrentSnapshot({
+              briefId: payload.requestBriefId,
+              baseRev: payload.requestRev,
+              draftAnnotations: remainingAnnotations,
+              draftChoices: remainingChoices,
+              generalNote: remainingNote,
+              composerBody: effectiveComposerBody,
+              composerQuote: effectiveComposerQuote,
+              editingDraftId: nextEditingDraftId,
+              ...(payload.action !== "ask" ? { composerSectionId: null } : {}),
+            })
+          : null;
+
+        if (isTerminalPayload && matchesCurrent) {
+          onTerminalCompleteRef.current?.({
+            briefId: payload.requestBriefId,
+            rev: payload.requestRev,
+            siteKey: payload.requestSiteKey,
+            action: payload.action as "approve" | "reject",
+            ok: true,
+            title: payload.requestTitle,
+            stageName: payload.requestStageName,
+            receipt: nextReceipt,
+            remainingDraft: remainingSnapshot,
+          });
+        }
+
+        if (matchesCurrent) {
+          idempotencyRef.current = null;
+          setConflictError(null);
+          setValidationError("");
+          setMissingDecisionIds([]);
+          setPendingUnstagedConfirmAction(null);
+          setDraftAnnotations(remainingAnnotations);
+          setDraftChoices(remainingChoices);
+          setGeneralNote(remainingNote);
+          setDraftBaseRev(payload.requestRev);
+          if (editingDraftRemoved) {
+            setEditingDraftId(null);
+          }
+          setReceipt(nextReceipt);
+          onDraftChangeRef.current?.(remainingSummary.hasDraft ? remainingSummary : null);
+          onDraftSnapshotChangeRef.current?.(remainingSnapshot);
+          onDecided?.(nextReceipt, payload.action);
+        }
+        onReceipt?.(nextReceipt, payload.action, receiptMeta);
+        void invalidateFolioReviewQueries(queryClient, taskId);
+        return;
+      }
+      if (isTerminalPayload) {
+        onTerminalCompleteRef.current?.({
+          briefId: payload.requestBriefId,
+          rev: payload.requestRev,
+          siteKey: payload.requestSiteKey,
+          action: payload.action as "approve" | "reject",
+          ok: false,
+          title: payload.requestTitle,
+          stageName: payload.requestStageName,
+        });
+      }
+      if (!matchesCurrent) {
+        return;
+      }
+      if (response.result.state === "conflict") {
+        // Reset idempotency key so resubmitting after refresh generates a fresh key; NEVER clear drafts!
+        idempotencyRef.current = null;
+        const code =
+          "code" in response.result && typeof response.result.code === "string"
+            ? response.result.code
+            : "conflict";
+        setConflictError({
+          code,
+          message: response.result.message,
+        });
+        return;
+      }
+      // Network/auth/validation failure: NEVER clear drafts and keep idempotencyKey for safe retry!
+      setValidationError(response.result.message);
+    },
+    onError: (error: unknown, payload: DecideMutationPayload) => {
+      const isTerminalPayload = payload.action === "approve" || payload.action === "reject";
+      if (isTerminalPayload) {
+        if (
+          pendingTerminalRef.current?.briefId === payload.requestBriefId &&
+          pendingTerminalRef.current?.rev === payload.requestRev
+        ) {
+          pendingTerminalRef.current = null;
+          setTerminalSubmitting(null);
+        }
+        onTerminalCompleteRef.current?.({
+          briefId: payload.requestBriefId,
+          rev: payload.requestRev,
+          siteKey: payload.requestSiteKey,
+          action: payload.action as "approve" | "reject",
+          ok: false,
+          title: payload.requestTitle,
+          stageName: payload.requestStageName,
+        });
+      }
+      const matchesCurrent =
+        latestBriefRef.current.id === payload.requestBriefId &&
+        latestBriefRef.current.latestRev === payload.requestRev;
+      if (!matchesCurrent) return;
+      setValidationError(error instanceof Error ? error.message : "提交失败，请检查网络连接后重试。");
+    },
+  });
+
+  const handleSubmitAction = useCallback(
+    (
+      action: FolioReviewBriefAction,
+      options?: { discardUnstagedComposer?: boolean; expectedBriefId?: string; expectedRev?: number },
+    ) => {
+      if (isTerminalLockedForBrief(brief.id, brief.latestRev)) {
+        return;
+      }
+      const liveSelectedRev = selectedRevRef.current;
+      const liveLatestRev = latestBriefRef.current.latestRev;
+      if (
+        readOnly ||
+        isHistorical ||
+        needsHistoricalFetch ||
+        liveSelectedRev !== liveLatestRev ||
+        selectedRev !== brief.latestRev ||
+        activeBrief.rev !== brief.latestRev
+      ) {
+        const displayRev = liveSelectedRev < liveLatestRev ? liveSelectedRev : activeBrief.rev;
+        setPendingUnstagedConfirmAction(null);
+        setValidationError(`历史修订 v${displayRev} 仅供只读查看，请切回最新修订 v${liveLatestRev} 后再操作。`);
+        return;
+      }
+      if (
+        (options?.expectedBriefId !== undefined && options.expectedBriefId !== brief.id) ||
+        (options?.expectedRev !== undefined && options.expectedRev !== activeBrief.rev)
+      ) {
+        setPendingUnstagedConfirmAction(null);
+        setValidationError("简报修订已切换，请重新核对后再提交。");
+        return;
+      }
+      if ((action === "approve" || action === "reject") && brief.status !== "pending_review") {
+        setPendingUnstagedConfirmAction(null);
+        return;
+      }
+      setValidationError("");
+      setMissingDecisionIds([]);
+      setConflictError(null);
+      setReceipt(null);
+      if (effectiveSubmitBlock) {
+        setValidationError(effectiveSubmitBlock);
+        return;
+      }
+      const hasUnstagedComposer = Boolean(composerBody.trim() || composerQuote.trim());
+      // Terminal actions (approve/reject) unmount the editor on success, so block and require
+      // explicit staging or discard confirmation bound to the exact `(briefId, rev)`.
+      if (
+        (action === "approve" || action === "reject") &&
+        hasUnstagedComposer &&
+        !options?.discardUnstagedComposer
+      ) {
+        setPendingUnstagedConfirmAction({ action, briefId: brief.id, rev: activeBrief.rev });
+        return;
+      }
+      const check = validateReviewDecisionSubmit({
+        action,
+        brief: activeBrief,
+        draftAnnotations,
+        draftChoices,
+        note: generalNote,
+      });
+      if (!check.ok) {
+        setValidationError(check.message);
+        if (check.missingDecisionIds) setMissingDecisionIds(check.missingDecisionIds);
+        return;
+      }
+
+      if (options?.discardUnstagedComposer) {
+        setPendingUnstagedConfirmAction(null);
+        setComposerSectionId(null);
+        setEditingDraftId(null);
+        setComposerQuote("");
+        setComposerBody("");
+        composerQuoteRef.current = "";
+        composerBodyRef.current = "";
+      } else {
+        setPendingUnstagedConfirmAction(null);
+      }
+
       const choices = activeBrief.revision.decisions
         .map((dec) => {
           const picked = draftChoices[dec.id];
@@ -288,6 +976,15 @@ export function FolioReviewBriefCard({
           };
         })
         .filter((item): item is { decisionId: string; optionId: string; note?: string } => item !== null);
+
+      const sentDraftAnnotationSnapshot: Record<string, string> = {};
+      for (const draft of draftAnnotations) {
+        sentDraftAnnotationSnapshot[draft.id] = annotationFingerprint(draft);
+      }
+      const sentChoices: Record<string, DraftDecisionSelection> = {};
+      for (const [decId, sel] of Object.entries(draftChoices)) {
+        sentChoices[decId] = { optionId: sel.optionId, note: sel.note };
+      }
 
       const annotations = draftAnnotations.map((draft) => ({
         anchorType: draft.anchorType,
@@ -318,103 +1015,101 @@ export function FolioReviewBriefCard({
         idempotencyRef.current = { sig, key: createReviewIdempotencyKey(`folio_${action}`) };
       }
 
-      return decideRpc({
-        taskId,
-        briefId: brief.id,
+      if (action === "approve" || action === "reject") {
+        // Freeze ALL draft editing across both current mount and cross-pane `move()` remounts!
+        const lock: ReviewTerminalLock = {
+          briefId: brief.id,
+          rev: brief.latestRev,
+          action,
+          startedAt: Date.now(),
+        };
+        pendingTerminalRef.current = lock;
+        setTerminalSubmitting(lock);
+        onTerminalLockChangeRef.current?.(lock);
+      }
+
+      decideMutation.mutate({
         action,
+        requestBriefId: brief.id,
+        requestRev: brief.latestRev,
+        requestApprovalEffect: brief.approvalEffect,
+        requestTitle: brief.revision.title || brief.title,
+        requestStageName: brief.stageName ?? "",
         expectedStageId,
         expectedRunId,
-        expectedRev: brief.latestRev,
         expectedStatus: brief.status,
         idempotencyKey: idempotencyRef.current.key,
-        ...(choices.length > 0 ? { choices } : {}),
-        ...(annotations.length > 0 ? { annotations } : {}),
-        ...(generalNote.trim() ? { note: generalNote.trim() } : {}),
-        ...(targetStageForAction ? { targetStageId: targetStageForAction } : {}),
-      });
-    },
-    onSuccess: (response, action) => {
-      if (response.result.state === "ok") {
-        idempotencyRef.current = null;
-        setConflictError(null);
-        setValidationError("");
-        setMissingDecisionIds([]);
-        setDraftAnnotations([]);
-        setDraftChoices({});
-        setGeneralNote("");
-        setComposerSectionId(null);
-        setEditingDraftId(null);
-        const nextReceipt = formatReviewDecisionReceipt({
-          action,
-          approvalEffect: brief.approvalEffect,
-          taskStatus: response.result.taskStatus,
-          continuation: response.result.continuation,
-          notification: response.result.notification,
-        });
-        setReceipt(nextReceipt);
-        onReceipt?.(nextReceipt, action);
-        void invalidateFolioReviewQueries(queryClient, taskId);
-        onDecided?.(nextReceipt, action);
-        return;
-      }
-      if (response.result.state === "conflict") {
-        // Reset idempotency key so resubmitting after refresh generates a fresh key; NEVER clear drafts!
-        idempotencyRef.current = null;
-        const code =
-          "code" in response.result && typeof response.result.code === "string"
-            ? response.result.code
-            : "conflict";
-        setConflictError({
-          code,
-          message: response.result.message,
-        });
-        return;
-      }
-      // Network/auth/validation failure: NEVER clear drafts and keep idempotencyKey for safe retry!
-      setValidationError(response.result.message);
-    },
-    onError: (error: unknown) => {
-      setValidationError(error instanceof Error ? error.message : "提交失败，请检查网络连接后重试。");
-    },
-  });
-
-  const handleSubmitAction = useCallback(
-    (action: FolioReviewBriefAction) => {
-      setValidationError("");
-      setMissingDecisionIds([]);
-      setConflictError(null);
-      setReceipt(null);
-      const check = validateReviewDecisionSubmit({
-        action,
-        brief: activeBrief,
-        draftAnnotations,
-        draftChoices,
+        choices,
+        annotations,
+        sentDraftAnnotationSnapshot,
+        sentChoices,
         note: generalNote,
+        targetStageId: targetStageForAction,
+        ...(explicitApiSiteKey ? { expectedApiUrl: explicitApiSiteKey } : {}),
+        requestSiteKey: explicitApiSiteKey,
+        hadUnstagedComposer: options?.discardUnstagedComposer ? false : hasUnstagedComposer,
       });
-      if (!check.ok) {
-        setValidationError(check.message);
-        if (check.missingDecisionIds) setMissingDecisionIds(check.missingDecisionIds);
-        return;
-      }
-      decideMutation.mutate(action);
     },
-    [activeBrief, draftAnnotations, draftChoices, generalNote, decideMutation],
+    [
+      activeBrief,
+      brief.id,
+      brief.latestRev,
+      brief.approvalEffect,
+      brief.title,
+      brief.revision.title,
+      brief.stageName,
+      brief.taskStageId,
+      brief.activeRunId,
+      brief.status,
+      readOnly,
+      isHistorical,
+      needsHistoricalFetch,
+      selectedRev,
+      explicitApiSiteKey,
+      taskId,
+      taskCurrentStageId,
+      taskCurrentRunId,
+      selectedRejectTargetId,
+      draftAnnotations,
+      draftChoices,
+      generalNote,
+      composerBody,
+      composerQuote,
+      decideMutation,
+      effectiveSubmitBlock,
+    ],
   );
 
   const handleToggleAnnotationStatus = useCallback(
     async (ann: FolioReviewBriefAnnotation) => {
+      if (!canToggleAnnotationStatus) return;
       setAnnotationActionError("");
       setBusyAnnotationId(ann.id);
       const nextStatus = ann.status === "open" ? "addressed" : "open";
+      const requestSiteKey = explicitApiSiteKey;
+      const tabAuthReporter = onAuthDeniedResultRef.current;
       try {
         const res = await updateAnnotationStatusRpc({
           taskId,
           briefId: brief.id,
           annotationId: ann.id,
           status: nextStatus,
+          ...(requestSiteKey ? { expectedApiUrl: requestSiteKey } : {}),
         });
         if (res.result.state === "ok") {
           await invalidateFolioReviewQueries(queryClient, taskId);
+        } else if (
+          res.result.state === "unauthorized" ||
+          res.result.state === "forbidden" ||
+          res.result.state === "missing_token"
+        ) {
+          if (tabAuthReporter) {
+            tabAuthReporter(res.result.message, requestSiteKey);
+          } else if (onAuthDeniedRef.current) {
+            onAuthDeniedRef.current(res.result.message);
+          } else {
+            setAnnotationActionError(res.result.message);
+          }
         } else {
           setAnnotationActionError(res.result.message);
         }
@@ -424,11 +1119,14 @@ export function FolioReviewBriefCard({
         setBusyAnnotationId(null);
       }
     },
-    [updateAnnotationStatusRpc, taskId, brief.id, queryClient],
+    [canToggleAnnotationStatus, updateAnnotationStatusRpc, taskId, brief.id, explicitApiSiteKey, queryClient],
   );
 
   const openSectionComposer = useCallback(
     (sectionId: string, existingDraft?: DraftReviewAnnotation) => {
+      if (isTerminalLockedForBrief(brief.id, brief.latestRev)) {
+        return;
+      }
       setOpenSections((prev) => ({ ...prev, [sectionId]: true }));
       setComposerSectionId(sectionId);
       if (existingDraft) {
@@ -454,6 +1152,9 @@ export function FolioReviewBriefCard({
 
   const handleSaveDraftAnnotation = useCallback(
     (sectionId: string, sectionHeading: string) => {
+      if (isTerminalLockedForBrief(brief.id, brief.latestRev)) {
+        return;
+      }
       const trimmedBody = composerBody.trim();
       if (!trimmedBody) {
         setValidationError("请先填写批注内容再暂存草稿。");
@@ -464,9 +1165,9 @@ export function FolioReviewBriefCard({
         return;
       }
       setValidationError("");
-      if (editingDraftId) {
-        setDraftAnnotations((prev) =>
-          prev.map((item) =>
+      setDraftAnnotations((prev) => {
+        if (editingDraftId && prev.some((item) => item.id === editingDraftId)) {
+          return prev.map((item) =>
             item.id === editingDraftId
               ? {
                   ...item,
@@ -475,10 +1176,9 @@ export function FolioReviewBriefCard({
                   body: trimmedBody,
                 }
               : item,
-          ),
-        );
-      } else {
-        setDraftAnnotations((prev) => [
+          );
+        }
+        return [
           ...prev,
           {
             id: `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
@@ -488,23 +1188,26 @@ export function FolioReviewBriefCard({
             quote: composerAnchorType === "excerpt" ? composerQuote.trim() : "",
             body: trimmedBody,
           },
-        ]);
-      }
+        ];
+      });
       setComposerSectionId(null);
       setEditingDraftId(null);
       setComposerQuote("");
       setComposerBody("");
     },
-    [composerAnchorType, composerQuote, composerBody, editingDraftId],
+    [brief.id, brief.latestRev, composerAnchorType, composerQuote, composerBody, editingDraftId],
   );
 
   const handleDeleteDraftAnnotation = useCallback((draftId: string) => {
+    if (isTerminalLockedForBrief(brief.id, brief.latestRev)) {
+      return;
+    }
     setDraftAnnotations((prev) => prev.filter((item) => item.id !== draftId));
     if (editingDraftId === draftId) {
       setEditingDraftId(null);
       setComposerSectionId(null);
     }
-  }, [editingDraftId]);
+  }, [brief.id, brief.latestRev, editingDraftId]);
 
   const annotationCounts = useMemo(
     () => countBriefAnnotations(activeBrief.annotations),
@@ -661,7 +1364,12 @@ export function FolioReviewBriefCard({
                     key={revItem.rev}
                     accessibilityRole="button"
                     accessibilityState={{ selected: active }}
-                    onPress={() => setSelectedRev(revItem.rev)}
+                    onPress={() => {
+                      const nextRev = revItem.rev === brief.rev ? null : revItem.rev;
+                      selectedRevRef.current = revItem.rev;
+                      setViewedHistoricalRev(nextRev);
+                      if (nextRev !== null) setPendingUnstagedConfirmAction(null);
+                    }}
                     style={{
                       minHeight: compact ? 44 : chipMinH - 4,
                       paddingHorizontal: 10,
@@ -773,7 +1481,10 @@ export function FolioReviewBriefCard({
           </View>
           <Pressable
             accessibilityRole="button"
-            onPress={() => setSelectedRev(brief.latestRev)}
+            onPress={() => {
+              selectedRevRef.current = brief.latestRev;
+              setViewedHistoricalRev(null);
+            }}
             style={{
               minHeight: btnMinH,
               paddingHorizontal: 12,
@@ -818,12 +1529,14 @@ export function FolioReviewBriefCard({
       {/* Visual attachments preview (HTML sandbox + image gallery A/B + file/deleted rows) */}
       <FolioVisualAttachments
         taskId={taskId}
+        siteKey={effectiveCardSiteKey}
         attachmentIds={activeBrief.revision.attachmentIds}
         attachments={activeBrief.revision.attachments}
         defaultHtmlExpanded={htmlDefaultOpen}
         surface={surface}
         theme={theme}
         compact={compact}
+        lightboxCompact={lightboxCompact}
         onOpenFolio={openFolioExternal}
       />
 
@@ -920,6 +1633,7 @@ export function FolioReviewBriefCard({
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel={`给分节 ${section.heading} 添加批注`}
+                        disabled={isTerminalSubmitting}
                         onPress={() => openSectionComposer(section.id)}
                         style={{
                           minHeight: compact ? 44 : 26,
@@ -929,6 +1643,7 @@ export function FolioReviewBriefCard({
                           borderWidth: 1,
                           borderColor: theme.colors.border,
                           backgroundColor: theme.colors.surface1,
+                          opacity: isTerminalSubmitting ? 0.45 : 1,
                         }}
                       >
                         <Text style={{ color: theme.colors.accent, fontSize: smFont - 0.5, fontWeight: "600" }}>
@@ -1006,7 +1721,7 @@ export function FolioReviewBriefCard({
                               {ann.shortId} · v{ann.rev} {ann.anchorType === "excerpt" ? "摘录" : "分节"} ·{" "}
                               {isOpenAnn ? "未闭环" : "已解决"}
                             </Text>
-                            {!readOnly ? (
+                            {canToggleAnnotationStatus ? (
                               <Pressable
                                 accessibilityRole="button"
                                 disabled={busyAnnotationId === ann.id}
@@ -1084,8 +1799,9 @@ export function FolioReviewBriefCard({
                             <View style={{ flexDirection: "row", gap: 8 }}>
                               <Pressable
                                 accessibilityRole="button"
+                                disabled={isTerminalSubmitting}
                                 onPress={() => openSectionComposer(section.id, draft)}
-                                style={{ minHeight: 24, justifyContent: "center" }}
+                                style={{ minHeight: 24, justifyContent: "center", opacity: isTerminalSubmitting ? 0.45 : 1 }}
                               >
                                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, smFont - 1) }}>
                                   编辑
@@ -1093,8 +1809,9 @@ export function FolioReviewBriefCard({
                               </Pressable>
                               <Pressable
                                 accessibilityRole="button"
+                                disabled={isTerminalSubmitting}
                                 onPress={() => handleDeleteDraftAnnotation(draft.id)}
-                                style={{ minHeight: 24, justifyContent: "center" }}
+                                style={{ minHeight: 24, justifyContent: "center", opacity: isTerminalSubmitting ? 0.45 : 1 }}
                               >
                                 <Text style={{ color: theme.colors.statusDanger, fontSize: Math.max(10, smFont - 1) }}>
                                   删除
@@ -1115,6 +1832,7 @@ export function FolioReviewBriefCard({
                           <View style={{ flexDirection: "row", gap: 8, marginTop: 2 }}>
                             <Pressable
                               accessibilityRole="button"
+                              disabled={isTerminalSubmitting}
                               onPress={() => openSectionComposer(section.id, draft)}
                               style={{
                                 flex: 1,
@@ -1125,6 +1843,7 @@ export function FolioReviewBriefCard({
                                 borderWidth: 1,
                                 borderColor: theme.colors.border,
                                 backgroundColor: theme.colors.surface0,
+                                opacity: isTerminalSubmitting ? 0.45 : 1,
                               }}
                             >
                               <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "500" }}>
@@ -1133,6 +1852,7 @@ export function FolioReviewBriefCard({
                             </Pressable>
                             <Pressable
                               accessibilityRole="button"
+                              disabled={isTerminalSubmitting}
                               onPress={() => handleDeleteDraftAnnotation(draft.id)}
                               style={{
                                 flex: 1,
@@ -1143,6 +1863,7 @@ export function FolioReviewBriefCard({
                                 borderWidth: 1,
                                 borderColor: theme.colors.border,
                                 backgroundColor: theme.colors.surface0,
+                                opacity: isTerminalSubmitting ? 0.45 : 1,
                               }}
                             >
                               <Text style={{ color: theme.colors.statusDanger, fontSize: smFont, fontWeight: "500" }}>
@@ -1189,13 +1910,18 @@ export function FolioReviewBriefCard({
                                 <Pressable
                                   key={modeOpt.id}
                                   accessibilityRole="button"
-                                  onPress={() => setComposerAnchorType(modeOpt.id)}
+                                  disabled={isTerminalSubmitting}
+                                  onPress={() => {
+                                    if (isTerminalSubmitting) return;
+                                    setComposerAnchorType(modeOpt.id);
+                                  }}
                                   style={{
                                     minHeight: compact ? 44 : 24,
                                     paddingHorizontal: 10,
                                     justifyContent: "center",
                                     borderRadius: 4,
                                     backgroundColor: active ? theme.colors.surface2 : "transparent",
+                                    opacity: isTerminalSubmitting ? 0.45 : 1,
                                   }}
                                 >
                                   <Text
@@ -1215,7 +1941,9 @@ export function FolioReviewBriefCard({
                           {Platform.OS === "web" && composerAnchorType === "excerpt" ? (
                             <Pressable
                               accessibilityRole="button"
+                              disabled={isTerminalSubmitting}
                               onPress={() => {
+                                if (isTerminalSubmitting) return;
                                 const text = readWebSelectionText();
                                 if (text) setComposerQuote(text);
                               }}
@@ -1227,6 +1955,7 @@ export function FolioReviewBriefCard({
                                 borderWidth: 1,
                                 borderColor: theme.colors.border,
                                 backgroundColor: theme.colors.surface0,
+                                opacity: isTerminalSubmitting ? 0.45 : 1,
                               }}
                             >
                               <Text style={{ color: theme.colors.accent, fontSize: Math.max(10, smFont - 1) }}>
@@ -1239,7 +1968,12 @@ export function FolioReviewBriefCard({
                         {composerAnchorType === "excerpt" ? (
                           <TextInput
                             value={composerQuote}
-                            onChangeText={setComposerQuote}
+                            editable={!isTerminalSubmitting}
+                            onChangeText={(text) => {
+                              if (isTerminalSubmitting) return;
+                              setComposerQuote(text);
+                              notifyDraftNow({ composerQuote: text });
+                            }}
                             placeholder="粘贴或读取要引用的原文摘录片段…"
                             placeholderTextColor={theme.colors.foregroundMuted}
                             style={{
@@ -1257,7 +1991,12 @@ export function FolioReviewBriefCard({
 
                         <TextInput
                           value={composerBody}
-                          onChangeText={setComposerBody}
+                          editable={!isTerminalSubmitting}
+                          onChangeText={(text) => {
+                            if (isTerminalSubmitting) return;
+                            setComposerBody(text);
+                            notifyDraftNow({ composerBody: text });
+                          }}
                           placeholder="输入批注草稿（提交打回或追问时随表单原子发送）…"
                           placeholderTextColor={theme.colors.foregroundMuted}
                           multiline
@@ -1278,9 +2017,14 @@ export function FolioReviewBriefCard({
                         <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
                           <Pressable
                             accessibilityRole="button"
+                            disabled={isTerminalSubmitting}
                             onPress={() => {
+                              if (isTerminalSubmitting) return;
                               setComposerSectionId(null);
                               setEditingDraftId(null);
+                              setComposerQuote("");
+                              setComposerBody("");
+                              notifyDraftNow({ composerBody: "", composerQuote: "" });
                             }}
                             style={{
                               minHeight: btnMinH,
@@ -1290,12 +2034,14 @@ export function FolioReviewBriefCard({
                               borderWidth: 1,
                               borderColor: theme.colors.border,
                               backgroundColor: theme.colors.surface0,
+                              opacity: isTerminalSubmitting ? 0.45 : 1,
                             }}
                           >
                             <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont }}>取消</Text>
                           </Pressable>
                           <Pressable
                             accessibilityRole="button"
+                            disabled={isTerminalSubmitting}
                             onPress={() => handleSaveDraftAnnotation(section.id, section.heading)}
                             style={{
                               minHeight: btnMinH,
@@ -1305,6 +2051,7 @@ export function FolioReviewBriefCard({
                               borderWidth: 1,
                               borderColor: theme.colors.accent,
                               backgroundColor: theme.colors.surface2,
+                              opacity: isTerminalSubmitting ? 0.45 : 1,
                             }}
                           >
                             <Text style={{ color: theme.colors.accent, fontSize: smFont, fontWeight: "600" }}>
@@ -1355,7 +2102,7 @@ export function FolioReviewBriefCard({
                       {ann.shortId} · v{ann.rev} {ann.sectionHeading ? `· ${ann.sectionHeading}` : ""} ·{" "}
                       {isOpenAnn ? "未闭环" : "已解决"}
                     </Text>
-                    {!readOnly ? (
+                    {canToggleAnnotationStatus ? (
                       <Pressable
                         accessibilityRole="button"
                         disabled={busyAnnotationId === ann.id}
@@ -1447,9 +2194,10 @@ export function FolioReviewBriefCard({
                       >
                         <Pressable
                           accessibilityRole="radio"
-                          accessibilityState={{ selected: isPicked, disabled: !isPendingReview }}
-                          disabled={!isPendingReview}
+                          accessibilityState={{ selected: isPicked, disabled: !isPendingReview || isTerminalSubmitting }}
+                          disabled={!isPendingReview || isTerminalSubmitting}
                           onPress={() => {
+                            if (isTerminalSubmitting) return;
                             setMissingDecisionIds((prev) => prev.filter((id) => id !== decision.id));
                             setDraftChoices((prev) => ({
                               ...prev,
@@ -1544,12 +2292,14 @@ export function FolioReviewBriefCard({
                           <View style={{ paddingHorizontal: 10, paddingBottom: 10 }}>
                             <TextInput
                               value={noteValue}
-                              onChangeText={(text) =>
+                              editable={!isTerminalSubmitting}
+                              onChangeText={(text) => {
+                                if (isTerminalSubmitting) return;
                                 setDraftChoices((prev) => ({
                                   ...prev,
                                   [decision.id]: { optionId: option.id, note: text },
-                                }))
-                              }
+                                }));
+                              }}
                               placeholder="备注（可选）：补充实施约束或关注点…"
                               placeholderTextColor={theme.colors.foregroundMuted}
                               style={{
@@ -1666,12 +2416,396 @@ export function FolioReviewBriefCard({
         />
       ) : null}
 
+      {/* Visible unanchored / detached draft annotations (never hidden when a section is deleted) */}
+      {(() => {
+        const knownSectionIds = new Set(activeBrief.revision.sections.map((s) => s.id));
+        const unanchoredDrafts = draftAnnotations.filter(
+          (draft) => !draft.sectionId || !knownSectionIds.has(draft.sectionId),
+        );
+        const hasOrphanedComposer = Boolean(
+          composerSectionId &&
+            !knownSectionIds.has(composerSectionId) &&
+            (composerBody.trim() || composerQuote.trim()),
+        );
+        if (unanchoredDrafts.length === 0 && !hasOrphanedComposer) return null;
+        return (
+          <View style={{ gap: 6 }}>
+            <Text style={{ color: theme.colors.accent, fontSize: smFont, fontWeight: "600" }}>
+              其他草稿（{unanchoredDrafts.length + (hasOrphanedComposer ? 1 : 0)}）
+            </Text>
+            {hasOrphanedComposer ? (
+              <View
+                style={{
+                  padding: 10,
+                  borderRadius: 7,
+                  borderWidth: 1,
+                  borderColor: theme.colors.statusWarning,
+                  borderLeftWidth: 3,
+                  borderLeftColor: theme.colors.statusWarning,
+                  backgroundColor: theme.colors.surface1,
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Text style={{ color: theme.colors.statusWarning, fontSize: Math.max(10, smFont - 1), fontWeight: "600" }}>
+                    编辑中草稿（原分节已不存在）
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={isTerminalSubmitting}
+                    onPress={() => {
+                      if (isTerminalSubmitting) return;
+                      setComposerSectionId(null);
+                      setEditingDraftId(null);
+                      setComposerQuote("");
+                      setComposerBody("");
+                      notifyDraftNow({ composerBody: "", composerQuote: "" });
+                    }}
+                    style={{ minHeight: compact ? 44 : 24, justifyContent: "center", paddingHorizontal: 6, opacity: isTerminalSubmitting ? 0.45 : 1 }}
+                  >
+                    <Text style={{ color: theme.colors.statusDanger, fontSize: Math.max(10, smFont - 1) }}>
+                      丢弃
+                    </Text>
+                  </Pressable>
+                </View>
+                {composerQuote.trim() ? (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5 }}>
+                    引用：“{composerQuote.trim()}”
+                  </Text>
+                ) : null}
+                <Text style={{ color: theme.colors.foreground, fontSize: smFont + 0.5, lineHeight: 19 }}>
+                  {composerBody}
+                </Text>
+              </View>
+            ) : null}
+            {unanchoredDrafts.map((draft) => (
+              <View
+                key={draft.id}
+                style={{
+                  padding: 10,
+                  borderRadius: 7,
+                  borderWidth: 1,
+                  borderColor: theme.colors.accent,
+                  borderLeftWidth: 3,
+                  borderLeftColor: theme.colors.accent,
+                  backgroundColor: theme.colors.surface1,
+                  gap: 5,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <Text style={{ color: theme.colors.accent, fontSize: Math.max(10, smFont - 1), fontWeight: "600" }}>
+                    草稿 · {draft.sectionHeading || "通用批注"}
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={isTerminalSubmitting}
+                    onPress={() => handleDeleteDraftAnnotation(draft.id)}
+                    style={{ minHeight: compact ? 44 : 24, justifyContent: "center", paddingHorizontal: 6, opacity: isTerminalSubmitting ? 0.45 : 1 }}
+                  >
+                    <Text style={{ color: theme.colors.statusDanger, fontSize: Math.max(10, smFont - 1) }}>
+                      删除
+                    </Text>
+                  </Pressable>
+                </View>
+                {draft.quote ? (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5 }}>
+                    引用：“{draft.quote}”
+                  </Text>
+                ) : null}
+                <Text style={{ color: theme.colors.foreground, fontSize: smFont + 0.5, lineHeight: 19 }}>
+                  {draft.body}
+                </Text>
+              </View>
+            ))}
+          </View>
+        );
+      })()}
+
+      {/* Cross-revision draft guard — blocks silent submission of old choices & handles deleted-section anchors */}
+      {hasCrossRevMismatch ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.statusWarning,
+            borderLeftWidth: 3,
+            borderLeftColor: theme.colors.statusWarning,
+            backgroundColor: theme.colors.surface0,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: theme.colors.statusWarning, fontSize: smFont, fontWeight: "700" }}>
+            简报已从 v{draftBaseRev} 更新至 v{brief.latestRev}
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5, lineHeight: 18 }}>
+            已保留你在 v{draftBaseRev} 的本地草稿与选项供对照；新版可能已调整选项含义或分节结构，核对确认前不能直接提交。
+          </Text>
+          {orphanedDraftAnnotations.length > 0 ? (
+            <View
+              style={{
+                padding: 8,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                gap: 4,
+              }}
+            >
+              <Text style={{ color: theme.colors.statusWarning, fontSize: Math.max(10, smFont - 1), fontWeight: "600" }}>
+                {orphanedDraftAnnotations.length} 条草稿关联的分节在 v{brief.latestRev} 中已删除：
+              </Text>
+              {orphanedDraftAnnotations.map((ann) => (
+                <Text
+                  key={ann.id}
+                  numberOfLines={2}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, smFont - 1) }}
+                >
+                  · {ann.sectionHeading || ann.sectionId}：{ann.body}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {orphanedDraftAnnotations.length > 0 ? (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`移除失效分节草稿并应用到 v${brief.latestRev}`}
+                  disabled={isTerminalSubmitting}
+                  onPress={() => {
+                    if (isTerminalSubmitting) return;
+                    setDraftAnnotations(draftPartition.valid);
+                    setDraftChoices((prev) => pruneChoicesForDecisions(prev, brief.revision.decisions));
+                    setDraftBaseRev(brief.latestRev);
+                    setValidationError("");
+                    setMissingDecisionIds([]);
+                    idempotencyRef.current = null;
+                  }}
+                  style={{
+                    minHeight: btnMinH,
+                    paddingHorizontal: 12,
+                    justifyContent: "center",
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.accent,
+                    backgroundColor: theme.colors.surface1,
+                    opacity: isTerminalSubmitting ? 0.45 : 1,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: smFont, fontWeight: "600" }}>
+                    移除失效草稿并应用到 v{brief.latestRev}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`转为通用批注并应用到 v${brief.latestRev}`}
+                  disabled={isTerminalSubmitting}
+                  onPress={() => {
+                    if (isTerminalSubmitting) return;
+                    setDraftAnnotations((prev) =>
+                      detachOrphanedAnnotations(prev, brief.revision.sections),
+                    );
+                    setDraftChoices((prev) => pruneChoicesForDecisions(prev, brief.revision.decisions));
+                    setDraftBaseRev(brief.latestRev);
+                    setValidationError("");
+                    setMissingDecisionIds([]);
+                    idempotencyRef.current = null;
+                  }}
+                  style={{
+                    minHeight: btnMinH,
+                    paddingHorizontal: 12,
+                    justifyContent: "center",
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface1,
+                    opacity: isTerminalSubmitting ? 0.45 : 1,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "500" }}>
+                    转为通用批注并应用
+                  </Text>
+                </Pressable>
+              </>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`我已核对并应用到 v${brief.latestRev}`}
+                disabled={isTerminalSubmitting}
+                onPress={() => {
+                  if (isTerminalSubmitting) return;
+                  setDraftChoices((prev) => pruneChoicesForDecisions(prev, brief.revision.decisions));
+                  setDraftBaseRev(brief.latestRev);
+                  setValidationError("");
+                  setMissingDecisionIds([]);
+                  idempotencyRef.current = null;
+                }}
+                style={{
+                  minHeight: btnMinH,
+                  paddingHorizontal: 12,
+                  justifyContent: "center",
+                  borderRadius: 6,
+                  borderWidth: 1,
+                  borderColor: theme.colors.accent,
+                  backgroundColor: theme.colors.surface1,
+                  opacity: isTerminalSubmitting ? 0.45 : 1,
+                }}
+              >
+                <Text style={{ color: theme.colors.accent, fontSize: smFont, fontWeight: "600" }}>
+                  我已核对，应用到 v{brief.latestRev}
+                </Text>
+              </Pressable>
+            )}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="清空旧草稿并重选"
+              disabled={isTerminalSubmitting}
+              onPress={() => {
+                if (isTerminalSubmitting) return;
+                setDraftAnnotations([]);
+                setDraftChoices({});
+                setGeneralNote("");
+                setComposerSectionId(null);
+                setEditingDraftId(null);
+                setComposerQuote("");
+                setComposerBody("");
+                setDraftBaseRev(brief.latestRev);
+                setValidationError("");
+                setMissingDecisionIds([]);
+                idempotencyRef.current = null;
+                onDraftChangeRef.current?.(null);
+                onDraftSnapshotChangeRef.current?.(null);
+              }}
+              style={{
+                minHeight: btnMinH,
+                paddingHorizontal: 12,
+                justifyContent: "center",
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                opacity: isTerminalSubmitting ? 0.45 : 1,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: smFont, fontWeight: "500" }}>
+                清空旧草稿并重选
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      {/* Terminal action guard when unstaged section composer text would otherwise be lost */}
+      {activeUnstagedConfirm ? (
+        <View
+          style={{
+            padding: 10,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.statusWarning,
+            borderLeftWidth: 3,
+            borderLeftColor: theme.colors.statusWarning,
+            backgroundColor: theme.colors.surface0,
+            gap: 8,
+          }}
+        >
+          <Text style={{ color: theme.colors.statusWarning, fontSize: smFont, fontWeight: "700" }}>
+            分节内还有未暂存的批注
+          </Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5, lineHeight: 18 }}>
+            {activeUnstagedConfirm.action === "approve" ? "通过" : "退回"}将结束当前简报审阅，未暂存的批注不会随本次提交发送。请先暂存或确认舍弃后再继续。
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="前往暂存未提交批注"
+              disabled={isTerminalSubmitting}
+              onPress={() => {
+                if (isTerminalSubmitting) return;
+                if (composerSectionId) {
+                  setOpenSections((prev) => ({ ...prev, [composerSectionId]: true }));
+                }
+                setPendingUnstagedConfirmAction(null);
+              }}
+              style={{
+                minHeight: btnMinH,
+                paddingHorizontal: 12,
+                justifyContent: "center",
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.accent,
+                backgroundColor: theme.colors.surface1,
+                opacity: isTerminalSubmitting ? 0.45 : 1,
+              }}
+            >
+              <Text style={{ color: theme.colors.accent, fontSize: smFont, fontWeight: "600" }}>
+                前往暂存
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`舍弃未暂存批注并${activeUnstagedConfirm.action === "approve" ? "通过" : "退回"}`}
+              disabled={isTerminalSubmitting}
+              onPress={() =>
+                handleSubmitAction(activeUnstagedConfirm.action, {
+                  discardUnstagedComposer: true,
+                  expectedBriefId: activeUnstagedConfirm.briefId,
+                  expectedRev: activeUnstagedConfirm.rev,
+                })
+              }
+              style={{
+                minHeight: btnMinH,
+                paddingHorizontal: 12,
+                justifyContent: "center",
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.statusWarning,
+                backgroundColor: theme.colors.surface1,
+                opacity: isTerminalSubmitting ? 0.45 : 1,
+              }}
+            >
+              <Text style={{ color: theme.colors.statusWarning, fontSize: smFont, fontWeight: "600" }}>
+                舍弃未暂存批注并{activeUnstagedConfirm.action === "approve" ? "通过" : "退回"}
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="取消提交"
+              disabled={isTerminalSubmitting}
+              onPress={() => {
+                if (isTerminalSubmitting) return;
+                setPendingUnstagedConfirmAction(null);
+              }}
+              style={{
+                minHeight: btnMinH,
+                paddingHorizontal: 10,
+                justifyContent: "center",
+                opacity: isTerminalSubmitting ? 0.45 : 1,
+              }}
+            >
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont }}>取消</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
       {/* Unified 3-action decision bar (or Ask-only bar for approved/informational briefs) */}
       {isPendingReview || canAskOnly ? (
         <View style={{ gap: 8, paddingTop: 4, borderTopWidth: 1, borderTopColor: theme.colors.border }}>
+          {isTerminalSubmitting ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, smFont - 1) }}>
+              正在提交处理，暂不可编辑…
+            </Text>
+          ) : null}
           <TextInput
             value={generalNote}
-            onChangeText={setGeneralNote}
+            editable={!isTerminalSubmitting}
+            onChangeText={(text) => {
+              if (isTerminalSubmitting) return;
+              setGeneralNote(text);
+              notifyDraftNow({ note: text });
+            }}
             placeholder={
               isPendingReview
                 ? "补充说明 / 打回修改意见或追问（可选；无分节草稿时用于打回或追问）…"
@@ -1705,7 +2839,11 @@ export function FolioReviewBriefCard({
                   <Pressable
                     key={target.id}
                     accessibilityRole="button"
-                    onPress={() => setSelectedRejectTargetId(target.id)}
+                    disabled={isTerminalSubmitting}
+                    onPress={() => {
+                      if (isTerminalSubmitting) return;
+                      setSelectedRejectTargetId(target.id);
+                    }}
                     style={{
                       minHeight: compact ? 44 : 26,
                       paddingHorizontal: 8,
@@ -1714,6 +2852,7 @@ export function FolioReviewBriefCard({
                       borderWidth: 1,
                       borderColor: active ? theme.colors.accent : theme.colors.border,
                       backgroundColor: active ? theme.colors.surface2 : theme.colors.surface0,
+                      opacity: isTerminalSubmitting ? 0.45 : 1,
                     }}
                   >
                     <Text
@@ -1751,7 +2890,7 @@ export function FolioReviewBriefCard({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={approveButtonLabel(brief.approvalEffect)}
-                  disabled={decideMutation.isPending}
+                  disabled={decideMutation.isPending || isTerminalSubmitting || isSubmitBlocked}
                   onPress={() => handleSubmitAction("approve")}
                   style={({ pressed }) => ({
                     minHeight: compact ? 44 : 34,
@@ -1760,7 +2899,7 @@ export function FolioReviewBriefCard({
                     justifyContent: "center",
                     borderRadius: 7,
                     backgroundColor: theme.colors.accent,
-                    opacity: decideMutation.isPending ? 0.55 : pressed ? 0.88 : 1,
+                    opacity: decideMutation.isPending || isTerminalSubmitting || isSubmitBlocked ? 0.45 : pressed ? 0.88 : 1,
                   })}
                 >
                   <Text
@@ -1770,7 +2909,7 @@ export function FolioReviewBriefCard({
                       fontWeight: "700",
                     }}
                   >
-                    {decideMutation.isPending ? "提交中…" : approveButtonLabel(brief.approvalEffect)}
+                    {decideMutation.isPending || isTerminalSubmitting ? "提交中…" : approveButtonLabel(brief.approvalEffect)}
                   </Text>
                 </Pressable>
               ) : null}
@@ -1780,7 +2919,7 @@ export function FolioReviewBriefCard({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="带批注打回修订"
-                    disabled={decideMutation.isPending}
+                    disabled={decideMutation.isPending || isTerminalSubmitting || isSubmitBlocked}
                     onPress={() => handleSubmitAction("reject")}
                     style={({ pressed }) => ({
                       flex: compact ? 1 : undefined,
@@ -1792,7 +2931,7 @@ export function FolioReviewBriefCard({
                       borderWidth: 1,
                       borderColor: theme.colors.border,
                       backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-                      opacity: decideMutation.isPending ? 0.55 : 1,
+                      opacity: decideMutation.isPending || isTerminalSubmitting || isSubmitBlocked ? 0.45 : 1,
                     })}
                   >
                     <Text style={{ color: theme.colors.foreground, fontSize: smFont + 0.5, fontWeight: "600" }}>
@@ -1805,6 +2944,7 @@ export function FolioReviewBriefCard({
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel="选择打回目标阶段"
+                    disabled={isTerminalSubmitting}
                     onPress={() => setShowTargetPicker((v) => !v)}
                     style={{
                       minHeight: compact ? 44 : 34,
@@ -1815,6 +2955,7 @@ export function FolioReviewBriefCard({
                       borderWidth: 1,
                       borderColor: showTargetPicker ? theme.colors.accent : theme.colors.border,
                       backgroundColor: theme.colors.surface0,
+                      opacity: isTerminalSubmitting ? 0.45 : 1,
                     }}
                   >
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont - 0.5 }}>
@@ -1826,7 +2967,7 @@ export function FolioReviewBriefCard({
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel="仅追问"
-                  disabled={decideMutation.isPending}
+                  disabled={decideMutation.isPending || isTerminalSubmitting || isSubmitBlocked}
                   onPress={() => handleSubmitAction("ask")}
                   style={({ pressed }) => ({
                     flex: compact ? 1 : undefined,
@@ -1838,7 +2979,7 @@ export function FolioReviewBriefCard({
                     borderWidth: compact ? 1 : 0,
                     borderColor: theme.colors.border,
                     backgroundColor: pressed ? theme.colors.surface2 : compact ? theme.colors.surface0 : "transparent",
-                    opacity: decideMutation.isPending ? 0.55 : 1,
+                    opacity: decideMutation.isPending || isTerminalSubmitting || isSubmitBlocked ? 0.45 : 1,
                   })}
                 >
                   <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont + 0.5, fontWeight: "500" }}>

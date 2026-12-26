@@ -21,6 +21,7 @@ import type {
   FolioReviewBriefSummary,
 } from "../shared/review-brief.js";
 import { SAFE_ENTITY_ID_RE } from "../shared/timeline-cards.js";
+import { normalizeFolioUrl } from "../shared/url.js";
 import { resolveFolioAccess } from "./access.js";
 import type { AccessInput } from "./create.js";
 import type { FetchLike } from "./probe.js";
@@ -597,6 +598,29 @@ export async function loadFolioReviewBriefDetail(
   return { site: access.site, result: { state: "ready", brief } };
 }
 
+function normalizeSiteEndpoint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const normalized = normalizeFolioUrl(trimmed, "Folio 地址");
+  if (normalized.ok) return normalized.url;
+  return trimmed.replace(/\/+$/, "");
+}
+
+function checkExpectedApiUrl(
+  actualHealthUrl: string,
+  expectedApiUrl: string | undefined,
+): { ok: true } | { ok: false; code: string; message: string } {
+  const expected = expectedApiUrl ? normalizeSiteEndpoint(expectedApiUrl) : "";
+  if (!expected) return { ok: true };
+  const actual = normalizeSiteEndpoint(actualHealthUrl);
+  if (actual === expected) return { ok: true };
+  return {
+    ok: false,
+    code: "site_changed",
+    message: "当前 Folio 站点配置已切换，为避免误提交到其他站点已中止本次操作，请刷新核对后再试。",
+  };
+}
+
 export async function decideFolioReviewBrief(
   input: AccessInput & FolioReviewBriefDecideInput & { proxyTimeoutMs?: number },
 ): Promise<FolioReviewBriefDecideOutput> {
@@ -608,6 +632,13 @@ export async function decideFolioReviewBrief(
   }
   const access = await resolveFolioAccess(input);
   if (!access.ok) return { site: access.site, result: access.problem };
+  const siteCheck = checkExpectedApiUrl(access.site.healthUrl, input.expectedApiUrl);
+  if (!siteCheck.ok) {
+    return {
+      site: access.site,
+      result: { state: "conflict", code: siteCheck.code, message: siteCheck.message },
+    };
+  }
 
   const base = access.site.healthUrl.replace(/\/+$/, "");
   const payload: Record<string, unknown> = {
@@ -684,6 +715,7 @@ export async function updateFolioReviewBriefAnnotationStatus(
     briefId: string;
     annotationId: string;
     status: "open" | "addressed" | "dismissed";
+    expectedApiUrl?: string;
     proxyTimeoutMs?: number;
   },
 ): Promise<FolioReviewBriefAnnotationStatusOutput> {
@@ -700,6 +732,13 @@ export async function updateFolioReviewBriefAnnotationStatus(
   }
   const access = await resolveFolioAccess(input);
   if (!access.ok) return { site: access.site, result: access.problem };
+  const siteCheck = checkExpectedApiUrl(access.site.healthUrl, input.expectedApiUrl);
+  if (!siteCheck.ok) {
+    return {
+      site: access.site,
+      result: { state: "conflict", code: siteCheck.code, message: siteCheck.message },
+    };
+  }
 
   const base = access.site.healthUrl.replace(/\/+$/, "");
   const call = await callFolioJson({
