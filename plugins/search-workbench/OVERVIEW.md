@@ -36,11 +36,6 @@
 - **不做对话正文全文检索**：首期仅检索元数据（标题、项目、工作区、分支、Provider/模型、状态、时间与 ID），不扫描聊天正文 transcript。
 - **单机检索**：沿用 Paseo 页面顶部的宿主机切换器按单机独立检索，不做跨宿主机合并聚合。
 
-## 开发与测试
+## 环境要求
 
-```bash
-cd plugins/search-workbench
-npm ci
-npm run typecheck
-npm test
-```
+需要 Paseo 0.22.1 或更高版本，并在目标宿主机启用插件。无需构建步骤，无需额外账号或密钥。

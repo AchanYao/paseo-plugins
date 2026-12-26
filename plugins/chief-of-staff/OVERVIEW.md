@@ -10,6 +10,7 @@ Brings executive fleet attention triage, multi-level subagent tree tracking, an 
   5. **空闲归档 (Quiet Idle)** — collapsed by default
 - **Subagent Peek Waiting Dock**: Mounts a compact declarative composer pill (`subagent-peek`) inside coordinator sessions that have spawned child or grandchild agents, plus a dockable agent panel (`subagent-peek-panel`) in workspace or Explorer panes. Users can expand **窥视最新进展** inline to inspect any child's latest turn summary, pending permissions, and token/context usage without leaving the coordinator conversation.
 - **Executive Briefing Sidebar Screen**: Adds a dedicated **幕僚长 Chief of Staff** sidebar item with a live attention badge and a full war-room screen with KPI cards, bucket filter chips, expandable multi-level delegation trees, and 1-click **生成此刻全局简报** (copyable as Markdown or attachable directly to the focused composer via the `chief-of-staff-brief` attachment source).
+- **Slash Command & Command Center**: Registers the `/brief` slash command (agent context: `/brief` opens the **幕僚长 Chief of Staff** global briefing screen; `/brief peek`, `/brief subagents`, or `/brief 子代理` opens the **子代理窥视** panel beside the current conversation) plus two Command Center actions: **打开幕僚长全局简报** (global) and **打开子代理窥视面板** (agent context).
 - **Read-Only Agent Tool (`cos_fleet_brief`)**: Attached via `agent.open.before` to ordinary interactive sessions when enabled so coordinator agents can request a triaged fleet or descendant-subtree snapshot on demand.
 
 ## Settings
