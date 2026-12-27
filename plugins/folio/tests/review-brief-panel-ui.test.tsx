@@ -651,14 +651,76 @@ describe("Folio review-brief side panel registration and flows", () => {
     expect(tree.text).toContain("v2 已结束审阅，不能再次提交。");
     expect(tree.pressables.some((p) => p.label.includes("按此拍板"))).toBe(false);
 
-    // Clicking "返回会话" focuses the open conversation tab.
+    // External completion doesn't erase the note; backing out requires a choice.
     tree.pressables.find((p) => p.label === "返回会话")?.onPress?.();
+    tree = renderTree(makePanelEl(2), "panel1");
+    expect(tree.uiModals).toHaveLength(1);
+    expect(mockWorkspaceLayout.focus).not.toHaveBeenCalled();
+    tree.pressables.find((p) => p.text === "放弃并返回")?.onPress?.();
     expect(mockWorkspaceLayout.focus).toHaveBeenCalledWith("tab_chat");
 
     // Unmount clears dirty/title state.
     unmountInstance("panel1");
     expect(tab.setModified).toHaveBeenLastCalledWith(false);
     expect(tab.setTitle).toHaveBeenLastCalledWith(null);
+  });
+
+  it.each(["none", "edited note", "unstaged annotation"] as const)("settles a confirmed ask after external handling, preserving %s", async (remainingKind) => {
+    const tab = makeTab();
+    const brief = makeBrief();
+    let currentData = makeWorkbench({ activeBrief: brief });
+    mockQueryResponder = () => ({ isPending: false, isError: false, data: currentData, error: null, refetch: vi.fn() });
+    const askResponse = Promise.withResolvers<unknown>();
+    const ask = vi.fn(() => askResponse.promise);
+    rpcHandlers.set("folio.review_brief_decide", ask);
+    const panel = React.createElement(FolioReviewBriefPanel, {
+      context: "workspace",
+      workspaceId: "ws_1",
+      params: { taskId: "tsk_1", sourceAgentId: "agt_1" },
+      revision: 1,
+      tab,
+      theme: DARK_THEME,
+      layout: { compact: false, platform: "web" },
+      host: { id: "h1", label: "Mac" },
+      openScreen: vi.fn(),
+    });
+    const render = () => renderTree(panel, "late-ask");
+    render().inputs.find((input) => input.placeholder.includes("补充说明"))?.onChangeText?.("已发出的追问");
+    render().pressables.find((button) => button.text === "仅追问")?.onPress?.();
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ action: "ask", note: "已发出的追问", expectedRev: 2 }));
+    const unsent = remainingKind === "none" ? "" : "后续未发文字";
+    if (remainingKind === "edited note") {
+      render().inputs.find((input) => input.placeholder.includes("补充说明"))?.onChangeText?.(unsent);
+    } else if (remainingKind === "unstaged annotation") {
+      render().pressables.find((button) => button.label.startsWith("给分节 "))?.onPress?.();
+      render().inputs.find((input) => input.placeholder.includes("输入批注草稿"))?.onChangeText?.(unsent);
+    }
+    if (unsent) {
+      render();
+    }
+
+    currentData = makeWorkbench({ activeBrief: null });
+    expect(render().text).toContain("这份简报已在别处处理");
+    askResponse.resolve({ result: { state: "ok", brief, taskStatus: "in_progress", notification: { status: "dispatched" } } });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const settled = render();
+    expect(settled.text).toContain("这份简报已在别处处理");
+    expect(settled.text).toContain("已发送追问并通知当前阶段会话");
+    expect(settled.text).not.toContain("已发出的追问");
+    expect(settled.pressables.some((button) => button.text === "仅追问")).toBe(false);
+    expect(tab.setModified).toHaveBeenLastCalledWith(Boolean(unsent));
+    settled.pressables.find((button) => button.label === "返回会话")?.onPress?.();
+    if (unsent) {
+      const guarded = render();
+      expect(guarded.text).toContain(unsent);
+      expect(guarded.uiModals).toHaveLength(1);
+      expect(mockWorkspaceLayout.focus).not.toHaveBeenCalled();
+      guarded.pressables.find((button) => button.text === "取消")?.onPress?.();
+      expect(render().text).toContain(unsent);
+    } else {
+      expect(render().uiModals).toHaveLength(0);
+      expect(mockWorkspaceLayout.focus).toHaveBeenCalledWith("tab_chat");
+    }
   });
 
   it("keeps receipt visible after approve removes activeBrief, and isolates separate tasks", async () => {

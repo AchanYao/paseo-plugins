@@ -3,7 +3,7 @@ import {
   useRpc,
   useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
@@ -103,7 +103,7 @@ export function FolioReviewBriefPanel({
   const [retainedStageName, setRetainedStageName] = useState("");
   const [panelReceipt, setPanelReceipt] = useState<ReviewPanelReceiptRecord | null>(null);
   const [localResolution, setLocalResolution] = useState<ReviewPanelLocalResolution | null>(null);
-  const [lastSeenBrief, setLastSeenBrief] = useState<ReviewPanelSeenBrief | null>(null);
+  const [closeGuardOpen, setCloseGuardOpen] = useState(false);
   const [viewedRevision, setViewedRevision] = useState<ReviewBriefActiveRevisionMeta | null>(null);
   const [cardEpoch, setCardEpoch] = useState(0);
   const [sessionTick, setSessionTick] = useState(0);
@@ -177,6 +177,24 @@ export function FolioReviewBriefPanel({
   const livePendingBriefRef = useRef<FolioReviewBriefDetail | null>(livePendingBrief);
   livePendingBriefRef.current = livePendingBrief;
   const prevTaskIdRef = useRef(normalizedTaskId);
+  const previousMeta = getPanelLiveMeta(workspaceId, normalizedTaskId);
+  const sameSite = previousMeta?.siteKey === effectiveSiteKey;
+  const scopeEpoch = (previousMeta?.scopeEpoch ?? 0) + (previousMeta && !sameSite ? 1 : 0);
+  const previousSeenBrief = !livePendingBrief && sameSite ? previousMeta.lastSeenBrief : null;
+  const superseded = Boolean(previousSeenBrief && (previousMeta?.superseded ||
+    (isReady && detail.briefs?.some((brief) => brief.id === previousSeenBrief.id && brief.latestRev > previousSeenBrief.rev))));
+  const activeLastSeenBrief = useMemo<ReviewPanelSeenBrief | null>(() => {
+    if (isAuthDenied) return null;
+    if (!livePendingBrief) return previousSeenBrief;
+    return {
+      id: livePendingBrief.id,
+      title: livePendingBrief.revision.title || livePendingBrief.title,
+      rev: livePendingBrief.latestRev,
+      stageName: livePendingBrief.stageName ?? detail?.task?.currentStageName ?? "",
+    };
+  }, [isAuthDenied, livePendingBrief, previousSeenBrief, detail?.task?.currentStageName]);
+  const externallyHandled = Boolean(activeLastSeenBrief && !livePendingBrief &&
+    (isReady || (sameSite && previousMeta.externallyHandled)));
 
   // Publish live brief & workbench timestamp into the tab-level store so unmounted in-flight
   // callbacks from prior panes can check the CURRENT brief/site/timestamp instead of stale refs.
@@ -184,10 +202,16 @@ export function FolioReviewBriefPanel({
     setPanelLiveMeta(workspaceId, normalizedTaskId, {
       briefId: livePendingBrief?.id ?? null,
       latestRev: livePendingBrief?.latestRev ?? null,
+      lastSeenBrief: activeLastSeenBrief,
+      siteKey: effectiveSiteKey,
+      scopeEpoch,
+      authDenied: isAuthDenied,
+      externallyHandled,
+      superseded,
       detail,
       dataUpdatedAt,
     });
-  }, [workspaceId, normalizedTaskId, livePendingBrief?.id, livePendingBrief?.latestRev, detail, dataUpdatedAt]);
+  }, [workspaceId, normalizedTaskId, livePendingBrief, activeLastSeenBrief, effectiveSiteKey, scopeEpoch, isAuthDenied, externallyHandled, superseded, detail, dataUpdatedAt]);
 
   // Immediately hide ALL protected brief content on explicit auth denial (401/403/missing_token)
   // OR whenever the effective API site changes. Retain the last live pending brief ONLY across
@@ -254,7 +278,7 @@ export function FolioReviewBriefPanel({
     setRetainedStageName("");
     setPanelReceipt(null);
     setLocalResolution(null);
-    setLastSeenBrief(null);
+    setCloseGuardOpen(false);
     setViewedRevision(null);
     setCardEpoch((e) => e + 1);
     const nextStored = getStoredReviewDraft(workspaceId, normalizedTaskId, effectiveSiteKey);
@@ -272,7 +296,7 @@ export function FolioReviewBriefPanel({
     setRetainedStageName("");
     setPanelReceipt(null);
     setLocalResolution(null);
-    setLastSeenBrief(null);
+    setCloseGuardOpen(false);
     setViewedRevision(null);
     clearAuthDeniedRecord(workspaceId, normalizedTaskId);
     setCardEpoch((e) => e + 1);
@@ -320,7 +344,7 @@ export function FolioReviewBriefPanel({
     setRetainedBrief(null);
     setPanelReceipt(null);
     setLocalResolution(null);
-    setLastSeenBrief(null);
+    setCloseGuardOpen(false);
     setViewedRevision(null);
     setModified(false);
     setQuarantineVersion((v) => v + 1);
@@ -351,6 +375,7 @@ export function FolioReviewBriefPanel({
         normalizedTaskId,
         liveSiteKey,
         livePendingBrief.id,
+        livePendingBrief.latestRev,
       );
       if (restored) {
         hasDraftRef.current = true;
@@ -359,12 +384,6 @@ export function FolioReviewBriefPanel({
       }
       setRetainedBrief(livePendingBrief);
       setRetainedStageName(livePendingBrief.stageName ?? detail?.task?.currentStageName ?? "");
-      setLastSeenBrief({
-        id: livePendingBrief.id,
-        title: livePendingBrief.revision.title || livePendingBrief.title,
-        rev: livePendingBrief.latestRev,
-        stageName: livePendingBrief.stageName ?? detail?.task?.currentStageName ?? "",
-      });
     } else if (!activeTerminalLock) {
       clearQuarantinedReviewDraft(workspaceId, normalizedTaskId, liveSiteKey);
       setRetainedBrief(null);
@@ -417,8 +436,9 @@ export function FolioReviewBriefPanel({
     : localResolution ?? sessionResolution?.localResolution ?? null;
   const activePanelReceipt = isSiteChanged
     ? null
-    : panelReceipt ?? sessionResolution?.receiptRecord ?? null;
-  const activeLastSeenBrief = isSiteChanged ? null : lastSeenBrief;
+    : effectiveActiveBrief
+      ? panelReceipt ?? sessionResolution?.receiptRecord ?? null
+      : sessionResolution?.receiptRecord ?? panelReceipt;
   const activeBriefMatchesLocalResolution = isRecordMatchingBrief(
     activeLocalResolution,
     effectiveActiveBrief,
@@ -447,11 +467,11 @@ export function FolioReviewBriefPanel({
     ? viewedRevision.rev
     : effectiveActiveBrief?.latestRev ?? null;
 
-  // Hide ask receipts when viewing a different revision or once the brief leaves active review.
   const showReceiptBanner = shouldShowPanelReceipt({
     receiptRecord: activePanelReceipt,
     bodyKind,
     activeBrief: effectiveActiveBrief,
+    lastSeenBrief: superseded ? null : activeLastSeenBrief,
     viewedRev: displayedRev,
   });
 
@@ -461,13 +481,14 @@ export function FolioReviewBriefPanel({
     }
   }, [panelReceipt?.action, bodyKind]);
 
-  // Clear stored draft only when stale/empty (with NO in-flight terminal lock!) or decided cleanly.
+  // External handling only removes write controls, not local text. A delayed successful ask
+  // can still settle its submitted fields; remaining text stays available read-only.
   useEffect(() => {
-    if ((bodyKind === "stale" || bodyKind === "empty") && !activeTerminalLock) {
+    if (bodyKind === "empty" && !activeTerminalLock) {
       hasDraftRef.current = false;
       setStoredReviewDraft(workspaceId, normalizedTaskId, null, effectiveSiteKey);
       setModified(false);
-    } else if (bodyKind === "decided") {
+    } else if (bodyKind === "decided" || bodyKind === "stale") {
       const remaining = getStoredReviewDraft(workspaceId, normalizedTaskId, effectiveSiteKey);
       if (!remaining) {
         hasDraftRef.current = false;
@@ -497,10 +518,10 @@ export function FolioReviewBriefPanel({
   );
   const postDecideRemainingDraft = useMemo(
     () =>
-      bodyKind === "decided"
+      (bodyKind === "decided" || bodyKind === "stale") && !activeTerminalLock
         ? getStoredReviewDraft(workspaceId, normalizedTaskId, effectiveSiteKey)
         : null,
-    [bodyKind, workspaceId, normalizedTaskId, effectiveSiteKey, postDecideDraftVersion],
+    [bodyKind, activeTerminalLock, workspaceId, normalizedTaskId, effectiveSiteKey, postDecideDraftVersion, sessionTick],
   );
 
   // Never expose private brief/task title while access is explicitly denied (401/403/missing_token)
@@ -606,7 +627,7 @@ export function FolioReviewBriefPanel({
         setRetainedBrief(null);
         setPanelReceipt(null);
         setLocalResolution(null);
-        setLastSeenBrief(null);
+        setCloseGuardOpen(false);
         setViewedRevision(null);
         setModified(false);
         setQuarantineVersion((v) => v + 1);
@@ -769,6 +790,38 @@ export function FolioReviewBriefPanel({
     ],
   );
 
+  const handleConfirmedAsk = useCallback((
+    meta: ReviewBriefReceiptMeta,
+    receipt: ReviewDecisionReceipt,
+    settleDraft: (draft: ReviewBriefDraftSnapshot) => ReviewBriefDraftSnapshot | null,
+  ): "settled" | "ignored" | undefined => {
+    const current = getPanelLiveMeta(workspaceId, normalizedTaskId);
+    if (
+      getReviewTabSessionEpoch(workspaceId, normalizedTaskId) !== callbackTabEpoch ||
+      !current || current.siteKey !== callbackSiteKey || current.scopeEpoch !== scopeEpoch ||
+      current.authDenied || getAuthDeniedRecord(workspaceId, normalizedTaskId)?.siteKey === callbackSiteKey
+    ) return "ignored";
+    if (current.briefId) {
+      return current.briefId === meta.briefId && current.latestRev === meta.rev ? undefined : "ignored";
+    }
+    if (current.superseded || current.lastSeenBrief?.id !== meta.briefId || current.lastSeenBrief.rev !== meta.rev) return "ignored";
+    if (!current.externallyHandled) return undefined;
+    if (getReviewPanelSessionResolution(workspaceId, normalizedTaskId, callbackSiteKey)?.localResolution) {
+      return "ignored";
+    }
+
+    const draft = getStoredReviewDraft(workspaceId, normalizedTaskId, callbackSiteKey);
+    if (draft?.briefId === meta.briefId && draft.baseRev === meta.rev) {
+      setStoredReviewDraft(workspaceId, normalizedTaskId, settleDraft(draft), callbackSiteKey);
+    }
+    setReviewPanelSessionResolution(workspaceId, normalizedTaskId, callbackSiteKey, {
+      siteKey: callbackSiteKey,
+      receiptRecord: { ...meta, briefTitle: meta.title, action: "ask", receipt },
+      localResolution: null,
+    });
+    return "settled";
+  }, [workspaceId, normalizedTaskId, callbackTabEpoch, callbackSiteKey, scopeEpoch]);
+
   const handleOpenFolio = useCallback(() => {
     if (typeof openScreen === "function" && normalizedTaskId) {
       openScreen({ screenId: "folio", params: { taskId: normalizedTaskId } });
@@ -793,6 +846,19 @@ export function FolioReviewBriefPanel({
       // Ignore unavailable workspace errors when closing/focusing.
     }
   }, [workspaceLayout, tab.id, sourceAgentId, navigation]);
+
+  const handleRequestBack = useCallback(() => {
+    if (postDecideRemainingDraft) setCloseGuardOpen(true);
+    else handleBackToConversation();
+  }, [postDecideRemainingDraft, handleBackToConversation]);
+
+  const discardRemainingDraft = () => {
+    setStoredReviewDraft(workspaceId, normalizedTaskId, null, effectiveSiteKey);
+    hasDraftRef.current = false;
+    setModified(false);
+    setPostDecideDraftVersion((v) => v + 1);
+    setCloseGuardOpen(false);
+  };
 
   const panelLayout = useMemo(
     () => resolveReviewPanelLayout(panelWidth, layout.compact),
@@ -824,7 +890,8 @@ export function FolioReviewBriefPanel({
       ? getQuarantinedReviewDraft(workspaceId, normalizedTaskId, effectiveSiteKey)
       : null;
   const matchingQuarantinedSnapshot =
-    quarantinedForLive && quarantinedForLive.snapshot.briefId === livePendingBrief?.id
+    quarantinedForLive && quarantinedForLive.snapshot.briefId === livePendingBrief?.id &&
+      quarantinedForLive.snapshot.baseRev === livePendingBrief.latestRev
       ? quarantinedForLive.snapshot
       : null;
   const cardInitialDraft = !isAuthDenied
@@ -863,7 +930,7 @@ export function FolioReviewBriefPanel({
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="返回会话"
-              onPress={handleBackToConversation}
+              onPress={handleRequestBack}
               style={{
                 minHeight: btnMinH,
                 paddingHorizontal: 8,
@@ -1196,6 +1263,7 @@ export function FolioReviewBriefPanel({
             onAuthDeniedResult={handleTabAuthDenied}
             onTerminalLockChange={handleTerminalLockChange}
             onTerminalComplete={handleTerminalComplete}
+            onConfirmedAsk={handleConfirmedAsk}
             onReceipt={handleReceipt}
           />
         ) : null}
@@ -1257,7 +1325,7 @@ export function FolioReviewBriefPanel({
           </View>
         ) : null}
 
-        {bodyKind === "decided" && postDecideRemainingDraft ? (
+        {postDecideRemainingDraft ? (
           <View
             style={{
               padding: 12,
@@ -1272,17 +1340,12 @@ export function FolioReviewBriefPanel({
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <Text style={{ color: theme.colors.statusWarning, fontSize: smFont, fontWeight: "700" }}>
-                请求期间新增的本地修改未随本次发送
+                {bodyKind === "stale" ? "未提交的本地内容 · 只读" : "请求期间新增的本地修改未随本次发送"}
               </Text>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="丢弃未发送草稿"
-                onPress={() => {
-                  setStoredReviewDraft(workspaceId, normalizedTaskId, null, effectiveSiteKey);
-                  hasDraftRef.current = false;
-                  setModified(false);
-                  setPostDecideDraftVersion((v) => v + 1);
-                }}
+                onPress={discardRemainingDraft}
                 style={{ minHeight: btnMinH, paddingHorizontal: 8, justifyContent: "center" }}
               >
                 <Text style={{ color: theme.colors.statusDanger, fontSize: smFont - 0.5 }}>丢弃</Text>
@@ -1354,7 +1417,7 @@ export function FolioReviewBriefPanel({
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel="返回会话"
-                onPress={handleBackToConversation}
+                onPress={handleRequestBack}
                 style={{
                   minHeight: btnMinH,
                   paddingHorizontal: 14,
@@ -1391,6 +1454,23 @@ export function FolioReviewBriefPanel({
           </View>
         ) : null}
       </ScrollView>
+      {closeGuardOpen && postDecideRemainingDraft ? (
+        <Modal title="放弃未提交的更改？" open onOpenChange={setCloseGuardOpen}>
+          <Modal.Content style={{ padding: panelLayout.padding, gap: 12 }}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 12 }}>
+              <Pressable accessibilityRole="button" onPress={() => setCloseGuardOpen(false)}>
+                <Text style={{ color: theme.colors.foreground, padding: 10 }}>取消</Text>
+              </Pressable>
+              <Pressable accessibilityRole="button" onPress={() => {
+                discardRemainingDraft();
+                handleBackToConversation();
+              }}>
+                <Text style={{ color: theme.colors.statusDanger, padding: 10 }}>放弃并返回</Text>
+              </Pressable>
+            </View>
+          </Modal.Content>
+        </Modal>
+      ) : null}
     </View>
   );
 }

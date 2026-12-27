@@ -94,6 +94,12 @@ export interface ReviewPanelSessionResolution {
 export interface ReviewPanelLiveMeta {
   briefId: string | null;
   latestRev: number | null;
+  lastSeenBrief: ReviewPanelSeenBrief | null;
+  siteKey: string;
+  scopeEpoch: number;
+  authDenied: boolean;
+  externallyHandled: boolean;
+  superseded: boolean;
   detail: unknown;
   dataUpdatedAt: number;
 }
@@ -208,10 +214,18 @@ export function setAuthDeniedRecord(
   taskId: string,
   record: ReviewAuthDeniedRecord,
 ): void {
-  authDeniedStore.set(panelKey(workspaceId, taskId), {
+  const key = panelKey(workspaceId, taskId);
+  authDeniedStore.set(key, {
     ...record,
     siteKey: normalizeSiteKey(record.siteKey),
   });
+  const live = liveMetaStore.get(key);
+  if (live) {
+    live.scopeEpoch += 1;
+    live.authDenied = true;
+    live.lastSeenBrief = null;
+    live.externallyHandled = false;
+  }
   notifyPanelListeners(workspaceId, taskId);
 }
 
@@ -420,13 +434,14 @@ export function getQuarantinedReviewDraft(
 
 /**
  * Restores a quarantined draft ONLY when re-authenticated against the exact same `siteKey`
- * (and optionally matching `briefId`). Purges the quarantine slot if `briefId` changed.
+ * and the matching brief revision. A superseded draft is not editable after re-authentication.
  */
 export function restoreQuarantinedReviewDraft(
   workspaceId: string,
   taskId: string,
   siteKey: string,
-  briefId?: string,
+  briefId: string,
+  latestRev: number,
 ): ReviewBriefDraftSnapshot | null {
   const normalizedSite = normalizeSiteKey(siteKey);
   const key = draftStoreKey(workspaceId, taskId, normalizedSite);
@@ -436,7 +451,7 @@ export function restoreQuarantinedReviewDraft(
     quarantinedDraftStore.delete(key);
     return null;
   }
-  if (briefId && entry.snapshot.briefId !== briefId) {
+  if (entry.snapshot.briefId !== briefId || entry.snapshot.baseRev !== latestRev) {
     quarantinedDraftStore.delete(key);
     return null;
   }
@@ -832,11 +847,15 @@ export function shouldShowPanelReceipt(input: {
   receiptRecord: ReviewPanelReceiptRecord | null;
   bodyKind: ReviewPanelBodyKind;
   activeBrief: { id: string; latestRev: number } | null;
+  lastSeenBrief?: ReviewPanelSeenBrief | null;
   viewedRev?: number | null;
 }): boolean {
   const { receiptRecord, bodyKind, activeBrief, viewedRev } = input;
   if (!receiptRecord) return false;
   if (receiptRecord.action === "ask") {
+    if (bodyKind === "stale") {
+      return receiptRecord.briefId === input.lastSeenBrief?.id && receiptRecord.rev === input.lastSeenBrief.rev;
+    }
     if (bodyKind !== "active_brief" || !isRecordMatchingBrief(receiptRecord, activeBrief)) {
       return false;
     }

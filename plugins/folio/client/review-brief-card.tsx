@@ -175,6 +175,11 @@ export interface FolioReviewBriefCardProps {
   onAuthDeniedResult?: (message: string, siteKey: string) => void;
   onTerminalLockChange?: (lock: ReviewTerminalLock | null) => void;
   onTerminalComplete?: (outcome: ReviewBriefTerminalOutcome) => void;
+  onConfirmedAsk?: (
+    meta: ReviewBriefReceiptMeta,
+    receipt: ReviewDecisionReceipt,
+    settleDraft: (draft: ReviewBriefDraftSnapshot) => ReviewBriefDraftSnapshot | null,
+  ) => "settled" | "ignored" | undefined;
   onReceipt?: (
     receipt: ReviewDecisionReceipt,
     action: FolioReviewBriefAction,
@@ -209,6 +214,7 @@ export function FolioReviewBriefCard({
   onAuthDeniedResult,
   onTerminalLockChange,
   onTerminalComplete,
+  onConfirmedAsk,
   onReceipt,
   onDecided,
 }: FolioReviewBriefCardProps) {
@@ -593,6 +599,7 @@ export function FolioReviewBriefCard({
     expectedApiUrl?: string;
     requestSiteKey: string;
     hadUnstagedComposer: boolean;
+    confirmAsk?: FolioReviewBriefCardProps["onConfirmedAsk"];
   };
 
   const draftAnnotationsRef = useRef(draftAnnotations);
@@ -724,6 +731,43 @@ export function FolioReviewBriefCard({
       }
 
       if (response.result.state === "ok") {
+        const baseReceipt = formatReviewDecisionReceipt({
+          action: payload.action,
+          approvalEffect: payload.requestApprovalEffect,
+          taskStatus: response.result.taskStatus,
+          continuation: response.result.continuation,
+          notification: response.result.notification,
+        });
+        // The panel, not the disappearing card, owns settlement once a refresh ends review.
+        const panelSettlement = payload.confirmAsk?.({
+          briefId: payload.requestBriefId,
+          rev: payload.requestRev,
+          title: payload.requestTitle,
+          stageName: payload.requestStageName,
+        }, baseReceipt, (draft) => {
+          const draftAnnotations = draft.draftAnnotations.filter((item) => {
+            const sent = payload.sentDraftAnnotationSnapshot[item.id];
+            return sent === undefined || annotationFingerprint(item) !== sent;
+          });
+          const draftChoices = { ...draft.draftChoices };
+          for (const [id, sent] of Object.entries(payload.sentChoices)) {
+            const local = draftChoices[id];
+            if (local?.optionId === sent.optionId && local.note === sent.note) delete draftChoices[id];
+          }
+          const generalNote = draft.generalNote.trim() === payload.note.trim() ? "" : draft.generalNote;
+          const summary = summarizeUnsavedDraft({
+            draftAnnotations,
+            draftChoices,
+            note: generalNote,
+            composerBody: draft.composerBody,
+            composerQuote: draft.composerQuote,
+          });
+          return summary.hasDraft ? { ...draft, draftAnnotations, draftChoices, generalNote } : null;
+        });
+        if (panelSettlement) {
+          if (panelSettlement === "settled") void invalidateFolioReviewQueries(queryClient, taskId);
+          return;
+        }
         // Compute remaining drafts preserving ANY new edits made while a non-terminal request was in flight.
         const remainingAnnotations = draftAnnotationsRef.current.filter((item) => {
           const sentFp = payload.sentDraftAnnotationSnapshot[item.id];
@@ -743,13 +787,6 @@ export function FolioReviewBriefCard({
           remainingNote.trim().length > 0;
         const keptUnstagedForAsk = payload.action === "ask" && payload.hadUnstagedComposer;
 
-        const baseReceipt = formatReviewDecisionReceipt({
-          action: payload.action,
-          approvalEffect: payload.requestApprovalEffect,
-          taskStatus: response.result.taskStatus,
-          continuation: response.result.continuation,
-          notification: response.result.notification,
-        });
         const extraNotes: string[] = [];
         if (keptUnstagedForAsk) extraNotes.push("未暂存批注仍保留在编辑框中");
         if (hasRemainingMidFlightDrafts) extraNotes.push("请求期间新增的本地修改未随本次发送，已保留");
@@ -1048,6 +1085,7 @@ export function FolioReviewBriefCard({
         ...(explicitApiSiteKey ? { expectedApiUrl: explicitApiSiteKey } : {}),
         requestSiteKey: explicitApiSiteKey,
         hadUnstagedComposer: options?.discardUnstagedComposer ? false : hasUnstagedComposer,
+        confirmAsk: action === "ask" ? onConfirmedAsk : undefined,
       });
     },
     [
@@ -1076,6 +1114,7 @@ export function FolioReviewBriefCard({
       composerBody,
       composerQuote,
       decideMutation,
+      onConfirmedAsk,
       effectiveSubmitBlock,
     ],
   );
