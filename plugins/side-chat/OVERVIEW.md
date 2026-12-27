@@ -2,7 +2,7 @@ Provides a context-isolated side Q&A panel, quote-jump bookmarks, and inline dra
 
 ## How it works
 
-Each active agent session can open an adjacent **副聊 Side Chat** agent panel (in the workspace tab bar or desktop Explorer pane, via Command Center, or with `/side`). Notes, side questions, and pinned quote bookmarks stay isolated in daemon-private plugin storage and never enter the main agent's context window until the user explicitly marks selected takeaways as conclusions (**标为结论**) and injects or sends them in a structured `<side-chat-context>` package.
+Open **副聊 Side Chat** in an agent's workspace tab bar or desktop Explorer, from Command Center, or with `/side`. Side questions and bookmarks are not automatically sent to the main agent. Review the selected conclusions before attaching them to the main composer or explicitly sending the package: adding an annotation to a quote can mark it as a conclusion automatically.
 
 ## Setup
 
@@ -15,9 +15,11 @@ Out of the box, the plugin runs in local scratchpad draft mode and requires no e
 
 ## Capabilities and data access
 
-- **副聊笔记 (Side threads)**: multiple side threads per `(workspaceId, agentId)` session, optional turn/quote/file-path anchors, quick scratchpad notes, inline message annotations, optional Side-Ask execution with automatic fallback to structured scratchpad drafts when unconfigured or offline, and per-message **标为结论** toggles.
+- **副聊笔记 (Side threads)**: multiple threads per session with optional turn, quote, or file-path anchors, scratchpad notes, inline message annotations, and per-message **标为结论** toggles. If the configured Side-Ask backend fails, it produces a scratchpad draft only when fallback is enabled (the default); otherwise it reports an error.
 - **引用书签 (Quote Jump)**: one-click **抓取当前会话最近回复** timeline picker that reads recent turns from the active Paseo agent timeline, manual excerpt and file-path bookmarking with Markdown blockquote normalization, inline draft annotations, one-click quote insertion back into the main composer, and direct side-thread creation from any bookmark.
 - **Main-thread handoff**: **将 N 条结论注入主输入框** attaches a `<side-chat-context>` composer attachment pill (via the `side-chat-context` attachment source, with draft-text fallback) and focuses the main composer; **打包批注发送** queues the formatted package directly to the bound agent session (`activeTurnBehavior: "queue"`).
 - **Slash command**: `/side` opens the panel, `/side <note>` records a scratchpad note without sending to the main agent, and `/side ?<question>` (or `/side ask <question>`) runs a Side-Ask in the side thread.
 
-All threads, quotes, and draft annotations are persisted locally on the daemon host under `${PASEO_HOME:-~/.paseo}/side-chat-data/<workspaceKey>/sessions/<agentKey>.json` (or a validated custom absolute directory) using `0700` directories, `0600` atomic temp-file writes, strict entity ID regex checks, and symlink-escape protection. Project Git repositories and worktrees are never modified. When HTTP endpoint mode is enabled by the user, side-thread messages and anchored excerpts are sent only to the user-configured HTTP endpoint URL. Because Paseo settings have no write-only secret store, setting `SIDE_CHAT_API_KEY` in the daemon environment is recommended over storing an API key in plugin settings.
+Threads, quotes, and draft annotations are stored outside Git worktrees at `${PASEO_HOME:-~/.paseo}/side-chat-data/<workspaceKey>/sessions/<agentKey>.json` or under a validated custom absolute directory. Invalid storage settings block access until corrected. Scratchpad mode uses neither network nor subprocesses. In HTTP mode the configured endpoint receives the question, recent side-thread context, and any included anchor; redirects are rejected. In command mode the configured executable receives a prompt with that context and runs with the daemon's environment and working directory. A handoff you send may reach the main agent's model provider.
+
+For HTTP mode, `SIDE_CHAT_API_KEY` on the daemon takes precedence over the saved key. Changing the endpoint origin without a replacement key clears only the saved key, not the environment override. Check the new destination before use; saved settings are not a write-only secret store.

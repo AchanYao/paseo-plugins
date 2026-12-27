@@ -19,7 +19,7 @@ Requires Paseo 0.21.3 or newer with plugins enabled on the target daemon host. N
 
 The **Studio Review** settings screen exposes five host-scoped settings (with validation, **Reset to Defaults**, and automatic scan-cache invalidation on change via `settings.subscribe`):
 
-- **`dropRoot`** (string, default `~/Public/drop`): Read-only root directory for staged media drops. Must be a dedicated POSIX absolute (`/...`) or `~/...` subdirectory with forward slashes, no `.` / `..` traversal, no control/NUL chars, and no leading `-`.
+- **`dropRoot`** (string, default `~/Public/drop`): Read-only root directory for staged media drops. Use a dedicated POSIX absolute (`/...`) or `~/...` subdirectory with forward slashes. Dot and parent segments, control characters, and segments beginning with `-` are rejected. Drop discovery includes one nested level; kit discovery is top-level.
 - **`kitsRoot`** (string, default `~/paseo-scratch/content-factory/kits`): Read-only root directory for content-factory kits (same path validation rules).
 - **`dropBaseUrl`** (string, default `http://localhost`): Preview base URL for `drop` bundles (`http://` or `https://` only; embedded credentials, query strings, hash fragments, and control chars are rejected). Does not constrain `PUBLISH.md` preview URLs on `kits` bundles.
 - **`maxBundles`** (integer `1`–`200`, default `40`): Maximum number of deliverable bundles returned after merging and sorting results from both roots.

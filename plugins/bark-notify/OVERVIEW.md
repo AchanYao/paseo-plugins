@@ -5,7 +5,7 @@ Sends multi-channel agent lifecycle notifications from Paseo through Bark push, 
 The daemon component observes Paseo agent lifecycle hooks (`agent.permission.before`, `agent.turn.before`, `agent.turn.after`, `agent.close.after`, and `agent.archive.after`) even when no Paseo app window is focused:
 
 - Permission requested (`agent.permission.before`): sends a high-priority notification immediately (with `level: "timeSensitive"` on Bark) when an agent awaits tool approval, plan review, mode switching, or user answers.
-- Agent finished (`agent.turn.after` with `outcome.kind === "completed"`): sends a normal-priority notification once a turn finishes, filtered by a configurable minimum turn duration (default 5 seconds) so quick 2-second turns do not spam. User-canceled turns are ignored.
+- Agent finished (`agent.turn.after` with `outcome.kind === "completed"`): sends a normal-priority notification when a turn finishes. A configurable minimum duration (default 5 seconds) filters short turns when duration is known. User-canceled turns are ignored.
 - Agent error (`agent.turn.after` with `outcome.kind === "failed"`): sends a high-priority alert immediately without minimum-duration filtering, scrubbing any URLs or configured secrets from the error text first.
 
 Three delivery channels can be enabled independently or together:
@@ -26,7 +26,7 @@ The **Bark 与多通道通知** settings tab under **Settings → Plugins** (als
 
 ## Data access and limits
 
-Bark device keys and webhook URLs are stored in Paseo's host-scoped plugin settings on the daemon host. Masked fields do not echo stored keys back into input values, and changing the Bark server URL without entering a new Bark key clears the previous key automatically. Outbound Bark payloads send `title`, `body`, `group`, `level`, and optional `sound`; outbound custom webhook payloads include `title`, `body`, `text`, `eventType`, `priority`, `timestamp`, and agent `id`, `title`, `provider`, and `workspaceId`, while omitting local filesystem `cwd` paths. Upstream HTTP error bodies and `Location` redirect targets are never echoed in logs or UI messages.
+Bark device keys and webhook URLs are stored in Paseo's host-scoped plugin settings on the daemon host. Masked fields do not make them write-only, and changing the Bark server URL without entering a new Bark key clears the previous key. Bark receives the notification title, body, group, priority level, and optional sound. The webhook receives the source, notification text and event details, and available agent ID, title, provider, and workspace ID; it omits `cwd` and a test push has no agent metadata. Redirects are not followed; upstream HTTP error bodies and redirect targets are not echoed in logs or UI messages.
 
 macOS Notification Center delivery requires a macOS (`darwin`) daemon host; on Linux or Windows hosts, Bark and custom webhook channels remain available. Delivery logs and cooldown state live in daemon memory (capped at 50 log entries) and reset when the plugin or daemon restarts.
 

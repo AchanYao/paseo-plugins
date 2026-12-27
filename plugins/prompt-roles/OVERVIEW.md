@@ -16,11 +16,11 @@ Enable trusted plugins on the target Paseo daemon (`pluginsEnabled: true` in dae
 The **提示词与角色** settings screen exposes two host-scoped settings and two maintenance actions:
 
 - **允许自动注入会话协作角色（`<active-role>`）** (boolean, default `true`): Controls whether eligible interactive sessions automatically receive `<active-role>` instructions on open or reopen.
-- **自定义数据存储目录** (string, default empty): Optional absolute directory on the daemon host. When empty, data is stored at `${PASEO_HOME:-~/.paseo}/prompt-roles-data/store.json`. Relative paths, UNC paths, filesystem roots, symlinks, and `..` traversal segments are rejected.
+- **自定义数据存储目录** (string, default empty): Optional dedicated absolute directory on the daemon host. When empty, data is stored at `${PASEO_HOME:-~/.paseo}/prompt-roles-data/store.json`. Storage validates the path for the daemon platform and rejects roots, UNC paths, traversal, and symlinks. An invalid configured path blocks writes instead of silently sending them to the default directory.
 - **恢复内置模板与角色默认内容** / **完全重置为初始状态**: Restores built-in defaults or resets all custom data and session bindings.
 
 ## Data Access and Limits
 
-All custom prompts, custom roles, pins, and per-session role bindings are stored locally on the daemon host using atomic JSON writes (`0700` directories and `0600` files) and never touch project Git worktrees. The plugin makes no external network requests and stores no secrets.
+Custom prompts and roles, built-in overrides, pins, and recent session-role bindings are stored locally on the daemon host using atomic JSON writes outside project worktrees. Live role selection also updates Paseo session metadata. The plugin makes no direct external requests, but automatically injected role instructions and prompts or role attachments you send can reach the session's model provider.
 
-Background sessions, history opens, providers that report `capabilities.appendSystemPrompt === false`, and Folio workflow-stage agents carrying `folio.task_id`, `folio.run_id`, `folio.stage_id`, or `folio.spawn_nonce` labels never receive automatic role system prompt injection.
+Background and non-interactive sessions, providers that report `capabilities.appendSystemPrompt === false`, and Folio workflow-stage sessions do not receive automatic role injection. It is also skipped when the relevant settings or role storage cannot be used.

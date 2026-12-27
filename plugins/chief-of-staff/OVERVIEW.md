@@ -18,13 +18,13 @@ Brings executive fleet attention triage, multi-level subagent tree tracking, an 
 The plugin settings screen (**幕僚长**) exposes three host-scoped settings:
 
 - **启用 cos_fleet_brief 只读工具** (boolean, default `true`): controls whether ordinary interactive conversations receive `cos_fleet_brief` and its short usage prompt.
-- **卡死阻塞判定阈值** (minutes, default `15`): running sessions with no activity longer than this threshold are escalated into **报错阻塞**.
+- **卡死阻塞判定阈值** (minutes, default `15`): running sessions with no activity longer than this threshold are escalated into **报错阻塞**. The settings UI offers 5, 10, 15, 30, or 60 minutes.
 - **在舰队列表中包含后台助手会话** (boolean, default `false`): optionally include `background` helper agents in triage views.
 
 ## Limits & Data Access
 
 - Read-only by design: this plugin never modifies repository files, never approves permissions automatically, and never sends prompts to agents without explicit user action.
-- Background agents, non-interactive/history opens, and Folio workflow-stage sessions (`folio.task_id`, `folio.run_id`, `folio.stage_id`, `folio.spawn_nonce`) never receive `cos_fleet_brief`.
-- Makes no external network requests and persists no separate files outside Paseo's plugin settings document.
+- Background agents, non-interactive/history opens, and Folio workflow-stage sessions (`folio.task_id`, `folio.run_id`, `folio.stage_id`, `folio.spawn_nonce`) never receive `cos_fleet_brief`. The tool is also omitted if provider policy disallows it or settings are invalid or unreadable; the read-only UI can still use default filters.
+- Makes no external network requests and persists no separate files outside Paseo's plugin settings. When an agent calls the tool or a user sends an attached brief, the summary may go to that agent's model provider.
 
 Requires Paseo 0.22.1 or newer.
