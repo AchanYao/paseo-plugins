@@ -1,11 +1,13 @@
 /**
- * DSH reads an appended system prompt from `_meta.appendSystemPrompt` on
- * `session/new` and `session/load`, and ignores a missing, null, or blank value.
- * Sending nothing therefore keeps DSH's own prompt untouched.
+ * Opt in to live assistant chunks on every ACP session activation. Only a
+ * non-blank appended prompt changes DSH's own prompt.
  */
-export function appendSystemPromptMetadata(
-  systemPrompt: string | undefined,
-): { metadata: Record<string, string> } | Record<string, never> {
-  if (typeof systemPrompt !== "string" || systemPrompt.trim().length === 0) return {};
-  return { metadata: { appendSystemPrompt: systemPrompt } };
+export function dshSessionOpenMetadata(systemPrompt: string | undefined) {
+  const metadata: { streamAssistantChunks: true; appendSystemPrompt?: string } = {
+    streamAssistantChunks: true,
+  };
+  if (typeof systemPrompt === "string" && systemPrompt.trim().length > 0) {
+    metadata.appendSystemPrompt = systemPrompt;
+  }
+  return { metadata };
 }

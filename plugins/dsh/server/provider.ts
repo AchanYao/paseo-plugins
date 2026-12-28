@@ -2,7 +2,7 @@ import { runAcpProvider, type AcpConnector, type AcpTransformer } from "@getpase
 import type { ProviderRegistration } from "@getpaseo/plugin/server/provider";
 import { dshStatus, inspectDshInstallation } from "./diagnostics.js";
 import { enrichDshCatalog, enrichDshModes } from "./modes.js";
-import { appendSystemPromptMetadata } from "./session.js";
+import { dshSessionOpenMetadata } from "./session.js";
 import { configureDshThinking, normalizeDshCatalog, normalizeDshConfigState } from "./thinking.js";
 import { dshToolCall } from "./tool-call.js";
 
@@ -13,11 +13,11 @@ const DSH_DESCRIPTION = "DeepSeek harness with its headless ACP profile.";
 /**
  * The ACP shim already owns the process, sessions, prompts, permissions, and
  * persistence. These transformers add only what DSH needs beyond ACP: the
- * appended prompt metadata, Paseo metadata for its three permission presets,
+ * session-open metadata, Paseo metadata for its three permission presets,
  * and readable tool rows for its generic `other` tool calls.
  */
 const dshTransformer: AcpTransformer = {
-  sessionOpen: ({ systemPrompt }) => appendSystemPromptMetadata(systemPrompt),
+  sessionOpen: ({ systemPrompt }) => dshSessionOpenMetadata(systemPrompt),
   discover: (catalog) => normalizeDshCatalog(enrichDshCatalog(catalog)),
   config: (state) => normalizeDshConfigState({ ...state, modes: enrichDshModes(state.modes) }),
   configure: (change, context) => configureDshThinking(change, context),
