@@ -8,11 +8,12 @@ import {
 } from "../shared/timeline-cards.js";
 
 const mockRpc = vi.fn(async () => ({
-  site: { state: "online", url: "https://folio.example", healthUrl: "https://folio.example", demo: false, sdk: "1", message: "", checkedAt: "", urlSource: "settings" },
+  site: { state: "online", url: "https://folio.example", healthUrl: "https://folio.example", siteId: "site_a", demo: false, sdk: "1", message: "", checkedAt: "", urlSource: "settings" },
   result: { state: "ready", data: { folioUrl: "https://folio.example", attachments: [] } },
 }));
 
-const capturedQueries: Array<{ queryKey: unknown[]; enabled?: boolean }> = [];
+const capturedQueries: Array<{ queryKey: unknown[]; enabled?: boolean; queryFn?: () => Promise<unknown> }> = [];
+let configRevision = "rev_a";
 let mockQueryResponder: (opts: { queryKey: unknown[]; enabled?: boolean }) => {
   isPending: boolean;
   isError: boolean;
@@ -57,6 +58,7 @@ vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: () => null,
   useAgents: () => [],
   useRpc: () => mockRpc,
+  useSettings: () => ({ status: "ready", revision: configRevision }),
   useWorkspaceLayout: () => ({}),
   defineTranslations: (v: unknown) => v,
 }));
@@ -152,6 +154,70 @@ function makeCard(overrides: Partial<FolioToolCardData> = {}): FolioToolCardData
 }
 
 describe("FolioToolCardView rendering", () => {
+  it("pins thumbnail reads to the observed site identity and never starts with an unresolved scope", async () => {
+    const previousResponder = mockQueryResponder;
+    const data = makeCard({ attachmentIds: ["att_photo"], attachmentsMeta: [
+      { id: "att_photo", filename: "photo.png", mimeType: "image/png", sizeBytes: 1024 },
+    ] });
+    try {
+      const scopes: unknown[][] = [];
+      for (const siteId of [null, "site_a", "site_b"]) {
+        configRevision = siteId === "site_b" ? "rev_b" : "rev_a";
+        capturedQueries.length = 0;
+        mockQueryResponder = (opts) => ({ isPending: opts.queryKey[1] === "remote-preview-site" && !siteId,
+          isError: false, data: opts.queryKey[1] === "remote-preview-site" && siteId
+            ? { url: "https://folio.example", healthUrl: "https://api.example", siteId } : undefined,
+          error: null, refetch: vi.fn() });
+        renderTreeText(FolioToolCardView({ data, theme: DARK_THEME, layout: { compact: false }, agentTaskId: "tsk_Azv1" }));
+        const thumbnail = capturedQueries.find((query) => query.queryKey[0] === "folio-timeline-attachment")!;
+        expect(thumbnail.enabled).toBe(Boolean(siteId));
+        if (!siteId) continue;
+        scopes.push(thumbnail.queryKey);
+        mockRpc.mockClear();
+        // The default response isn't raster bytes; inspect the request before decoding rejects it.
+        await expect(thumbnail.queryFn?.()).rejects.toThrow("[NOT_RASTER]");
+        expect(mockRpc).toHaveBeenCalledExactlyOnceWith({ taskId: data.taskId, attachmentId: "att_photo",
+          expectedSiteUrl: "https://folio.example", expectedApiUrl: "https://api.example",
+          expectedSiteId: siteId, expectedConfigRevision: configRevision });
+      }
+      expect(scopes[0]).not.toEqual(scopes[1]);
+    } finally {
+      mockQueryResponder = previousResponder;
+      configRevision = "rev_a";
+      mockRpc.mockClear();
+    }
+  });
+
+  it("discards previous-site timeline metadata and retries under the new site and config revision", async () => {
+    const previous = mockQueryResponder;
+    const data = makeCard({ truncated: true, body: "Local summary", attachmentIds: ["att_old"] });
+    const oldSite = { url: "https://folio.example", healthUrl: "https://folio.example", siteId: "site_a" };
+    const newSite = { url: "https://next.example", healthUrl: "https://next.example", siteId: "site_b" };
+    const oldPayload = { folioUrl: oldSite.url, body: "old remote content", attachments: [{ id: "att_old", filename: "old-site.pdf", mimeType: "application/pdf", sizeBytes: 500 }] };
+    try {
+      const scopes: unknown[][] = [];
+      for (const active of [oldSite, newSite]) {
+        configRevision = active.siteId === "site_a" ? "rev_a" : "rev_b";
+        capturedQueries.length = 0;
+        mockQueryResponder = (opts) => ({ isPending: false, isError: false, error: null, refetch: vi.fn(),
+          data: opts.queryKey[1] === "remote-preview-site" ? active : opts.queryKey[0] === "folio-timeline-hydrate"
+            ? { site: oldSite, payload: oldPayload } : undefined });
+        const text = renderTreeText(FolioToolCardView({ data, theme: DARK_THEME, layout: { compact: false }, agentTaskId: "tsk_Azv1" }));
+        const hydrate = capturedQueries.find((q) => q.queryKey[0] === "folio-timeline-hydrate")!;
+        scopes.push(hydrate.queryKey);
+        if (active === oldSite) expect(text).toContain("old-site.pdf");
+        else {
+          expect(text).not.toContain("old-site.pdf");
+          expect(text).not.toContain("old remote content");
+          await expect(hydrate.queryFn?.()).rejects.toThrow("此前的 Folio 站点");
+          expect(mockRpc).toHaveBeenLastCalledWith(expect.objectContaining({ expectedSiteUrl: newSite.url,
+            expectedApiUrl: newSite.healthUrl, expectedSiteId: newSite.siteId, expectedConfigRevision: "rev_b" }));
+        }
+      }
+      expect(scopes[0]).not.toEqual(scopes[1]);
+    } finally { mockQueryResponder = previous; configRevision = "rev_a"; mockRpc.mockClear(); }
+  });
+
   it("renders comment, delivery, brief (read-only), reject, and evidence cards natively", () => {
     capturedQueries.length = 0;
     const commentText = renderTreeText(
@@ -254,17 +320,20 @@ describe("FolioToolCardView rendering", () => {
     // Once metadata resolves as PDF / SVG, zero attachment byte queries are even mounted.
     capturedQueries.length = 0;
     mockQueryResponder = (opts) => {
+      if (opts.queryKey[1] === "remote-preview-site") {
+        return { isPending: false, isError: false, data: { url: "https://folio.example", healthUrl: "https://folio.example", siteId: "site_a" }, error: null, refetch: vi.fn() };
+      }
       if (opts.queryKey[0] === "folio-timeline-hydrate") {
         return {
           isPending: false,
           isError: false,
-          data: {
+          data: { site: { url: "https://folio.example", healthUrl: "https://folio.example", siteId: "site_a" }, payload: {
             folioUrl: "https://folio.example",
             attachments: [
               { id: "att_pdf1", filename: "report.pdf", mimeType: "application/pdf", sizeBytes: 4096 },
               { id: "att_svg1", filename: "icon.svg", mimeType: "image/svg+xml", sizeBytes: 512 },
             ],
-          },
+          } },
           error: null,
           refetch: vi.fn(),
         };
@@ -361,6 +430,7 @@ describe("index.client.tsx registration", () => {
       addSlashCommand: vi.fn(() => () => {}),
       addTimelineRenderer: vi.fn(() => stopRenderer),
       addTimelineTransformer: vi.fn(() => stopTransformer),
+      subscribe: vi.fn(() => Object.assign(() => {}, { ready: Promise.resolve() })),
       i18n: { t: (_: unknown, key: string) => key },
     };
 

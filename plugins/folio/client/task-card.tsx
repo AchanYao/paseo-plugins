@@ -28,7 +28,7 @@ export function FolioTaskCardView({
   layout: { compact: boolean };
 }) {
   const [openError, setOpenError] = useState("");
-  const outcome = startOutcome({ started: data.started, startError: data.startError, autoStart: data.autoStart });
+  const outcome = startOutcome(data);
   const attach = attachOutcome(data);
   const toneColor = theme.colors[outcome.tone === "success" ? "statusSuccess" : outcome.tone === "danger" ? "statusDanger" : "statusWarning"];
   const target = resolveFolioTaskLink(data.folioUrl, data.taskId);

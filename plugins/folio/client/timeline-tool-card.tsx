@@ -10,10 +10,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Image, Pressable, Text, View } from "react-native";
 import { folioStatusRpc } from "../shared/contract.js";
-import { folioReviewBriefListRpc } from "../shared/review-brief.js";
+import { folioReviewBriefListRpc, matchesRemotePreviewSite } from "../shared/review-brief.js";
 import { FOLIO_TASK_ID_LABEL } from "../shared/task-agents.js";
 import {
-  folioAttachmentBytesRpc,
   folioTimelineHydrateRpc,
   type FolioTimelineAttachmentMeta,
   type FolioToolCardData,
@@ -22,7 +21,6 @@ import { resolveFolioTaskLink } from "../shared/url.js";
 import {
   type AttachmentErrorKind,
   type CardTone,
-  buildImageDataUri,
   canFetchAttachmentBytes,
   cardChromeForData,
   cardHeaderSubtitle,
@@ -44,7 +42,7 @@ import {
   briefStatusBadgeMeta,
   supportsReviewBriefs,
 } from "./review-brief-logic.js";
-import { FolioImageLightboxModal } from "./visual-preview.js";
+import { FolioImageLightboxModal, useRasterImageUri, useRemotePreviewSiteScope } from "./visual-preview.js";
 
 function toneColor(theme: PluginTheme, tone: CardTone): string {
   if (tone === "success") return theme.colors.statusSuccess;
@@ -118,25 +116,9 @@ function ImageAttachmentTile({
   onOpenFolio: () => void;
   onDegrade: (attId: string, kind: AttachmentErrorKind, message: string) => void;
 }) {
-  const fetchBytes = useRpc(folioAttachmentBytesRpc);
   const smFont = theme.fontSize?.sm ?? 12;
   const fetchAllowed = canFetchAttachmentBytes({ meta, hasConfirmedMeta, hydratePending });
-
-  const query = useQuery({
-    queryKey: ["folio-timeline-attachment", taskId, meta.id],
-    queryFn: async () => {
-      const bytes = await fetchBytes({ taskId, attachmentId: meta.id });
-      const uri = buildImageDataUri(bytes);
-      if (!uri) {
-        throw new Error("[NOT_RASTER] 非位图格式，不支持原地渲染");
-      }
-      return uri;
-    },
-    enabled: fetchAllowed,
-    staleTime: 5 * 60_000,
-    gcTime: 10 * 60_000,
-    retry: false,
-  });
+  const { query, retry } = useRasterImageUri(taskId, meta.id, fetchAllowed);
 
   const classifiedError = useMemo(
     () => (query.isError ? classifyAttachmentError(query.error) : null),
@@ -210,7 +192,7 @@ function ImageAttachmentTile({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={`重试加载 ${meta.filename}`}
-            onPress={() => void query.refetch()}
+            onPress={retry}
             style={{
               paddingHorizontal: 10,
               paddingVertical: compact ? 10 : 4,
@@ -610,6 +592,7 @@ export function FolioToolCardView({
   );
 
   const hydrateRpc = useRpc(folioTimelineHydrateRpc);
+  const { scope, configRevision, probing, refetchSiteStatus } = useRemotePreviewSiteScope({ enabled: hydratePlan.needed });
   const hydrateQuery = useQuery({
     queryKey: [
       "folio-timeline-hydrate",
@@ -619,8 +602,10 @@ export function FolioToolCardView({
       data.stageRunId,
       hydratePlan.needContent ? "content" : "meta",
       data.attachmentIds.join(","),
+      scope,
     ],
     queryFn: async () => {
+      if (!scope.displayUrl || !scope.apiUrl || !scope.siteId) throw new Error("未能核对当前 Folio 站点身份。");
       const response = await hydrateRpc({
         taskId: guard.effectiveTaskId,
         action: data.action,
@@ -628,24 +613,28 @@ export function FolioToolCardView({
         ...(data.stageRunId ? { stageRunId: data.stageRunId } : {}),
         ...(data.attachmentIds.length > 0 ? { attachmentIds: data.attachmentIds } : {}),
         needContent: hydratePlan.needContent,
+        expectedSiteUrl: scope.displayUrl,
+        expectedApiUrl: scope.apiUrl,
+        expectedSiteId: scope.siteId,
+        ...(configRevision ? { expectedConfigRevision: configRevision } : {}),
       });
       if (response.result.state !== "ready") {
         throw new Error(response.result.message);
       }
-      return response.result.data;
+      if (response.site.siteId !== scope.siteId || !matchesRemotePreviewSite(response.site, scope)) {
+        throw new Error("时间线详情来自此前的 Folio 站点，未显示。请刷新后重试。");
+      }
+      return { site: response.site, payload: response.result.data };
     },
-    enabled: hydratePlan.needed,
+    enabled: hydratePlan.needed && !probing,
     staleTime: 5 * 60_000,
     gcTime: 10 * 60_000,
     retry: false,
   });
 
-  const merged = useMemo(() => {
-    if (hydrateQuery.data) {
-      return mergeHydratedData(data, hydrateQuery.data);
-    }
-    return data;
-  }, [data, hydrateQuery.data]);
+  const hydrated = hydrateQuery.data && scope.siteId && hydrateQuery.data.site?.siteId === scope.siteId &&
+    matchesRemotePreviewSite(hydrateQuery.data.site, scope) ? hydrateQuery.data.payload : undefined;
+  const merged = useMemo(() => hydrated ? mergeHydratedData(data, hydrated) : data, [data, hydrated]);
 
   const [bodyExpanded, setBodyExpanded] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
@@ -666,7 +655,7 @@ export function FolioToolCardView({
     }
   }, [merged.briefSections, openSectionIds, sectionTouched]);
 
-  const knownFolioUrl = hydrateQuery.data?.folioUrl ?? "";
+  const knownFolioUrl = scope.displayUrl;
   const { open: openFolio, openError } = useOpenFolioTask(knownFolioUrl, guard.effectiveTaskId);
 
   const loadBriefList = useRpc(folioReviewBriefListRpc);
@@ -1299,7 +1288,7 @@ export function FolioToolCardView({
           </Text>
           <Pressable
             accessibilityRole="button"
-            onPress={() => void hydrateQuery.refetch()}
+            onPress={() => { refetchSiteStatus(); void hydrateQuery.refetch(); }}
             style={{
               minHeight: compact ? 44 : 26,
               paddingHorizontal: 10,

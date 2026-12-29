@@ -1,4 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
+import * as paseoClient from "@getpaseo/plugin/client";
 import { useRpc } from "@getpaseo/plugin/client";
 import { HtmlFrame, Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
@@ -14,9 +15,13 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
+import { folioSettings, folioStatusRpc } from "../shared/contract.js";
 import {
+  buildRemotePreviewSiteScope,
   folioAttachmentHtmlRpc,
+  matchesRemotePreviewSite,
   type FolioReviewBriefAttachment,
+  type RemotePreviewSiteScope,
 } from "../shared/review-brief.js";
 import {
   ATTACHMENT_ERROR_PREFIXES,
@@ -25,12 +30,13 @@ import {
 import {
   HTML_VIEWPORT_PRESETS,
   type HtmlViewportPresetId,
-  buildSandboxedHtmlDocument,
   detectThemeMode,
+  findHtmlViewportPreset,
   isHtmlFrameAvailable,
   isModalHtmlFrameActive,
   subscribeModalHtmlFrame,
 } from "./html-sandbox.js";
+import { PreviewFrame } from "./preview-frame.js";
 import {
   LIGHTBOX_COMPACT_ZOOM_PRESETS,
   LIGHTBOX_MAX_ZOOM,
@@ -65,28 +71,160 @@ export interface FolioLightboxImageItem {
   sizeBytes: number | null;
 }
 
-function useRasterImageUri(taskId: string, attachmentId: string, enabled: boolean, siteKey = "") {
+export interface RemotePreviewIdentityProps {
+  /** Display Folio site URL when known (never an authorization input). */
+  siteUrl?: string;
+  /** Same-URL Folio `/health.siteId` when already known from the parent view. */
+  siteId?: string;
+  /** Explicit authorization generation override (defaults to host settings revision). */
+  authGeneration?: string;
+}
+
+type PaseoSettingsHook = (definition: typeof folioSettings) => {
+  status?: string;
+  revision?: string;
+  values?: { url?: string; healthUrl?: string; token?: string };
+} | null;
+
+/** Public `useSettings` may be absent on older test doubles/hosts. */
+function readPaseoSettingsHook(): PaseoSettingsHook | null {
+  try {
+    const candidate = paseoClient.useSettings;
+    return typeof candidate === "function" ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds the INV-8 remote cache scope: display URL + actual API base + same-address `siteId` +
+ * authorization generation (host settings revision). Paseo's per-host plugin QueryClient already
+ * isolates host/installation; no token is ever placed in the cache key.
+ */
+export function useRemotePreviewSiteScope(input: {
+  siteKey?: string;
+  siteUrl?: string;
+  siteId?: string;
+  authGeneration?: string;
+  enabled?: boolean;
+}): { scope: RemotePreviewSiteScope; configRevision?: string; probing: boolean; refetchSiteStatus: () => void } {
+  const readSettings = readPaseoSettingsHook();
+  const settingsState = readSettings ? readSettings(folioSettings) : null;
+  const hasSettingsRevision =
+    settingsState?.status === "ready" || settingsState?.status === "invalid";
+  const configRevision = hasSettingsRevision
+    ? settingsState?.revision ?? "invalid"
+    : settingsState?.status || "unavailable";
+  const settingsValues = settingsState?.status === "ready" ? settingsState.values : undefined;
+  const fetchStatus = useRpc(folioStatusRpc);
+  const providedSiteId = (input.siteId ?? "").trim();
+  const statusProbeScope = buildRemotePreviewSiteScope({
+    siteKey: input.siteKey,
+    apiUrl: input.siteKey,
+    siteUrl: input.siteUrl,
+    authGeneration: configRevision,
+  });
+  const statusQuery = useQuery({
+    queryKey: [
+      "folio",
+      "remote-preview-site",
+      statusProbeScope.apiUrl,
+      statusProbeScope.displayUrl,
+      configRevision,
+    ],
+    queryFn: () => (typeof fetchStatus === "function" ? fetchStatus({}) : Promise.reject(new Error("unavailable"))),
+    enabled: Boolean(input.enabled !== false && !providedSiteId),
+    staleTime: 15_000,
+    gcTime: 60_000,
+    retry: false,
+  });
+  const statusData =
+    statusQuery?.data && typeof statusQuery.data === "object" && !Array.isArray(statusQuery.data)
+      ? statusQuery.data
+      : null;
+  const statusUrl = statusData && "url" in statusData && typeof statusData.url === "string" ? statusData.url : "";
+  const statusHealthUrl =
+    statusData && "healthUrl" in statusData && typeof statusData.healthUrl === "string"
+      ? statusData.healthUrl
+      : "";
+  const statusSiteId =
+    statusData && "siteId" in statusData && typeof statusData.siteId === "string" ? statusData.siteId : "";
+  const scope = buildRemotePreviewSiteScope({
+    siteKey: statusHealthUrl || input.siteKey || settingsValues?.healthUrl,
+    apiUrl: statusHealthUrl || input.siteKey || settingsValues?.healthUrl,
+    siteUrl: input.siteUrl || statusUrl || settingsValues?.url,
+    siteId: providedSiteId || statusSiteId,
+    authGeneration: input.authGeneration || configRevision,
+  });
+  const refetchSiteStatus = () => {
+    if (typeof statusQuery?.refetch === "function") void statusQuery.refetch();
+  };
+  return {
+    scope,
+    ...(hasSettingsRevision ? { configRevision } : {}),
+    probing: !providedSiteId && statusQuery?.isPending === true,
+    refetchSiteStatus,
+  };
+}
+
+export function useRasterImageUri(
+  taskId: string,
+  attachmentId: string,
+  enabled: boolean,
+  siteKey = "",
+  identity?: RemotePreviewIdentityProps,
+) {
   const fetchBytes = useRpc(folioAttachmentBytesRpc);
-  return useQuery({
-    queryKey: ["folio-timeline-attachment", taskId, attachmentId, { siteKey }],
+  const { scope, configRevision, probing, refetchSiteStatus } = useRemotePreviewSiteScope({
+    siteKey,
+    siteUrl: identity?.siteUrl,
+    siteId: identity?.siteId,
+    authGeneration: identity?.authGeneration,
+    enabled: Boolean(enabled && taskId && attachmentId),
+  });
+  const query = useQuery({
+    queryKey: [
+      "folio-timeline-attachment",
+      taskId,
+      attachmentId,
+      {
+        siteKey: scope.siteKey,
+        displayUrl: scope.displayUrl,
+        apiUrl: scope.apiUrl,
+        siteId: scope.siteId,
+        authGeneration: scope.authGeneration,
+      },
+    ],
     queryFn: async () => {
-      const bytes = await fetchBytes({ taskId, attachmentId });
+      if (!scope.displayUrl || !scope.apiUrl || !scope.siteId) {
+        throw new Error("[OFFLINE] 未能核对当前 Folio 站点身份，请刷新后重试。");
+      }
+      const bytes = await fetchBytes({ taskId, attachmentId,
+        expectedSiteUrl: scope.displayUrl,
+        expectedApiUrl: scope.apiUrl,
+        expectedSiteId: scope.siteId,
+        ...(configRevision ? { expectedConfigRevision: configRevision } : {}),
+      });
       const uri = buildImageDataUri(bytes);
       if (!uri) {
         throw new Error("[NOT_RASTER] 文件已损坏或解码失败");
       }
       return uri;
     },
-    enabled: Boolean(enabled && taskId && attachmentId),
+    enabled: Boolean(enabled && taskId && attachmentId && !probing),
     staleTime: 5 * 60_000,
     gcTime: 10 * 60_000,
     retry: false,
   });
+  return { query, retry: () => { refetchSiteStatus(); void query.refetch(); } };
 }
 
 function LightboxThumbnailButton({
   taskId,
   siteKey = "",
+  siteUrl,
+  siteId,
+  authGeneration,
   meta,
   active,
   badgeLabel,
@@ -96,6 +234,9 @@ function LightboxThumbnailButton({
 }: {
   taskId: string;
   siteKey?: string;
+  siteUrl?: string;
+  siteId?: string;
+  authGeneration?: string;
   meta: FolioLightboxImageItem;
   active: boolean;
   badgeLabel: string;
@@ -103,7 +244,11 @@ function LightboxThumbnailButton({
   theme: PluginTheme;
   onPress: () => void;
 }) {
-  const query = useRasterImageUri(taskId, meta.id, true, siteKey);
+  const { query } = useRasterImageUri(taskId, meta.id, true, siteKey, {
+    siteUrl,
+    siteId,
+    authGeneration,
+  });
   const smFont = theme.fontSize?.sm ?? 12;
 
   return (
@@ -158,6 +303,9 @@ function LightboxThumbnailButton({
 function LightboxImagePane({
   taskId,
   siteKey = "",
+  siteUrl,
+  siteId,
+  authGeneration,
   meta,
   badgeLabel,
   zoom,
@@ -172,6 +320,9 @@ function LightboxImagePane({
 }: {
   taskId: string;
   siteKey?: string;
+  siteUrl?: string;
+  siteId?: string;
+  authGeneration?: string;
   meta: FolioLightboxImageItem;
   badgeLabel?: string;
   zoom: LightboxZoomState;
@@ -184,7 +335,11 @@ function LightboxImagePane({
   onToggleZoom: (attachmentId: string) => void;
   onOpenFolio: () => void;
 }) {
-  const query = useRasterImageUri(taskId, meta.id, true, siteKey);
+  const { query, retry } = useRasterImageUri(taskId, meta.id, true, siteKey, {
+    siteUrl,
+    siteId,
+    authGeneration,
+  });
   const [measuredViewport, setMeasuredViewport] = useState<LightboxSize | null>(null);
   const smFont = theme.fontSize?.sm ?? 12;
 
@@ -314,7 +469,7 @@ function LightboxImagePane({
           <View style={{ flexDirection: "row", gap: 8 }}>
             <Pressable
               accessibilityRole="button"
-              onPress={() => void query.refetch()}
+              onPress={retry}
               style={{
                 minHeight: compact ? 44 : 30,
                 paddingHorizontal: 12,
@@ -463,6 +618,9 @@ function LightboxImagePane({
 export function FolioImageLightboxModal({
   taskId,
   siteKey = "",
+  siteUrl,
+  siteId,
+  authGeneration,
   images,
   open,
   initialIndex,
@@ -474,6 +632,9 @@ export function FolioImageLightboxModal({
 }: {
   taskId: string;
   siteKey?: string;
+  siteUrl?: string;
+  siteId?: string;
+  authGeneration?: string;
   images: readonly FolioLightboxImageItem[];
   open: boolean;
   initialIndex: number;
@@ -960,6 +1121,9 @@ export function FolioImageLightboxModal({
                 <LightboxImagePane
                   taskId={taskId}
                   siteKey={siteKey}
+                  siteUrl={siteUrl}
+                  siteId={siteId}
+                  authGeneration={authGeneration}
                   meta={itemA}
                   badgeLabel={`A · ${safeIndexA + 1}`}
                   zoom={zoom}
@@ -975,6 +1139,9 @@ export function FolioImageLightboxModal({
                 <LightboxImagePane
                   taskId={taskId}
                   siteKey={siteKey}
+                  siteUrl={siteUrl}
+                  siteId={siteId}
+                  authGeneration={authGeneration}
                   meta={itemB}
                   badgeLabel={`B · ${safeIndexB + 1}`}
                   zoom={zoom}
@@ -1046,6 +1213,9 @@ export function FolioImageLightboxModal({
                 <LightboxImagePane
                   taskId={taskId}
                   siteKey={siteKey}
+                  siteUrl={siteUrl}
+                  siteId={siteId}
+                  authGeneration={authGeneration}
                   meta={activeAbItem}
                   badgeLabel={abShowingB ? `B · ${safeIndexB + 1}` : `A · ${safeIndexA + 1}`}
                   zoom={zoom}
@@ -1063,6 +1233,9 @@ export function FolioImageLightboxModal({
               <LightboxImagePane
                 taskId={taskId}
                 siteKey={siteKey}
+                siteUrl={siteUrl}
+                siteId={siteId}
+                authGeneration={authGeneration}
                 meta={itemA}
                 zoom={zoom}
                 naturalSize={naturalSizes[sizeKey(itemA.id)] ?? null}
@@ -1125,6 +1298,9 @@ export function FolioImageLightboxModal({
                       key={img.id}
                       taskId={taskId}
                       siteKey={siteKey}
+                      siteUrl={siteUrl}
+                      siteId={siteId}
+                      authGeneration={authGeneration}
                       meta={img}
                       active={isA || isB}
                       badgeLabel={badge}
@@ -1194,6 +1370,9 @@ export function FolioImageLightboxModal({
 export function FolioHtmlPreviewStage({
   taskId,
   siteKey = "",
+  siteUrl,
+  siteId,
+  authGeneration,
   htmlItems,
   defaultExpanded,
   surface = "workbench",
@@ -1204,6 +1383,9 @@ export function FolioHtmlPreviewStage({
 }: {
   taskId: string;
   siteKey?: string;
+  siteUrl?: string;
+  siteId?: string;
+  authGeneration?: string;
   htmlItems: readonly FolioReviewBriefAttachment[];
   defaultExpanded: boolean;
   surface?: "workbench" | "timeline" | "modal" | "panel";
@@ -1246,9 +1428,31 @@ export function FolioHtmlPreviewStage({
   );
 
   const shouldFetch = Boolean(activeItem && (expanded || fullscreenOpen));
+  const { scope, configRevision, refetchSiteStatus } = useRemotePreviewSiteScope({
+    siteKey,
+    siteUrl,
+    siteId,
+    authGeneration,
+    enabled: shouldFetch,
+  });
+  const previewSiteKey = {
+    siteKey: scope.siteKey,
+    displayUrl: scope.displayUrl,
+    apiUrl: scope.apiUrl,
+    siteId: scope.siteId,
+    authGeneration: scope.authGeneration,
+  };
   const query = useQuery({
-    queryKey: ["folio", "attachment-html", taskId, activeItem?.id ?? "", { siteKey }],
-    queryFn: () => fetchHtml({ taskId, attachmentId: activeItem!.id }),
+    queryKey: ["folio", "attachment-html", taskId, activeItem?.id ?? "", previewSiteKey],
+    queryFn: () =>
+      fetchHtml({
+        taskId,
+        attachmentId: activeItem!.id,
+        ...(scope.displayUrl ? { expectedSiteUrl: scope.displayUrl } : {}),
+        ...(scope.apiUrl ? { expectedApiUrl: scope.apiUrl } : {}),
+        ...(scope.siteId ? { expectedSiteId: scope.siteId } : {}),
+        ...(configRevision ? { expectedConfigRevision: configRevision } : {}),
+      }),
     enabled: shouldFetch,
     staleTime: 5 * 60_000,
     gcTime: 10 * 60_000,
@@ -1256,20 +1460,43 @@ export function FolioHtmlPreviewStage({
   });
 
   useEffect(() => {
+    setFrameError("");
+  }, [
+    activeItem?.id,
+    taskId,
+    scope.siteKey,
+    scope.displayUrl,
+    scope.apiUrl,
+    scope.siteId,
+    scope.authGeneration,
+  ]);
+
+  // Only the current query result's server-built controlled static preview copy is ever rendered.
+  // Reject responses whose site identity or attachment view no longer matches the current scope.
+  const result = query.data?.result;
+  const readyResult = result?.state === "ready" ? result : undefined;
+  const siteMatches = matchesRemotePreviewSite(query.data?.site, scope);
+  const attachmentMatches = !readyResult?.attachmentId || readyResult.attachmentId === activeItem?.id;
+  const staleMismatch = Boolean(query.data && (!siteMatches || !attachmentMatches));
+  const previewHtml = !query.isError && !staleMismatch && readyResult ? readyResult.html : "";
+
+  useEffect(() => {
+    if (query.data && !matchesRemotePreviewSite(query.data.site, scope)) {
+      refetchSiteStatus();
+    }
+  }, [query.data, scope.displayUrl, scope.apiUrl, scope.siteId]);
+
+  useEffect(() => {
     if (
       activeItem &&
+      !staleMismatch &&
       query.data?.result.state === "error" &&
       query.data.result.code === "gone"
     ) {
       onAttachmentGone?.(activeItem.id);
     }
-  }, [activeItem, query.data, onAttachmentGone]);
+  }, [activeItem, query.data, staleMismatch, onAttachmentGone]);
 
-  const rawHtml = query.data?.result.state === "ready" ? query.data.result.html : "";
-  const sandboxedHtml = useMemo(
-    () => (rawHtml ? buildSandboxedHtmlDocument(rawHtml, theme) : ""),
-    [rawHtml, theme],
-  );
   const themeMode = useMemo(() => detectThemeMode(theme), [theme]);
   const htmlFrameReady = isHtmlFrameAvailable(HtmlFrame);
   const smFont = theme.fontSize?.sm ?? 12;
@@ -1277,16 +1504,17 @@ export function FolioHtmlPreviewStage({
 
   if (!activeItem) return null;
 
-  const errorMessage = query.isError
-    ? query.error instanceof Error
-      ? query.error.message
-      : "拉取 HTML 原型失败"
-    : query.data?.result.state === "error"
-      ? query.data.result.message
-      : frameError;
+  const errorMessage = staleMismatch
+    ? "站点或附件身份已变化，未展示旧预览，请重试。"
+    : query.isError
+      ? query.error instanceof Error
+        ? query.error.message
+        : "拉取 HTML 原型失败"
+      : result?.state === "error"
+        ? result.message
+        : frameError;
 
-  const activePresetObj =
-    HTML_VIEWPORT_PRESETS.find((preset) => preset.id === viewportPreset) ?? HTML_VIEWPORT_PRESETS[0]!;
+  const activePresetObj = findHtmlViewportPreset(viewportPreset);
 
   return (
     <View
@@ -1370,7 +1598,7 @@ export function FolioHtmlPreviewStage({
             </Text>
           )}
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, smFont - 1) }}>
-            {formatBytes(activeItem.sizeBytes)} · 沙箱预览 · 零外网 · {themeMode === "dark" ? "暗色同步" : "浅色同步"}
+            {formatBytes(activeItem.sizeBytes)} · 受控静态预览 · 禁脚本 · 零外网 · {themeMode === "dark" ? "暗色同步" : "浅色同步"}
           </Text>
         </View>
 
@@ -1468,6 +1696,7 @@ export function FolioHtmlPreviewStage({
                   accessibilityRole="button"
                   onPress={() => {
                     setFrameError("");
+                    refetchSiteStatus();
                     void query.refetch();
                   }}
                   style={{
@@ -1499,17 +1728,19 @@ export function FolioHtmlPreviewStage({
                 </Pressable>
               </View>
             </View>
-          ) : sandboxedHtml ? (
-            <HtmlFrame
-              html={sandboxedHtml}
-              csp={{}}
+          ) : previewHtml ? (
+            <PreviewFrame
+              trust="remote"
+              previewHtml={previewHtml}
+              theme={theme}
               height={compact ? 280 : 380}
               scrollEnabled={true}
               active={true}
+              compact={compact}
+              onOpenOriginal={onOpenFolio}
+              originalActionLabel="打开 Folio ↗"
               onError={(event) => {
-                if (event.type === "load") {
-                  setFrameError(`沙箱渲染异常：${event.message}`);
-                }
+                setFrameError(`沙箱渲染异常：${event.message}`);
               }}
             />
           ) : null}
@@ -1577,7 +1808,7 @@ export function FolioHtmlPreviewStage({
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               {!compact ? (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: Math.max(10, smFont - 1) }}>
-                  CSP: default-src &apos;none&apos;
+                  受控静态副本 · script-src &apos;none&apos;
                 </Text>
               ) : null}
               <Pressable
@@ -1636,10 +1867,29 @@ export function FolioHtmlPreviewStage({
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: smFont }}>正在加载原型…</Text>
               </View>
             ) : errorMessage ? (
-              <Text style={{ color: theme.colors.statusWarning, fontSize: smFont, padding: 16 }}>
-                {errorMessage}
-              </Text>
-            ) : sandboxedHtml && htmlFrameReady ? (
+              <View style={{ padding: 16, gap: 8, alignItems: "center", justifyContent: "center" }}>
+                <Icon name="AlertTriangle" size={20} color={theme.colors.statusWarning} />
+                <Text style={{ color: theme.colors.statusWarning, fontSize: smFont, textAlign: "center" }}>
+                  {errorMessage}
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="在 Folio 中打开原件"
+                  onPress={onOpenFolio}
+                  style={{
+                    minHeight: btnMinH,
+                    paddingHorizontal: 12,
+                    justifyContent: "center",
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface0,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.accent, fontSize: smFont }}>打开 Folio ↗</Text>
+                </Pressable>
+              </View>
+            ) : previewHtml && htmlFrameReady ? (
               activePresetObj.widthPx ? (
                 <ScrollView
                   horizontal
@@ -1657,7 +1907,20 @@ export function FolioHtmlPreviewStage({
                       backgroundColor: theme.colors.surface0,
                     }}
                   >
-                    <HtmlFrame html={sandboxedHtml} csp={{}} fill={true} scrollEnabled={true} active={true} />
+                    <PreviewFrame
+                      trust="remote"
+                      previewHtml={previewHtml}
+                      theme={theme}
+                      fill={true}
+                      scrollEnabled={true}
+                      active={true}
+                      compact={compact}
+                      onOpenOriginal={onOpenFolio}
+                      originalActionLabel="打开 Folio ↗"
+                      onError={(event) => {
+                        setFrameError(`沙箱渲染异常：${event.message}`);
+                      }}
+                    />
                   </View>
                 </ScrollView>
               ) : (
@@ -1669,7 +1932,20 @@ export function FolioHtmlPreviewStage({
                     backgroundColor: theme.colors.surface0,
                   }}
                 >
-                  <HtmlFrame html={sandboxedHtml} csp={{}} fill={true} scrollEnabled={true} active={true} />
+                  <PreviewFrame
+                    trust="remote"
+                    previewHtml={previewHtml}
+                    theme={theme}
+                    fill={true}
+                    scrollEnabled={true}
+                    active={true}
+                    compact={compact}
+                    onOpenOriginal={onOpenFolio}
+                    originalActionLabel="打开 Folio ↗"
+                    onError={(event) => {
+                      setFrameError(`沙箱渲染异常：${event.message}`);
+                    }}
+                  />
                 </View>
               )
             ) : (
@@ -1687,6 +1963,9 @@ export function FolioHtmlPreviewStage({
 function ImageGalleryCard({
   taskId,
   siteKey = "",
+  siteUrl,
+  siteId,
+  authGeneration,
   meta,
   theme,
   compact,
@@ -1698,6 +1977,9 @@ function ImageGalleryCard({
 }: {
   taskId: string;
   siteKey?: string;
+  siteUrl?: string;
+  siteId?: string;
+  authGeneration?: string;
   meta: FolioReviewBriefAttachment;
   theme: PluginTheme;
   compact: boolean;
@@ -1707,7 +1989,11 @@ function ImageGalleryCard({
   onOpenFolio: () => void;
   onAttachmentGone?: (attachmentId: string) => void;
 }) {
-  const query = useRasterImageUri(taskId, meta.id, true, siteKey);
+  const { query, retry } = useRasterImageUri(taskId, meta.id, true, siteKey, {
+    siteUrl,
+    siteId,
+    authGeneration,
+  });
   const smFont = theme.fontSize?.sm ?? 12;
 
   useEffect(() => {
@@ -1742,7 +2028,7 @@ function ImageGalleryCard({
         <View style={{ flexDirection: "row", gap: 8 }}>
           <Pressable
             accessibilityRole="button"
-            onPress={() => void query.refetch()}
+            onPress={retry}
             style={{ minHeight: compact ? 44 : 26, justifyContent: "center" }}
           >
             <Text style={{ color: theme.colors.foreground, fontSize: smFont - 1, fontWeight: "500" }}>重试</Text>
@@ -1834,6 +2120,9 @@ function ImageGalleryCard({
 export function FolioVisualAttachments({
   taskId,
   siteKey = "",
+  siteUrl,
+  siteId,
+  authGeneration,
   attachmentIds,
   attachments,
   defaultHtmlExpanded,
@@ -1845,6 +2134,9 @@ export function FolioVisualAttachments({
 }: {
   taskId: string;
   siteKey?: string;
+  siteUrl?: string;
+  siteId?: string;
+  authGeneration?: string;
   attachmentIds: readonly string[];
   attachments: readonly FolioReviewBriefAttachment[];
   defaultHtmlExpanded: boolean;
@@ -1860,10 +2152,20 @@ export function FolioVisualAttachments({
     index: number;
     mode: LightboxCompareMode;
   }>({ open: false, index: 0, mode: "single" });
+  const { scope } = useRemotePreviewSiteScope({
+    siteKey,
+    siteUrl,
+    siteId,
+    authGeneration,
+  });
+  const resolvedSiteUrl = siteUrl || scope.displayUrl;
+  const resolvedSiteId = siteId || scope.siteId;
+  const resolvedAuthGeneration = authGeneration || scope.authGeneration;
 
   useEffect(() => {
     setGoneIds(new Set());
-  }, [taskId]);
+    setLightboxState((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, [taskId, scope.apiUrl, scope.displayUrl, scope.siteId, scope.authGeneration]);
 
   const handleAttachmentGone = useCallback((id: string) => {
     setGoneIds((prev) => {
@@ -1900,6 +2202,9 @@ export function FolioVisualAttachments({
         <FolioHtmlPreviewStage
           taskId={taskId}
           siteKey={siteKey}
+          siteUrl={resolvedSiteUrl}
+          siteId={resolvedSiteId}
+          authGeneration={resolvedAuthGeneration}
           htmlItems={partitioned.htmlItems}
           defaultExpanded={defaultHtmlExpanded}
           surface={surface}
@@ -1918,6 +2223,9 @@ export function FolioVisualAttachments({
               key={img.id}
               taskId={taskId}
               siteKey={siteKey}
+              siteUrl={resolvedSiteUrl}
+              siteId={resolvedSiteId}
+              authGeneration={resolvedAuthGeneration}
               meta={img}
               theme={theme}
               compact={compact}
@@ -2081,6 +2389,9 @@ export function FolioVisualAttachments({
         <FolioImageLightboxModal
           taskId={taskId}
           siteKey={siteKey}
+          siteUrl={resolvedSiteUrl}
+          siteId={resolvedSiteId}
+          authGeneration={resolvedAuthGeneration}
           images={partitioned.imageItems}
           open={lightboxState.open}
           initialIndex={lightboxState.index}

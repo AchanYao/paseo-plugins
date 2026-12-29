@@ -1,15 +1,16 @@
 import type { FolioAttachMode, FolioCreatedTask, FolioProject, FolioTaskCard } from "./contract.js";
 
 export type StartOutcome = {
-  label: "已启动" | "未启动";
+  label: "已启动" | "未启动" | "待入库";
   detail: string;
   tone: "success" | "warning" | "danger";
 };
 
-export function startOutcome(input: { started: boolean; startError: string; autoStart: boolean }): StartOutcome {
+export function startOutcome(input: Pick<FolioTaskCard, "started" | "startError" | "autoStart" | "startDeferredForAttachments">): StartOutcome {
   if (input.started) return { label: "已启动", detail: "流程已启动。", tone: "success" };
   const error = input.startError.trim();
   if (error) return { label: "未启动", detail: `启动失败：${error}`, tone: "danger" };
+  if (input.startDeferredForAttachments) return { label: "待入库", detail: "建单时约定附件齐全后启动，当前进度见原任务。", tone: "warning" };
   if (!input.autoStart) return { label: "未启动", detail: "已选择仅记待办，未启动流程。", tone: "warning" };
   return { label: "未启动", detail: "没有可用的流程模板，流程未启动。", tone: "warning" };
 }

@@ -6,6 +6,7 @@ import {
   type FolioTemplateShortcut,
 } from "./template-shortcuts.js";
 import { URL_SOURCES } from "./url.js";
+import { folioCanvasSettingsSchema, type FolioCanvasSettings } from "./canvas-takeover.js";
 
 export const folioSettings = defineSettings({
   id: "folio",
@@ -21,6 +22,7 @@ export const folioSettings = defineSettings({
     enableAgentTools: z.boolean().default(true),
     // Optional per-template shortcuts injected as dedicated agent tools and slash commands.
     templateShortcuts: z.array(folioTemplateShortcutSchema).default([]),
+    canvas: folioCanvasSettingsSchema.optional(),
   }),
 });
 
@@ -36,6 +38,7 @@ export const folioStatusSchema = z.object({
   state: z.enum(["online", "offline", "error"]),
   url: z.string(),
   healthUrl: z.string(),
+  siteId: z.string().optional(),
   demo: z.boolean().nullable(),
   sdk: z.string(),
   message: z.string(),
@@ -296,6 +299,7 @@ export const folioTaskCardSchema = z.object({
   started: z.boolean(),
   autoStart: z.boolean(),
   startError: z.string(),
+  startDeferredForAttachments: z.boolean().optional(),
   folioUrl: z.string(),
   wakeEnabled: z.boolean().optional(),
   wakeNote: z.string().optional(),
@@ -322,6 +326,7 @@ export const folioCreatePanelParamsSchema = z.object({
   templateId: z.string().optional(),
   projectId: z.string().optional(),
   draftId: z.string().optional(),
+  canvasDraftId: z.string().optional(),
 });
 export type FolioCreatePanelParams = z.infer<typeof folioCreatePanelParamsSchema>;
 
@@ -474,6 +479,7 @@ export type SaveFolioSettings = (
     token: string;
     enableAgentTools: boolean;
     templateShortcuts: FolioTemplateShortcut[];
+    canvas?: FolioCanvasSettings;
   },
   revision: string,
 ) => Promise<boolean>;

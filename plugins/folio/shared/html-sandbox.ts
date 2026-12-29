@@ -30,8 +30,42 @@ export const HTML_VIEWPORT_PRESETS: readonly HtmlViewportPreset[] = [
   { id: "mobile", label: "375 手机", shortLabel: "375", widthPx: 375 },
 ] as const;
 
-export const HTML_PREVIEW_CSP =
-  "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; connect-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:;";
+export const DEFAULT_HTML_VIEWPORT_PRESET_ID: HtmlViewportPresetId = "fit";
+
+export function findHtmlViewportPreset(id: HtmlViewportPresetId): HtmlViewportPreset {
+  return HTML_VIEWPORT_PRESETS.find((preset) => preset.id === id) ?? HTML_VIEWPORT_PRESETS[0]!;
+}
+
+export function htmlViewportPresetWidth(id: HtmlViewportPresetId): number | null {
+  return findHtmlViewportPreset(id).widthPx;
+}
+
+/**
+ * Controlled CSP for remote Folio attachment static preview copies. Emitted at the very first
+ * byte of the `<HtmlFrame html>` input so the host parser (still in `<head>`) applies it before
+ * any author node. Matches `server/static-preview.ts` `STATIC_PREVIEW_CSP`.
+ */
+export const STATIC_PREVIEW_CSP =
+  "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; media-src 'none'; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+
+export const STATIC_PREVIEW_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${STATIC_PREVIEW_CSP}">`;
+
+/** GPUI exposes a truthy placeholder HtmlFrame that never fires onLoad; probe with an honest timeout. */
+export const HTML_FRAME_READY_TIMEOUT_MS = 3000;
+
+/** Local Canvas disclosures: separate, always-visible notes; never rendered as remote disclaimers. */
+export const LOCAL_PREVIEW_DISCLOSURES = [
+  {
+    id: "self-navigation",
+    label: "自导航限制",
+    text: "本机作者脚本触发的子帧自导航在 Paseo Web/Electron 仅于加载后熔断，不是发请求前拦截。",
+  },
+  {
+    id: "webrtc",
+    label: "WebRTC/ICE 限制",
+    text: "公开 HtmlFrame 未提供可配置的网络级隔离，非导航 WebRTC/ICE 连接未被封禁；本机预览不承诺作者脚本整体零外联。",
+  },
+] as const;
 
 const SAFE_COLOR_RE =
   /^(?:#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla|oklch)\([0-9a-zA-Z.,%\s/+-]+\))$/;
@@ -68,25 +102,6 @@ const THEME_FALLBACKS: Record<PreviewThemeMode, Record<string, string>> = {
     "--paseo-status-danger": "#F07167",
   },
 };
-
-const NAV_GUARD_SCRIPT = [
-  'document.addEventListener("click",function(e){',
-  "if(e.defaultPrevented)return;",
-  'var t=e.target;if(!t||typeof t.closest!=="function")return;',
-  'var a=t.closest("a[href]");if(!a)return;',
-  'var raw=a.getAttribute("href");if(raw===null)return;',
-  "var h=raw.trim();",
-  'if(h.charAt(0)==="#"){',
-  "e.preventDefault();",
-  "var id=h.slice(1);",
-  'if(!id){window.scrollTo({top:0,behavior:"smooth"});return;}',
-  "try{id=decodeURIComponent(id);}catch(_){}",
-  "var el=document.getElementById(id)||document.getElementsByName(id)[0];",
-  'if(el&&typeof el.scrollIntoView==="function")el.scrollIntoView({behavior:"smooth"});',
-  "return;}",
-  "e.preventDefault();",
-  "},false);",
-].join("");
 
 function parseColorLuminance(raw: string): number | null {
   const value = raw.trim().toLowerCase();
@@ -166,19 +181,6 @@ export function buildPaseoThemeVarsFromColors(colors: SandboxThemeColors): {
   };
 }
 
-const PAIRED_DANGEROUS_TAG_RE = /<(object|applet|frameset|portal)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
-const VOID_OR_STRAY_DANGEROUS_TAG_RE = /<\/?(?:base|object|embed|applet|frame|frameset|portal)\b[^>]*>/gi;
-const DANGEROUS_META_RE =
-  /<meta\b[^>]*http-equiv\s*=\s*(?:"\s*(?:refresh|set-cookie)\s*"|'\s*(?:refresh|set-cookie)\s*'|(?:refresh|set-cookie))[^>]*>/gi;
-
-/** Removes dangerous navigation/plugin tags and refresh/cookie meta tags without relying on DOM globals. */
-export function stripDangerousHtml(rawHtml: string): string {
-  return rawHtml
-    .replace(PAIRED_DANGEROUS_TAG_RE, "")
-    .replace(VOID_OR_STRAY_DANGEROUS_TAG_RE, "")
-    .replace(DANGEROUS_META_RE, "");
-}
-
 function buildThemeStyleBlock(colors: SandboxThemeColors): string {
   const { mode, vars } = buildPaseoThemeVarsFromColors(colors);
   const declarations = Object.entries(vars)
@@ -198,142 +200,25 @@ function buildThemeStyleBlock(colors: SandboxThemeColors): string {
   ].join("\n");
 }
 
-function isAsciiLetter(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-}
-
-function isTagNameChar(code: number): boolean {
-  return isAsciiLetter(code) || (code >= 48 && code <= 57) || code === 45 || code === 58;
+/** Shared 13-variable `--paseo-*` theme style block for remote and local preview documents. */
+export function buildPaseoThemeStyleFromColors(colors: SandboxThemeColors): string {
+  return buildThemeStyleBlock(colors);
 }
 
 /**
- * Linear zero-DOM HTML scanner that skips HTML comments, raw `<script>`/`<style>` bodies,
- * and quoted attribute values, returning the end index (right after `>`) of the first real
- * opening tag matching `targetTag` (case-insensitive), or `-1` if absent.
+ * Composes the actual `<HtmlFrame html>` input for a remote Folio attachment static preview.
+ * Byte 0 is always the controlled `script-src 'none'` CSP meta so it lands in the host `<head>`
+ * before any author node; the 13 theme variables follow, then the server-rebuilt static copy.
+ * Never accepts or falls back to raw author HTML.
  */
-export function findRealTagOpenEnd(html: string, targetTag: string): number {
-  const wanted = targetTag.toLowerCase();
-  const len = html.length;
-  let i = 0;
-
-  while (i < len) {
-    const lt = html.indexOf("<", i);
-    if (lt === -1) return -1;
-
-    // Skip HTML comments: <!-- ... -->
-    if (html.startsWith("<!--", lt)) {
-      const endComment = html.indexOf("-->", lt + 4);
-      if (endComment === -1) return -1;
-      i = endComment + 3;
-      continue;
-    }
-
-    // Skip <!doctype ...>, <![CDATA[...]]>, <?xml ...?>
-    const nextChar = html.charCodeAt(lt + 1);
-    if (nextChar === 33 || nextChar === 63) {
-      if (html.startsWith("<![CDATA[", lt)) {
-        const endCdata = html.indexOf("]]>", lt + 9);
-        if (endCdata === -1) return -1;
-        i = endCdata + 3;
-        continue;
-      }
-      const gt = html.indexOf(">", lt + 2);
-      if (gt === -1) return -1;
-      i = gt + 1;
-      continue;
-    }
-
-    // Closing tag </...>
-    if (nextChar === 47) {
-      const gt = html.indexOf(">", lt + 2);
-      if (gt === -1) return -1;
-      i = gt + 1;
-      continue;
-    }
-
-    if (!isAsciiLetter(nextChar)) {
-      i = lt + 1;
-      continue;
-    }
-
-    // Parse opening tag name
-    let nameEnd = lt + 1;
-    while (nameEnd < len && isTagNameChar(html.charCodeAt(nameEnd))) {
-      nameEnd += 1;
-    }
-    const tagName = html.slice(lt + 1, nameEnd).toLowerCase();
-
-    // Advance to the end of the opening tag while respecting quoted attribute values
-    let cursor = nameEnd;
-    let quote: number | null = null;
-    while (cursor < len) {
-      const ch = html.charCodeAt(cursor);
-      if (quote !== null) {
-        if (ch === quote) quote = null;
-      } else if (ch === 34 || ch === 39) {
-        quote = ch;
-      } else if (ch === 62) {
-        break;
-      }
-      cursor += 1;
-    }
-    if (cursor >= len) return -1;
-    const tagEnd = cursor + 1;
-
-    if (tagName === wanted) {
-      return tagEnd;
-    }
-
-    // Skip raw text bodies of <script> and <style> so string literals inside them never match tags
-    if (tagName === "script" || tagName === "style") {
-      const closeRe = new RegExp(`</${tagName}\\s*>`, "gi");
-      closeRe.lastIndex = tagEnd;
-      const closeMatch = closeRe.exec(html);
-      if (!closeMatch) return -1;
-      i = closeMatch.index + closeMatch[0].length;
-      continue;
-    }
-
-    i = tagEnd;
-  }
-
-  return -1;
-}
-
-/**
- * Produces a cross-platform sandboxed HTML document for Paseo's `<HtmlFrame>` with zero external
- * network permissions, 13 `--paseo-*` theme variables, dangerous-tag stripping, and `#anchor` nav guard.
- */
-export function buildSandboxedHtmlFromColors(rawHtml: string, colors: SandboxThemeColors): string {
-  const sanitized = stripDangerousHtml(rawHtml);
-  const headInjection = [
-    `<meta charset="utf-8">`,
-    `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`,
-    buildThemeStyleBlock(colors),
-    `<script data-folio-preview-nav="1">${NAV_GUARD_SCRIPT}</script>`,
-  ].join("\n");
-
-  const headEnd = findRealTagOpenEnd(sanitized, "head");
-  if (headEnd !== -1) {
-    const merged = `${sanitized.slice(0, headEnd)}\n${headInjection}\n${sanitized.slice(headEnd)}`;
-    return /^\s*<!doctype\s+html/i.test(merged) ? merged : `<!doctype html>\n${merged}`;
-  }
-
-  const htmlEnd = findRealTagOpenEnd(sanitized, "html");
-  if (htmlEnd !== -1) {
-    const merged = `${sanitized.slice(0, htmlEnd)}\n<head>\n${headInjection}\n</head>\n${sanitized.slice(htmlEnd)}`;
-    return /^\s*<!doctype\s+html/i.test(merged) ? merged : `<!doctype html>\n${merged}`;
-  }
-
-  return [
-    "<!doctype html>",
-    "<html>",
-    "<head>",
-    headInjection,
-    "</head>",
-    "<body>",
-    sanitized,
-    "</body>",
-    "</html>",
-  ].join("\n");
+export function buildRemotePreviewHtmlFromColors(
+  controlledPreviewHtml: string,
+  colors: SandboxThemeColors,
+): string {
+  if (typeof controlledPreviewHtml !== "string") return "";
+  const preview = controlledPreviewHtml.startsWith("\uFEFF")
+    ? controlledPreviewHtml.slice(1)
+    : controlledPreviewHtml;
+  if (preview.trim().length === 0) return "";
+  return `${STATIC_PREVIEW_CSP_META}${buildThemeStyleBlock(colors)}${preview}`;
 }

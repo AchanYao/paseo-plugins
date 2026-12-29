@@ -37,11 +37,14 @@ const mockAgentsById: Record<string, { id: string; title: string; background: bo
 let stateDirty = false;
 const stateSlots: unknown[] = [];
 const stateSetters: Array<(next: unknown) => void> = [];
+const effectDeps: Array<readonly unknown[] | undefined> = [];
+let commitEffects: Array<() => void> = [];
 let hookCursor = 0;
 
 function resetHookState() {
   stateSlots.length = 0;
   stateSetters.length = 0;
+  effectDeps.length = 0;
   hookCursor = 0;
   stateDirty = false;
 }
@@ -49,6 +52,7 @@ function resetHookState() {
 function beginRender() {
   hookCursor = 0;
   stateDirty = false;
+  commitEffects = [];
 }
 
 vi.mock("react", async () => {
@@ -70,8 +74,18 @@ vi.mock("react", async () => {
       return [stateSlots[idx], stateSetters[idx]];
     },
     useMemo: (fn: () => unknown) => fn(),
-    useEffect: () => {},
-    useRef: (init: unknown) => ({ current: init }),
+    useEffect: (effect: () => void, deps?: readonly unknown[]) => {
+      const idx = hookCursor++;
+      const previous = effectDeps[idx];
+      if (!previous || !deps || deps.some((value, i) => !Object.is(value, previous[i]))) {
+        commitEffects.push(() => { effectDeps[idx] = deps; effect(); });
+      }
+    },
+    useRef: (init: unknown) => {
+      const idx = hookCursor++;
+      if (!(idx in stateSlots)) stateSlots[idx] = { current: init };
+      return stateSlots[idx];
+    },
   };
 });
 
@@ -193,6 +207,7 @@ function renderPanel(props: Record<string, unknown>) {
   for (let pass = 0; pass < 4; pass += 1) {
     beginRender();
     tree = FolioCreatePanel(props as never);
+    if (!stateDirty) for (const commit of commitEffects) commit();
     if (!stateDirty) break;
   }
   return tree;

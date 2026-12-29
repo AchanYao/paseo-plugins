@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { folioStatusSchema } from "./contract.js";
+import { remoteAttachmentPreviewInput, remotePreviewExpectations } from "./review-brief.js";
 
 export const FOLIO_TOOL_CARD_KIND = "folio-tool-card";
 export const FOLIO_TOOL_CARD_VERSION = 1;
@@ -144,6 +145,7 @@ export const folioTimelineHydrateRpc = defineRpc({
     stageRunId: z.string().max(128).optional(),
     attachmentIds: z.array(z.string().max(128)).max(MAX_TIMELINE_ATTACHMENTS).optional(),
     needContent: z.boolean().optional(),
+    ...remotePreviewExpectations,
   }),
   output: z.object({
     site: folioStatusSchema,
@@ -158,10 +160,7 @@ export type FolioTimelineHydrateResult = z.infer<typeof folioTimelineHydrateRpc.
 
 export const folioAttachmentBytesRpc = defineRpc({
   name: "folio.attachment_bytes",
-  input: z.object({
-    taskId: z.string().min(1).max(128),
-    attachmentId: z.string().min(1).max(128),
-  }),
+  input: remoteAttachmentPreviewInput,
   output: z.instanceof(Uint8Array),
 });
 

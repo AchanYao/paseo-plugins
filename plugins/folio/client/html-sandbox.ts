@@ -1,23 +1,33 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
-  HTML_PREVIEW_CSP,
+  DEFAULT_HTML_VIEWPORT_PRESET_ID,
+  HTML_FRAME_READY_TIMEOUT_MS,
   HTML_VIEWPORT_PRESETS,
+  LOCAL_PREVIEW_DISCLOSURES,
+  STATIC_PREVIEW_CSP,
+  STATIC_PREVIEW_CSP_META,
   type HtmlViewportPreset,
   type HtmlViewportPresetId,
   type PreviewThemeMode,
   buildPaseoThemeVarsFromColors,
-  buildSandboxedHtmlFromColors,
+  buildRemotePreviewHtmlFromColors,
   detectThemeModeFromColors,
-  stripDangerousHtml,
+  findHtmlViewportPreset,
+  htmlViewportPresetWidth,
 } from "../shared/html-sandbox.js";
 
 export {
-  HTML_PREVIEW_CSP,
+  DEFAULT_HTML_VIEWPORT_PRESET_ID,
+  HTML_FRAME_READY_TIMEOUT_MS,
   HTML_VIEWPORT_PRESETS,
-  stripDangerousHtml,
+  LOCAL_PREVIEW_DISCLOSURES,
+  STATIC_PREVIEW_CSP,
+  STATIC_PREVIEW_CSP_META,
   type HtmlViewportPreset,
   type HtmlViewportPresetId,
   type PreviewThemeMode,
+  findHtmlViewportPreset,
+  htmlViewportPresetWidth,
 };
 
 export function detectThemeMode(theme: PluginTheme): PreviewThemeMode {
@@ -31,11 +41,15 @@ export function buildPaseoThemeVars(theme: PluginTheme): {
   return buildPaseoThemeVarsFromColors(theme.colors);
 }
 
-export function buildSandboxedHtmlDocument(rawHtml: string, theme: PluginTheme): string {
-  return buildSandboxedHtmlFromColors(rawHtml, theme.colors);
+/**
+ * Builds the actual `<HtmlFrame html>` input for a remote Folio attachment static preview copy.
+ * Byte 0 is the controlled CSP meta; raw author HTML is never accepted here.
+ */
+export function buildRemotePreviewDocument(controlledPreviewHtml: string, theme: PluginTheme): string {
+  return buildRemotePreviewHtmlFromColors(controlledPreviewHtml, theme.colors);
 }
 
-/** Runtime capability guard for `<HtmlFrame>` so older Paseo builds degrade gracefully. */
+/** Runtime component-presence guard; readiness is verified per instance in `PreviewFrame`. */
 export function isHtmlFrameAvailable(component: unknown): boolean {
   return Boolean(component);
 }

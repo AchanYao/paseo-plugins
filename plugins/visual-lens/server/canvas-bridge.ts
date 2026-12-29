@@ -163,7 +163,14 @@ export async function exportDiagramToCanvasStore(input: {
   const versionOnePath = path.join(cardDir, "versions", "v1.html");
   const metaPath = path.join(cardDir, "meta.json");
 
+  let ownsCard = false;
   try {
+    const parent = path.dirname(cardDir);
+    await assertNoSymlinkPath(baseDir, parent, true);
+    await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+    await assertNoSymlinkPath(baseDir, parent, false);
+    await fs.mkdir(cardDir, { mode: 0o700 });
+    ownsCard = true;
     const now = new Date().toISOString();
     const htmlBytes = Buffer.byteLength(input.html, "utf8");
     const meta = {
@@ -192,6 +199,7 @@ export async function exportDiagramToCanvasStore(input: {
 
     return { cardId, version: 1, canvasCardSaved: true };
   } catch {
+    if (ownsCard) await fs.rm(cardDir, { recursive: true, force: true });
     return { cardId, version: 1, canvasCardSaved: false };
   }
 }

@@ -1,7 +1,7 @@
 {
   "id": "folio",
   "name": "Folio",
-  "description": "Show and create Folio tasks from Paseo conversations, with an optional interactive agent tool.",
+  "description": "Review Folio tasks and keep interactive Canvas drafts locally, with explicit version handoff to Folio.",
   "requirements": {
     "paseo": ">=0.22.1"
   }

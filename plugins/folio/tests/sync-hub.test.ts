@@ -743,4 +743,67 @@ describe("createFolioSyncHub", () => {
     expect(outcome).toEqual({ kind: "error", reason: "timeout" });
     expect(frames).toHaveLength(0);
   });
+
+  it("invalidates cached access and snapshots when the same URL reports a different /health.siteId", async () => {
+    vi.useFakeTimers();
+    let siteId = "site_a";
+    let taskFetches = 0;
+    let healthFetches = 0;
+    const fetchImpl: FetchLike = async (url) => {
+      if (url.endsWith("/health")) {
+        healthFetches += 1;
+        return json(200, { ok: true, demo: false, sdk: "0.22.1", siteId });
+      }
+      if (url.includes("/api/agent/v1/tasks?summary=true&activeOnly=true")) {
+        taskFetches += 1;
+        return json(
+          200,
+          makeActiveTasks([
+            {
+              id: "tsk_same",
+              title: `TASK-${siteId}`,
+              projectName: "paseo-plugin",
+              status: "in_progress",
+              workflowState: "running",
+              nextAction: "继续",
+              updatedAt: "2026-12-26T00:00:00.000Z",
+            },
+          ]),
+        );
+      }
+      if (url.endsWith("/api/agent/v1/inbox")) return json(200, makeInbox(["tsk_same"]));
+      return json(404, {});
+    };
+
+    const hub = createFolioSyncHub({
+      readSettings: async () => ({
+        status: "ready",
+        values: { url: "http://127.0.0.1:47321", healthUrl: "", token: TOKEN_A },
+      }),
+      env: {},
+      fetchImpl,
+      readFile: absentFile(),
+      disableSse: true,
+    });
+
+    const first = await hub.getActiveSnapshot({ maxAgeMs: 0 });
+    expect(first.kind).toBe("ready");
+    if (first.kind !== "ready") throw new Error("expected ready snapshot");
+    expect(first.items[0]?.title).toBe("TASK-site_a");
+    expect(first.site.siteId).toBe("site_a");
+
+    // Same display URL, same health URL, same token — only the site identity changed.
+    siteId = "site_b";
+    await vi.advanceTimersByTimeAsync(31_000);
+    const second = await hub.getActiveSnapshot({ maxAgeMs: 0 });
+    expect(second.kind).toBe("ready");
+    if (second.kind !== "ready") throw new Error("expected ready snapshot");
+    expect(second.site.siteId).toBe("site_b");
+    expect(second.items[0]?.title).toBe("TASK-site_b");
+    expect(second.siteKey).not.toBe(first.siteKey);
+    expect(healthFetches).toBe(2);
+    expect(taskFetches).toBe(2);
+
+    hub.stop();
+  });
 });

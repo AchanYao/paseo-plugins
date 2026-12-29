@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { FolioTemplate } from "./contract.js";
+import { CANVAS_TOOL_NAMES } from "./canvas/contract.js";
 
 export const FOLIO_MAX_TEMPLATE_SHORTCUTS = 20;
 export const FOLIO_MAX_TRIGGER_HINT_LENGTH = 240;
@@ -9,6 +10,8 @@ export const FOLIO_MAX_SLASH_COMMAND_LENGTH = 32;
 
 export const FOLIO_RESERVED_TOOL_NAMES = ["folio_list_projects", "folio_create_task"] as const;
 export const FOLIO_RESERVED_SLASH_COMMANDS = ["folio"] as const;
+const canvasToolNames: ReadonlySet<string> = new Set(CANVAS_TOOL_NAMES);
+export const conflictsWithCanvasTool = (name: string): boolean => canvasToolNames.has(name.trim());
 
 export const FOLIO_TOOL_NAME_PATTERN = /^[a-z][a-z0-9_]*$/;
 export const FOLIO_SLASH_COMMAND_PATTERN = /^[a-z][a-z0-9_-]*$/;
@@ -99,6 +102,7 @@ export function validateSlashCommand(raw: string): { ok: true; value: string } |
 export function validateSingleTemplateShortcut(
   entry: FolioTemplateShortcut,
   others: readonly FolioTemplateShortcut[] = [],
+  existing?: FolioTemplateShortcut,
 ): string | null {
   const normalized = normalizeTemplateShortcut(entry);
   if (!normalized.id) return "映射 ID 不能为空。";
@@ -107,6 +111,9 @@ export function validateSingleTemplateShortcut(
   }
   const toolCheck = validateToolName(normalized.toolName);
   if (!toolCheck.ok) return toolCheck.message;
+  if (conflictsWithCanvasTool(toolCheck.value) && existing?.toolName.trim() !== toolCheck.value) {
+    return `工具名「${toolCheck.value}」与内置画布工具冲突。`;
+  }
   if (others.some((other) => other.toolName.trim() === toolCheck.value)) {
     return `工具名「${toolCheck.value}」与其他映射重复。`;
   }
@@ -127,6 +134,7 @@ export function validateSingleTemplateShortcut(
 
 export function validateTemplateShortcuts(
   entries: readonly FolioTemplateShortcut[],
+  previous: readonly FolioTemplateShortcut[] = [],
 ): { ok: true; items: FolioTemplateShortcut[] } | { ok: false; message: string; index?: number } {
   if (entries.length > FOLIO_MAX_TEMPLATE_SHORTCUTS) {
     return {
@@ -151,6 +159,9 @@ export function validateTemplateShortcuts(
     const toolCheck = validateToolName(item.toolName);
     if (!toolCheck.ok) {
       return { ok: false, index, message: `${label}：${toolCheck.message}` };
+    }
+    if (conflictsWithCanvasTool(toolCheck.value) && !previous.some((old) => old.id.trim() === item.id && old.toolName.trim() === toolCheck.value)) {
+      return { ok: false, index, message: `工具名「${toolCheck.value}」与内置画布工具冲突。` };
     }
     if (seenTools.has(toolCheck.value)) {
       return { ok: false, index, message: `工具名「${toolCheck.value}」重复，请保持唯一。` };
@@ -195,7 +206,7 @@ export function filterValidToolShortcuts(
     const item = normalizeTemplateShortcut(raw);
     if (!item.enabled || !item.templateId) continue;
     const toolCheck = validateToolName(item.toolName);
-    if (!toolCheck.ok || seenTools.has(toolCheck.value)) continue;
+    if (!toolCheck.ok || conflictsWithCanvasTool(toolCheck.value) || seenTools.has(toolCheck.value)) continue;
     seenTools.add(toolCheck.value);
     valid.push({
       ...item,

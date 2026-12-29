@@ -161,8 +161,8 @@ vi.mock("@getpaseo/plugin/client", () => ({
     return {
       get: () => mockState.layoutState,
       open: (target: { panelId: string; params?: unknown }, options?: { placement?: { type: string } }) => {
-        if (mockState.failCanvasReviewOpen && target.panelId === "canvas/canvas-review") {
-          throw new Error('Panel "canvas/canvas-review" is not registered');
+        if (mockState.failCanvasReviewOpen && target.panelId.endsWith("/canvas-review")) {
+          throw new Error("Canvas review panel is not registered");
         }
         if (mockState.failExplorerOpen && options?.placement?.type === "explorer") {
           throw new Error("Explorer dock unavailable");
@@ -984,7 +984,7 @@ describe("client React Native components & index.client registration", () => {
     });
     await flushUi();
     expect(mockState.openLayoutCalls[0]?.target).toEqual({
-      panelId: "canvas/canvas-review",
+      panelId: "folio/canvas-review",
       params: { cardId: "crd_abc123def456", version: 1, agentId: "agt_1" },
     });
 
@@ -993,10 +993,8 @@ describe("client React Native components & index.client registration", () => {
       openCanvasBtn.click();
     });
     await flushUi();
-    expect(mockState.openLayoutCalls[1]?.target).toEqual({
-      panelId: "visual-lens-canvas",
-      params: { agentId: "agt_1", diagramId: "diag-m0-1" },
-    });
+    expect(mockState.openLayoutCalls).toHaveLength(1);
+    expect(container.textContent).toContain("已保存 crd_abc123def456 v1；当前没有可用的画布审阅面板。");
 
     mockState.htmlFrameEnabled = false;
     await act(async () => {

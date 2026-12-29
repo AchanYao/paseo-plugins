@@ -10,6 +10,19 @@ function healthOk(): Response {
   );
 }
 
+function healthWithSite(siteId: string): Response {
+  return new Response(
+    JSON.stringify({
+      ok: true,
+      demo: false,
+      sdk: "0.22.1",
+      siteId,
+      capabilities: { reviewBriefAttachments: 1 },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  );
+}
+
 describe("attachment HTML streaming proxy security", () => {
   const baseAccess = {
     savedUrl: "http://127.0.0.1:47321",
@@ -35,10 +48,77 @@ describe("attachment HTML streaming proxy security", () => {
     });
     expect(res.result.state).toBe("ready");
     if (res.result.state === "ready") {
-      expect(res.result.html).toBe("<!doctype html><html><body>Hello</body></html>");
+      expect(res.result.html.startsWith("<!doctype html>")).toBe(true);
+      expect(res.result.html).toContain("script-src 'none'");
+      expect(res.result.html).toContain("<body>Hello</body>");
       expect(res.result.mimeType).toBe("text/html");
       expect(res.result.sizeBytes).toBe(htmlBytes.byteLength);
     }
+  });
+
+  it("returns a separate non-executable static preview copy and strips author scripts/handlers/external URLs", async () => {
+    const rawHtml = [
+      "<!doctype html><html><head>",
+      '<script>window.__evil = "ran"</script>',
+      '<link rel="stylesheet" href="https://evil.example/x.css">',
+      "</head><body>",
+      '<button onclick="window.__evil = 1">Click</button>',
+      '<img src="https://evil.example/tracker.png" alt="x">',
+      '<a href="https://evil.example/go">Link</a>',
+      "<style>.card { color: red; }</style>",
+      '<main class="card">Safe body</main>',
+      "</body></html>",
+    ].join("");
+    const rawBytes = new TextEncoder().encode(rawHtml);
+    const res = await fetchFolioAttachmentHtml({
+      ...baseAccess,
+      taskId: "tsk_1",
+      attachmentId: "att_static",
+      fetchImpl: async (url) => {
+        if (url.endsWith("/health")) return healthOk();
+        return new Response(rawBytes, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+    });
+    expect(res.result.state).toBe("ready");
+    if (res.result.state === "ready") {
+      expect(res.result.sizeBytes).toBe(rawBytes.byteLength);
+      expect(res.result.html).not.toContain("<script");
+      expect(res.result.html).not.toContain("window.__evil");
+      expect(res.result.html).not.toContain("onclick");
+      expect(res.result.html).not.toContain("https://evil.example");
+      expect(res.result.html).not.toContain("<link");
+      expect(res.result.html).toContain("script-src 'none'");
+      expect(res.result.html).toContain('<main class="card">Safe body</main>');
+    }
+  });
+
+  it("degrades fail-closed when static preview cannot be built safely, without returning raw source", async () => {
+    const rawHtml =
+      '<!doctype html><html><head><style>@import url("https://evil.example/x.css");</style></head><body><p>RAW-SECRET-BODY</p></body></html>';
+    const res = await fetchFolioAttachmentHtml({
+      ...baseAccess,
+      taskId: "tsk_1",
+      attachmentId: "att_unsafe",
+      fetchImpl: async (url) => {
+        if (url.endsWith("/health")) return healthOk();
+        return new Response(rawHtml, {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      },
+    });
+    expect(res.result.state).toBe("error");
+    if (res.result.state === "error") {
+      expect(res.result.code).toBe("not_html");
+      expect(res.result.message).toContain("样式");
+    }
+    const serialized = JSON.stringify(res.result);
+    expect(serialized).not.toContain("RAW-SECRET-BODY");
+    expect(serialized).not.toContain("@import");
+    expect(res.result).not.toHaveProperty("html");
   });
 
   it("strictly rejects SVG, XHTML, non-HTML MIME, and SVG masquerading as text/html", async () => {
@@ -148,5 +228,142 @@ describe("attachment HTML streaming proxy security", () => {
         fetchImpl: async (url) => (url.endsWith("/health") ? healthOk() : new Response("gone", { status: 410 })),
       }),
     ).rejects.toThrow("[GONE]");
+  });
+
+  it("exposes /health.siteId and the attachment id without weakening static preview safety", async () => {
+    const htmlBytes = new TextEncoder().encode("<!doctype html><html><body>Identified</body></html>");
+    const res = await fetchFolioAttachmentHtml({
+      savedUrl: "http://127.0.0.1:47321/",
+      savedHealthUrl: "http://127.0.0.1:47321",
+      savedToken: "desk_token_abc",
+      taskId: "tsk_1",
+      attachmentId: "att_ident",
+      fetchImpl: async (url) =>
+        url.endsWith("/health")
+          ? healthWithSite("site_same_addr")
+          : new Response(htmlBytes, { status: 200, headers: { "content-type": "text/html" } }),
+    });
+    expect(res.result.state).toBe("ready");
+    expect(res.site.siteId).toBe("site_same_addr");
+    if (res.result.state === "ready") {
+      expect(res.result.attachmentId).toBe("att_ident");
+      expect(res.result.html).toContain("script-src 'none'");
+    }
+  });
+
+  it("never sends a saved preview token when a health override changes the actual API base", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchImpl = async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      if (url.endsWith("/health")) return healthWithSite("site_override");
+      return new Response("<!doctype html><html><body>SHOULD-NOT-BE-READ</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    };
+
+    // Saved site differs from saved health override.
+    const savedOverride = await fetchFolioAttachmentHtml({
+      savedUrl: "https://display.example",
+      savedHealthUrl: "http://127.0.0.1:47321",
+      savedToken: "desk_saved_secret",
+      env: {},
+      taskId: "tsk_1",
+      attachmentId: "att_override",
+      fetchImpl,
+    });
+    expect(savedOverride.result).toMatchObject({ state: "error", code: "site_changed" });
+    expect(calls.map((c) => c.url)).toEqual(["http://127.0.0.1:47321/health"]);
+    expect(calls.some((c) => new Headers(c.init.headers).get("authorization"))).toBe(false);
+    expect(JSON.stringify(savedOverride)).not.toContain("desk_saved_secret");
+    expect(JSON.stringify(savedOverride)).not.toContain("SHOULD-NOT-BE-READ");
+
+    // Environment health override must not redirect the saved token either.
+    calls.length = 0;
+    const envOverride = await fetchFolioAttachmentHtml({
+      savedUrl: "http://127.0.0.1:47321",
+      savedHealthUrl: "",
+      savedToken: "desk_saved_secret",
+      env: { FOLIO_PLUGIN_HEALTH_URL: "http://127.0.0.1:49999" },
+      taskId: "tsk_1",
+      attachmentId: "att_env_override",
+      fetchImpl,
+    });
+    expect(envOverride.result).toMatchObject({ state: "error", code: "site_changed" });
+    expect(calls.map((c) => c.url)).toEqual(["http://127.0.0.1:49999/health"]);
+    expect(calls.some((c) => new Headers(c.init.headers).get("authorization"))).toBe(false);
+
+    // A personal-config token tied only to the display URL is not sent to a different API base.
+    calls.length = 0;
+    const configMismatch = await fetchFolioAttachmentHtml({
+      savedUrl: "https://display.example",
+      savedHealthUrl: "http://127.0.0.1:47321",
+      savedToken: "",
+      env: {},
+      readFile: async () => JSON.stringify({ baseUrl: "https://display.example", token: "desk_config_secret" }),
+      taskId: "tsk_1",
+      attachmentId: "att_config_override",
+      fetchImpl,
+    });
+    expect(configMismatch.result).toMatchObject({ state: "error", code: "site_changed" });
+    expect(calls.map((c) => c.url)).toEqual(["http://127.0.0.1:47321/health"]);
+    expect(calls.some((c) => new Headers(c.init.headers).get("authorization"))).toBe(false);
+  });
+
+  it("rejects stale config generation and mismatched expected base/siteId before sending the token", async () => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetchImpl = async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      if (url.endsWith("/health")) return healthWithSite("site_current");
+      return new Response("<!doctype html><html><body>CURRENT</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    };
+    const base = {
+      ...baseAccess,
+      taskId: "tsk_1",
+      attachmentId: "att_expected",
+      fetchImpl,
+    };
+
+    const staleRevision = await fetchFolioAttachmentHtml({
+      ...base,
+      configRevision: "rev_2",
+      expectedConfigRevision: "rev_1",
+    });
+    expect(staleRevision.result).toMatchObject({ state: "error", code: "site_changed" });
+    expect(calls).toHaveLength(0);
+
+    const wrongApi = await fetchFolioAttachmentHtml({
+      ...base,
+      expectedApiUrl: "http://127.0.0.1:49999",
+    });
+    expect(wrongApi.result).toMatchObject({ state: "error", code: "site_changed" });
+    expect(calls.map((c) => c.url)).toEqual(["http://127.0.0.1:47321/health"]);
+    expect(calls.some((c) => new Headers(c.init.headers).get("authorization"))).toBe(false);
+
+    calls.length = 0;
+    const wrongSiteId = await fetchFolioAttachmentHtml({
+      ...base,
+      expectedSiteId: "site_other",
+    });
+    expect(wrongSiteId.result).toMatchObject({ state: "error", code: "site_changed" });
+    expect(calls.map((c) => c.url)).toEqual(["http://127.0.0.1:47321/health"]);
+    expect(calls.some((c) => new Headers(c.init.headers).get("authorization"))).toBe(false);
+
+    calls.length = 0;
+    const matched = await fetchFolioAttachmentHtml({
+      ...base,
+      configRevision: "rev_1",
+      expectedConfigRevision: "rev_1",
+      expectedSiteUrl: "http://127.0.0.1:47321",
+      expectedApiUrl: "http://127.0.0.1:47321",
+      expectedSiteId: "site_current",
+    });
+    expect(matched.result.state).toBe("ready");
+    const attachmentCall = calls.find((c) => c.url.includes("/attachments/att_expected"));
+    expect(attachmentCall).toBeDefined();
+    expect(new Headers(attachmentCall!.init.headers).get("authorization")).toBe("Bearer desk_token_abc");
   });
 });

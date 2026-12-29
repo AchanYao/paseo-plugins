@@ -4,9 +4,9 @@ Use the [README](../README.md#choose-a-plugin) for manifest requirements and Git
 
 ## Pick the review surface
 
-- **Canvas** is for a live HTML draft and its point or region feedback. In an eligible Folio stage, exporting a draft creates an attachment; it does not open a formal review or choose a decision.
-- **Folio** owns formal task stages, review briefs, attachment review, decisions, and receipts. Use Folio for a decision the workflow must record, including decisions on a Canvas export.
-- **Visual Lens** is for reviewing code changes, diagrams, and tool activity. Attach code feedback to a conversation or carry a finding into Folio when it needs a formal decision.
+- **Canvas** is now a local capability built into Folio: live HTML drafts, version switching, point or region feedback, and optional local notes. It works without a Folio site, token, or network. Local draft notes—including an optional plain-text `-annotations.txt` attachment—are working annotations, not formal review comments or decisions. Ordinary handoff sends a chosen version into a new Folio task; an eligible bound stage can export to its bound task. Neither path approves or advances a workflow. The separate `canvas` package ID is only the zero-writer same-slot upgrade transition and rollback slot for existing installations.
+- **Folio** owns formal task stages, review briefs, attachment review, decisions, and receipts. It also hosts the built-in Canvas contribution and the shared preview surfaces. Use Folio for a decision the workflow must record, including a decision about a Canvas export.
+- **Visual Lens** is for reviewing code changes, diagrams, and tool activity. Attach code feedback to a conversation or carry a finding into Folio when it needs a formal decision. Its optional diagram export creates a new compatible Canvas card in the default canvas-data store and never modifies an existing card.
 - **Studio Review** is for browsing staged local media and kit files, then attaching material or generating a review card. It does not host the files or sign off a Folio stage.
 - **Side Chat** is for exploring a question off the main thread. Review the selected takeaways, then attach them to the main composer or explicitly queue the package. A draft is not a formal review comment.
 
@@ -14,9 +14,9 @@ Use the [README](../README.md#choose-a-plugin) for manifest requirements and Git
 
 | Plugin | Use it for | It does not own | Works alongside |
 | --- | --- | --- | --- |
-| [canvas](../plugins/canvas/OVERVIEW.md) | Interactive drafts, annotations, and iterative patches | Formal Folio decisions or task transitions | Folio stores an exported draft as an attachment. |
-| [folio](../plugins/folio/OVERVIEW.md) | Task lifecycle, formal review, and attachments | Live editing and patching of a draft's HTML | Canvas can supply a draft; Visual Lens and Studio Review can supply findings or material. |
-| [visual-lens](../plugins/visual-lens/OVERVIEW.md) | Diffs, diagrams, tool summaries, and code feedback | Editing worktree files or accepting a formal review | Folio records formal decisions; the active conversation receives a chosen code feedback attachment. |
+| [canvas](../plugins/canvas/OVERVIEW.md) | Existing-installation upgrade transition: reads its own legacy settings and exports a root-private handoff snapshot | Canvas writes, tools, hooks, panels, commands, or UI | Folio's built-in Canvas detects the transition handoff and owns the single Canvas writer after explicit takeover. |
+| [folio](../plugins/folio/OVERVIEW.md) | Task lifecycle, formal review, attachments, built-in local Canvas drafts and handoff, and safe previews | Treating draft annotations as approval; uploading to arbitrary tasks; executing remote attachment scripts | Visual Lens and Studio Review can supply findings or material; Visual Lens can create compatible new Canvas cards. |
+| [visual-lens](../plugins/visual-lens/OVERVIEW.md) | Diffs, diagrams, tool summaries, code feedback, and optional new-card Canvas export | Editing worktree files, modifying existing Canvas cards, or accepting a formal review | The merged Canvas can open the new cards it exports; Folio records formal decisions and the active conversation receives chosen code feedback. |
 | [studio-review](../plugins/studio-review/OVERVIEW.md) | Inspecting local media and kits, attaching files, and preparing review cards | Hosting files, editing source media, or workflow approval | A separate preview server serves drop links; Folio handles formal review. |
 | [chat-card](../plugins/chat-card/OVERVIEW.md) | Rendering selected conversation turns into shareable PNG pages | Posting them publicly or recording review decisions | Share an exported PNG explicitly; use a Folio attachment if it belongs in task review. |
 | [side-chat](../plugins/side-chat/OVERVIEW.md) | Side questions, quote bookmarks, and optional composer handoff | Changing the main agent's instructions or sending the takeaway automatically | Prompt Roles supplies main-session templates; Side Chat prepares an optional takeaway. |

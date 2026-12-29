@@ -119,6 +119,7 @@ async function classify(
     message: "",
     checkedAt,
     ...(health.capabilities ? { capabilities: health.capabilities } : {}),
+    ...(health.siteId ? { siteId: health.siteId } : {}),
   };
 }
 
@@ -151,12 +152,21 @@ function readCapabilities(raw: unknown): FolioCapabilities | undefined {
 
 function readHealth(
   body: unknown,
-): { demo: boolean; sdk: string; capabilities?: FolioCapabilities } | null {
+): { demo: boolean; sdk: string; capabilities?: FolioCapabilities; siteId?: string } | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   const record = body as Record<string, unknown>;
   if (record.ok !== true || typeof record.demo !== "boolean" || typeof record.sdk !== "string") return null;
   const capabilities = readCapabilities(record.capabilities);
-  return { demo: record.demo, sdk: record.sdk, ...(capabilities ? { capabilities } : {}) };
+  // Optional for compatibility with older sites: when present, `/health.siteId` is the
+  // same-address site identity that invalidates remote caches/handoff pins on change.
+  const siteId =
+    typeof record.siteId === "string" && record.siteId.trim() ? record.siteId.trim() : undefined;
+  return {
+    demo: record.demo,
+    sdk: record.sdk,
+    ...(capabilities ? { capabilities } : {}),
+    ...(siteId ? { siteId } : {}),
+  };
 }
 
 async function readJson(response: Response, signal: AbortSignal): Promise<unknown> {

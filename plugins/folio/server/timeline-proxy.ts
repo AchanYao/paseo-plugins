@@ -12,6 +12,7 @@ import {
   type FolioToolCardAction,
 } from "../shared/timeline-cards.js";
 import { resolveFolioAccess } from "./access.js";
+import { isStalePreviewRequest, previewSiteProblem, previewTokenBaseProblem, type PreviewScopeExpectation } from "./preview-access.js";
 import type { AccessInput } from "./create.js";
 import { validateRasterImageBytes } from "./image-sniff.js";
 import type { FetchLike } from "./probe.js";
@@ -319,7 +320,7 @@ function buildStageNameMap(taskBody: Record<string, unknown>): Map<string, strin
  * Folio's existing read-only REST endpoints. Never modifies Folio state or leaks tokens.
  */
 export async function hydrateFolioTimelineItem(
-  input: AccessInput & {
+  input: AccessInput & PreviewScopeExpectation & {
     taskId: string;
     action: FolioToolCardAction;
     entityId?: string;
@@ -329,6 +330,10 @@ export async function hydrateFolioTimelineItem(
     proxyTimeoutMs?: number;
   },
 ): Promise<{ site: FolioStatus; result: FolioTimelineHydrateResult }> {
+  if (isStalePreviewRequest(input)) {
+    const message = "站点配置已变更，未读取时间线详情。";
+    return { site: invalidSite(input, message), result: { state: "unavailable", message } };
+  }
   const taskId = input.taskId.trim();
   if (!SAFE_ENTITY_ID_RE.test(taskId)) {
     const message = "任务编号格式非法，无法补全详情。";
@@ -359,6 +364,9 @@ export async function hydrateFolioTimelineItem(
   if (!access.ok) {
     return { site: access.site, result: access.problem };
   }
+
+  const siteProblem = previewSiteProblem(input, access.site) ?? await previewTokenBaseProblem(input, access);
+  if (siteProblem) return { site: access.site, result: { state: "unavailable", message: siteProblem } };
 
   const fetchImpl = input.fetchImpl ?? fetch;
   const timeoutMs = input.proxyTimeoutMs ?? DEFAULT_PROXY_TIMEOUT_MS;
@@ -682,7 +690,7 @@ export async function readResponseBytesCapped(
  * raster magic-byte + container validation, and zero token leakage.
  */
 export async function fetchFolioAttachmentBytes(
-  input: AccessInput & {
+  input: AccessInput & PreviewScopeExpectation & {
     taskId: string;
     attachmentId: string;
     maxBytes?: number;
@@ -694,6 +702,7 @@ export async function fetchFolioAttachmentBytes(
   if (!SAFE_ENTITY_ID_RE.test(taskId) || !SAFE_ENTITY_ID_RE.test(attachmentId)) {
     throwProxyError(ATTACHMENT_ERROR_PREFIXES.invalidInput, "任务或附件编号格式非法。");
   }
+  if (isStalePreviewRequest(input)) throwProxyError(ATTACHMENT_ERROR_PREFIXES.offline, "站点配置已变更，请重新打开预览。");
 
   const access = await resolveFolioAccess({
     savedUrl: input.savedUrl,
@@ -713,6 +722,8 @@ export async function fetchFolioAttachmentBytes(
         : ATTACHMENT_ERROR_PREFIXES.offline;
     throwProxyError(prefix, access.problem.message);
   }
+  const siteProblem = previewSiteProblem(input, access.site) ?? await previewTokenBaseProblem(input, access);
+  if (siteProblem) throwProxyError(ATTACHMENT_ERROR_PREFIXES.offline, siteProblem);
 
   const fetchImpl = input.fetchImpl ?? fetch;
   const maxBytes = input.maxBytes ?? MAX_TIMELINE_IMAGE_BYTES;

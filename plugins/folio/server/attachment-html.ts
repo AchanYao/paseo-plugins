@@ -8,6 +8,8 @@ import { SAFE_ENTITY_ID_RE } from "../shared/timeline-cards.js";
 import { resolveFolioAccess } from "./access.js";
 import type { AccessInput } from "./create.js";
 import type { FetchLike } from "./probe.js";
+import { isStalePreviewRequest, previewSiteProblem, previewTokenBaseProblem, type PreviewScopeExpectation } from "./preview-access.js";
+import { StaticPreviewError, buildStaticPreview } from "./static-preview.js";
 import { readResponseBytesCapped } from "./timeline-proxy.js";
 
 const DEFAULT_HTML_PROXY_TIMEOUT_MS = 15_000;
@@ -41,6 +43,22 @@ function isAbort(error: unknown, signal: AbortSignal): boolean {
 function normalizeMediaType(contentType: string): string {
   return contentType.split(";")[0]?.trim().toLowerCase() ?? "";
 }
+
+function staticPreviewErrorCode(error: StaticPreviewError): FolioHtmlPreviewErrorCode {
+  switch (error.code) {
+    case "empty":
+      return "empty";
+    case "invalid_input":
+      return "invalid_input";
+    case "not_html":
+    case "unsafe_style":
+    case "too_complex":
+      return "not_html";
+    case "too_large":
+      return "too_large";
+  }
+}
+
 
 /**
  * Decodes raw HTML bytes strictly as UTF-8 with zero NUL characters and non-empty text.
@@ -77,7 +95,7 @@ export function decodeStrictHtmlBytes(
  * a hard 2 MiB streaming cap (never trusting Content-Length), and strict UTF-8 / no-NUL checks.
  */
 export async function fetchFolioAttachmentHtml(
-  input: AccessInput & {
+  input: AccessInput & PreviewScopeExpectation & {
     taskId: string;
     attachmentId: string;
     maxBytes?: number;
@@ -89,6 +107,11 @@ export async function fetchFolioAttachmentHtml(
   if (!SAFE_ENTITY_ID_RE.test(taskId) || !SAFE_ENTITY_ID_RE.test(attachmentId)) {
     const message = "任务或附件编号格式非法。";
     return fail(invalidSite(input, message), "invalid_input", message);
+  }
+
+  if (isStalePreviewRequest(input)) {
+    const message = "当前 Folio 站点配置代已变化，已停止本次预览请求，请重新打开预览。";
+    return fail(invalidSite(input, message), "site_changed", message);
   }
 
   const access = await resolveFolioAccess({
@@ -107,6 +130,9 @@ export async function fetchFolioAttachmentHtml(
       access.problem.state === "missing_token" ? "unauthorized" : "offline";
     return fail(access.site, code, access.problem.message);
   }
+
+  const siteProblem = previewSiteProblem(input, access.site) ?? await previewTokenBaseProblem(input, access);
+  if (siteProblem) return fail(access.site, "site_changed", siteProblem);
 
   const fetchImpl: FetchLike = input.fetchImpl ?? fetch;
   const maxBytes = input.maxBytes ?? MAX_HTML_PREVIEW_BYTES;
@@ -197,11 +223,25 @@ export async function fetchFolioAttachmentHtml(
       return fail(access.site, decoded.code, decoded.message);
     }
 
+    // Build a separate non-executable static preview copy from the validated original bytes.
+    // The original stays in Folio for the existing original action; raw author HTML is never
+    // returned as a fallback when the copy cannot be built safely.
+    let previewHtml: string;
+    try {
+      previewHtml = buildStaticPreview(decoded.html);
+    } catch (error) {
+      if (error instanceof StaticPreviewError) {
+        return fail(access.site, staticPreviewErrorCode(error), error.message);
+      }
+      return fail(access.site, "not_html", "无法可靠构造静态预览，请在 Folio 中打开原件。");
+    }
+
     return {
       site: access.site,
       result: {
         state: "ready",
-        html: decoded.html,
+        attachmentId,
+        html: previewHtml,
         sizeBytes: readResult.bytes.byteLength,
         mimeType: "text/html",
       },

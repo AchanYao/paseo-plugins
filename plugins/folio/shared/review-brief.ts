@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { folioStatusSchema, folioTaskActionProblemSchema } from "./contract.js";
+import { normalizeFolioUrl } from "./url.js";
 
 export const MAX_HTML_PREVIEW_BYTES = 2 * 1024 * 1024;
 export const REVIEW_BRIEF_MAX_ANNOTATIONS_PER_OP = 30;
@@ -319,20 +320,108 @@ export const FOLIO_HTML_PREVIEW_ERROR_CODES = [
   "offline",
   "redirect",
   "invalid_input",
+  "site_changed",
 ] as const;
 export type FolioHtmlPreviewErrorCode = (typeof FOLIO_HTML_PREVIEW_ERROR_CODES)[number];
 
-export const folioAttachmentHtmlRpc = defineRpc({
-  name: "folio.attachment_html",
-  input: z.object({
+export function normalizeRemotePreviewEndpoint(raw: string | null | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "";
+  const normalized = normalizeFolioUrl(trimmed, "Folio 地址");
+  if (normalized.ok) return normalized.url;
+  return trimmed.replace(/\/+$/, "");
+}
+
+/**
+ * INV-8 remote preview cache scope: display URL + actual API base + same-URL Folio `siteId` +
+ * authorization generation (the host settings revision, or an explicit generation override).
+ * Host/installation isolation is supplied by Paseo's per-host plugin QueryClient; never put
+ * credentials or tokens in this non-secret key.
+ */
+export interface RemotePreviewSiteScope {
+  siteKey: string;
+  displayUrl: string;
+  apiUrl: string;
+  siteId: string;
+  authGeneration: string;
+}
+
+export function buildRemotePreviewSiteScope(input: {
+  siteKey?: string | null;
+  siteUrl?: string | null;
+  displayUrl?: string | null;
+  apiUrl?: string | null;
+  siteId?: string | null;
+  authGeneration?: string | number | null;
+}): RemotePreviewSiteScope {
+  const legacy = normalizeRemotePreviewEndpoint(input.siteKey);
+  const apiUrl = normalizeRemotePreviewEndpoint(input.apiUrl || input.siteKey || input.displayUrl || input.siteUrl);
+  const displayUrl = normalizeRemotePreviewEndpoint(
+    input.displayUrl || input.siteUrl || input.siteKey || input.apiUrl,
+  );
+  const siteId = typeof input.siteId === "string" ? input.siteId.trim() : "";
+  const authGeneration =
+    input.authGeneration === undefined || input.authGeneration === null
+      ? ""
+      : String(input.authGeneration).trim();
+  return {
+    siteKey: apiUrl || displayUrl || legacy,
+    displayUrl,
+    apiUrl,
+    siteId,
+    authGeneration,
+  };
+}
+
+export function remotePreviewSiteScopeKey(scope: RemotePreviewSiteScope): string {
+  return JSON.stringify([scope.displayUrl, scope.apiUrl, scope.siteId, scope.authGeneration]);
+}
+
+/**
+ * Fail-closed comparison of a remote preview response's `site` against the currently expected
+ * preview scope. Missing fields in minimal/legacy responses are accepted; any present mismatch
+ * (including a same-URL `siteId` change) rejects the response.
+ */
+export function matchesRemotePreviewSite(
+  site: { url?: string | null; healthUrl?: string | null; siteId?: string | null } | null | undefined,
+  scope: RemotePreviewSiteScope,
+): boolean {
+  if (!site || typeof site !== "object") return true;
+  const responseUrl = normalizeRemotePreviewEndpoint(site.url);
+  const responseApiUrl = normalizeRemotePreviewEndpoint(site.healthUrl);
+  const responseSiteId = typeof site.siteId === "string" ? site.siteId.trim() : "";
+  if (responseUrl && scope.displayUrl && responseUrl !== scope.displayUrl) return false;
+  if (responseApiUrl && scope.apiUrl && responseApiUrl !== scope.apiUrl) return false;
+  if (responseSiteId && scope.siteId && responseSiteId !== scope.siteId) return false;
+  return true;
+}
+
+export const remotePreviewExpectations = {
+    /** Display site pinned when the preview query started; never an authorization input. */
+    expectedSiteUrl: z.string().max(2048).optional(),
+    /** Actual API base pinned when the preview query started. */
+    expectedApiUrl: z.string().max(2048).optional(),
+    /** Same-URL Folio `/health.siteId` pinned when known. */
+    expectedSiteId: z.string().max(256).optional(),
+    /** Host settings revision pinned when the preview query started (stale generation guard). */
+    expectedConfigRevision: z.string().max(256).optional(),
+};
+
+export const remoteAttachmentPreviewInput = z.object({
     taskId: z.string().min(1).max(128),
     attachmentId: z.string().min(1).max(128),
-  }),
+    ...remotePreviewExpectations,
+});
+
+export const folioAttachmentHtmlRpc = defineRpc({
+  name: "folio.attachment_html",
+  input: remoteAttachmentPreviewInput,
   output: z.object({
     site: folioStatusSchema,
     result: z.discriminatedUnion("state", [
       z.object({
         state: z.literal("ready"),
+        attachmentId: z.string().optional(),
         html: z.string(),
         sizeBytes: z.number().nonnegative(),
         mimeType: z.string(),

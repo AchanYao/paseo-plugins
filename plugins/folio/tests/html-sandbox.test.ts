@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
-  HTML_PREVIEW_CSP,
+  HTML_VIEWPORT_PRESETS,
+  LOCAL_PREVIEW_DISCLOSURES,
+  STATIC_PREVIEW_CSP,
   buildPaseoThemeVarsFromColors,
-  buildSandboxedHtmlFromColors,
+  buildRemotePreviewHtmlFromColors,
   detectThemeModeFromColors,
-  stripDangerousHtml,
+  findHtmlViewportPreset,
+  htmlViewportPresetWidth,
   type SandboxThemeColors,
 } from "../shared/html-sandbox.js";
+import { buildSandboxDocument } from "../shared/canvas/sandbox-document.js";
+import {
+  STATIC_PREVIEW_CSP as SERVER_STATIC_PREVIEW_CSP,
+  buildStaticPreview,
+} from "../server/static-preview.js";
 
 const DARK_COLORS: SandboxThemeColors = {
   surface0: "#111418",
@@ -36,6 +44,22 @@ const LIGHT_COLORS: SandboxThemeColors = {
   statusDanger: "#C92A2A",
 };
 
+const THEME_VAR_NAMES = [
+  "--paseo-surface-0",
+  "--paseo-surface-1",
+  "--paseo-surface-2",
+  "--paseo-border",
+  "--paseo-foreground",
+  "--paseo-foreground-muted",
+  "--paseo-accent",
+  "--paseo-accent-foreground",
+  "--paseo-status-success",
+  "--paseo-success-foreground",
+  "--paseo-status-warning",
+  "--paseo-warning-foreground",
+  "--paseo-status-danger",
+] as const;
+
 describe("cross-platform HTML sandbox wrapper", () => {
   it("detects dark vs light mode from hex, rgb, and hsl surface0 values", () => {
     expect(detectThemeModeFromColors({ surface0: "#111418" })).toBe("dark");
@@ -47,7 +71,7 @@ describe("cross-platform HTML sandbox wrapper", () => {
   it("maps all 13 --paseo-* CSS variables and sanitizes invalid color values", () => {
     const dark = buildPaseoThemeVarsFromColors(DARK_COLORS);
     expect(dark.mode).toBe("dark");
-    expect(Object.keys(dark.vars)).toHaveLength(13);
+    expect(Object.keys(dark.vars)).toEqual([...THEME_VAR_NAMES]);
     expect(dark.vars["--paseo-surface-0"]).toBe("#111418");
     expect(dark.vars["--paseo-accent"]).toBe("#2F9E66");
 
@@ -59,63 +83,101 @@ describe("cross-platform HTML sandbox wrapper", () => {
     expect(malicious.vars["--paseo-accent"]).toBe("#227A4B");
   });
 
-  it("strips dangerous base/object/embed/applet/frame/frameset/portal and refresh/set-cookie meta tags", () => {
-    const dirty = [
-      '<html><head><base href="https://evil.example/">',
-      '<meta http-equiv="refresh" content="0;url=https://evil.example">',
-      '<meta http-equiv="Set-Cookie" content="a=1">',
-      '<meta name="viewport" content="width=device-width"></head>',
-      '<body><object data="x">bad</object><embed src="y"><portal src="z">p</portal><p>Safe</p></body></html>',
-    ].join("");
-    const cleaned = stripDangerousHtml(dirty);
-    expect(cleaned).not.toMatch(/<base\b/i);
-    expect(cleaned).not.toMatch(/http-equiv="refresh"/i);
-    expect(cleaned).not.toMatch(/Set-Cookie/i);
-    expect(cleaned).not.toMatch(/<object\b/i);
-    expect(cleaned).not.toMatch(/<embed\b/i);
-    expect(cleaned).not.toMatch(/<portal\b/i);
-    expect(cleaned).toContain('<meta name="viewport"');
-    expect(cleaned).toContain("<p>Safe</p>");
+  it("uses the same 13 --paseo-* theme variable names as the local Canvas sandbox document", () => {
+    const canvasDoc = buildSandboxDocument({
+      frameId: "shell-fixture",
+      html: "<div>Hi</div>",
+      mode: "interact",
+      theme: {
+        surface0: DARK_COLORS.surface0,
+        surface1: DARK_COLORS.surface1,
+        surface2: DARK_COLORS.surface2,
+        border: DARK_COLORS.border,
+        foreground: DARK_COLORS.foreground,
+        foregroundMuted: DARK_COLORS.foregroundMuted,
+        accent: DARK_COLORS.accent,
+        accentForeground: DARK_COLORS.accentForeground,
+        statusSuccess: DARK_COLORS.statusSuccess,
+        statusWarning: DARK_COLORS.statusWarning,
+        statusDanger: DARK_COLORS.statusDanger,
+      },
+      annotations: [],
+    });
+    const declared = [...canvasDoc.matchAll(/(--paseo-[a-z0-9-]+)\s*:/g)].map((m) => m[1]);
+    expect(new Set(declared)).toEqual(new Set(THEME_VAR_NAMES));
   });
 
-  it("injects zero-network CSP, 13 theme variables, and #anchor guard into full docs and fragments", () => {
-    const wrappedDoc = buildSandboxedHtmlFromColors(
-      "<!doctype html><html><head><title>Proto</title></head><body><h1>Hi</h1></body></html>",
-      LIGHT_COLORS,
-    );
-    expect(wrappedDoc).toContain(HTML_PREVIEW_CSP);
-    expect(wrappedDoc).toContain("color-scheme: light;");
-    expect(wrappedDoc).toContain("--paseo-surface-0: #FFFFFF;");
-    expect(wrappedDoc).toContain('data-folio-preview-nav="1"');
-    expect(wrappedDoc).toContain("<title>Proto</title>");
-
-    const wrappedFragment = buildSandboxedHtmlFromColors("<div>Fragment</div>", DARK_COLORS);
-    expect(wrappedFragment.startsWith("<!doctype html>")).toBe(true);
-    expect(wrappedFragment).toContain("color-scheme: dark;");
-    expect(wrappedFragment).toContain("<div>Fragment</div>");
+  it("shares the Fit/1280/768/375 viewport preset mapping", () => {
+    expect(HTML_VIEWPORT_PRESETS.map((preset) => [preset.id, preset.shortLabel, preset.widthPx])).toEqual([
+      ["fit", "Fit", null],
+      ["desktop", "1280", 1280],
+      ["tablet", "768", 768],
+      ["mobile", "375", 375],
+    ]);
+    expect(htmlViewportPresetWidth("fit")).toBeNull();
+    expect(htmlViewportPresetWidth("desktop")).toBe(1280);
+    expect(htmlViewportPresetWidth("tablet")).toBe(768);
+    expect(htmlViewportPresetWidth("mobile")).toBe(375);
+    expect(findHtmlViewportPreset("tablet").label).toContain("768");
   });
 
-  it("skips HTML comments, script literals, and quoted attributes when locating <head>/<html> and strips spaced http-equiv ([B4])", () => {
-    const commented = [
-      "<!-- <head><title>fake</title></head> -->",
-      '<html><head data-x=">"><meta http-equiv=" refresh " content="0;url=https://evil.example">',
-      "<meta http-equiv=' set-cookie ' content='a=1'><title>Real</title></head>",
-      "<body><p>OK</p></body></html>",
-    ].join("");
-    const wrappedCommented = buildSandboxedHtmlFromColors(commented, DARK_COLORS);
-    // Comment stays intact and CSP is NOT injected inside the comment.
-    expect(wrappedCommented).toContain("<!-- <head><title>fake</title></head> -->");
-    const realHeadIdx = wrappedCommented.indexOf('<head data-x=">">');
-    const cspIdx = wrappedCommented.indexOf(HTML_PREVIEW_CSP);
-    expect(realHeadIdx).toBeGreaterThan(-1);
-    expect(cspIdx).toBeGreaterThan(realHeadIdx);
-    expect(wrappedCommented).not.toMatch(/refresh|set-cookie/i);
+  it("uses the controlled script-src 'none' CSP shared with the server static preview builder", () => {
+    expect(STATIC_PREVIEW_CSP).toBe(SERVER_STATIC_PREVIEW_CSP);
+    expect(STATIC_PREVIEW_CSP).toContain("default-src 'none'");
+    expect(STATIC_PREVIEW_CSP).toContain("script-src 'none'");
+    expect(STATIC_PREVIEW_CSP).not.toContain("script-src 'unsafe-inline'");
+    expect(STATIC_PREVIEW_CSP).not.toContain("script-src 'unsafe-eval'");
+  });
 
-    const scriptFragment = '<script>const s = "<head><html>";</script><main>App</main>';
-    const wrappedScript = buildSandboxedHtmlFromColors(scriptFragment, LIGHT_COLORS);
-    expect(wrappedScript).toContain('const s = "<head><html>";');
-    expect(wrappedScript.indexOf(HTML_PREVIEW_CSP)).toBeLessThan(
-      wrappedScript.indexOf('<script>const s = "<head><html>";</script>'),
+  it("places the controlled CSP at byte 0 of the actual HtmlFrame input, then 13 theme vars, then the static copy", () => {
+    const controlled = buildStaticPreview(
+      '<!doctype html><html><head><title>Demo</title><script>window.__evil=1</script></head><body onclick="window.__evil=1"><p>Safe</p><img src="https://evil.example/x.png"></body></html>',
     );
+    const input = buildRemotePreviewHtmlFromColors(controlled, LIGHT_COLORS);
+    const expectedMeta = `<meta http-equiv="Content-Security-Policy" content="${STATIC_PREVIEW_CSP}">`;
+    expect(input.startsWith(expectedMeta)).toBe(true);
+    expect(input.charCodeAt(0)).toBe("<".charCodeAt(0));
+    expect(input.indexOf("data-folio-preview-theme=\"1\"")).toBeGreaterThan(expectedMeta.length - 1);
+    expect(input).toContain("color-scheme: light;");
+    for (const name of THEME_VAR_NAMES) {
+      expect(input).toContain(name);
+    }
+    expect(input).not.toContain("<script");
+    expect(input).not.toContain("data-folio-preview-nav");
+    expect(input).not.toContain("onclick");
+    expect(input).not.toContain("https://evil.example");
+    expect(input).toContain("<p>Safe</p>");
+    // CSP meta precedes every author/preview node after the host prologue.
+    expect(input.indexOf("Content-Security-Policy")).toBeLessThan(input.indexOf("<title>Demo</title>"));
+  });
+
+  it("recomposes theme variables live and never falls back to raw/empty source", () => {
+    const controlled = buildStaticPreview("<!doctype html><html><body><main>Theme</main></body></html>");
+    const darkInput = buildRemotePreviewHtmlFromColors(controlled, DARK_COLORS);
+    const lightInput = buildRemotePreviewHtmlFromColors(controlled, LIGHT_COLORS);
+    expect(darkInput).toContain("color-scheme: dark;");
+    expect(darkInput).toContain("--paseo-surface-0: #111418;");
+    expect(lightInput).toContain("color-scheme: light;");
+    expect(lightInput).toContain("--paseo-surface-0: #FFFFFF;");
+
+    expect(buildRemotePreviewHtmlFromColors("", DARK_COLORS)).toBe("");
+    expect(buildRemotePreviewHtmlFromColors("   \n\t ", DARK_COLORS)).toBe("");
+    // A BOM is stripped rather than rendered before the CSP meta.
+    const withBom = buildRemotePreviewHtmlFromColors(`\uFEFF${controlled}`, DARK_COLORS);
+    expect(withBom.startsWith(`<meta http-equiv="Content-Security-Policy"`)).toBe(true);
+  });
+
+  it("keeps local Canvas self-navigation and WebRTC/ICE disclosures separate", () => {
+    expect(LOCAL_PREVIEW_DISCLOSURES.map((item) => item.id)).toEqual(["self-navigation", "webrtc"]);
+    const selfNav = LOCAL_PREVIEW_DISCLOSURES.find((item) => item.id === "self-navigation")!;
+    const webrtc = LOCAL_PREVIEW_DISCLOSURES.find((item) => item.id === "webrtc")!;
+    expect(selfNav.text).toContain("自导航");
+    expect(selfNav.text).toContain("加载后熔断");
+    expect(selfNav.text).toContain("不是发请求前拦截");
+    expect(webrtc.text).toContain("WebRTC");
+    expect(webrtc.text).toContain("网络级隔离");
+    expect(webrtc.text).toContain("未被封禁");
+    expect(selfNav.text).not.toContain("WebRTC");
+    expect(webrtc.text).not.toContain("自导航");
   });
 });

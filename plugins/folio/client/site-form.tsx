@@ -82,12 +82,12 @@ export function SiteForm({
       tokenEdited: typedToken !== null,
     });
     const saved = await settings.save(
-      buildSiteSaveValues({
+      { ...settings.values, ...buildSiteSaveValues({
         url: parsed.url,
         healthUrl: parsed.healthUrl,
         token: decision.token,
         previous: settings.values,
-      }),
+      }) },
       settings.revision,
     );
     if (!saved) return;

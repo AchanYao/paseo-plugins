@@ -10,6 +10,7 @@ import {
 } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
+import { CanvasTakeoverSettings } from "./canvas-takeover.js";
 import { Pressable, Text, View } from "react-native";
 import {
   folioCreateMetaRpc,
@@ -21,6 +22,7 @@ import {
 import { SITE_TOKEN_CLEARED, nextSavedToken } from "../shared/site-change.js";
 import {
   FOLIO_MAX_TEMPLATE_SHORTCUTS,
+  conflictsWithCanvasTool,
   normalizeTemplateShortcut,
   type FolioTemplateShortcut,
   validateSingleTemplateShortcut,
@@ -43,6 +45,7 @@ type SettingsValues = {
   token: string;
   enableAgentTools: boolean;
   templateShortcuts: FolioTemplateShortcut[];
+  canvas?: Parameters<SaveFolioSettings>[0]["canvas"];
 };
 
 function ShortcutEditorCard({
@@ -295,7 +298,7 @@ function SettingsForm({
   const commitEditor = (): { ok: true; list: FolioTemplateShortcut[] } | { ok: false } => {
     if (!editing) return { ok: true, list: draft.templateShortcuts };
     const others = draft.templateShortcuts.filter((item) => item.id !== editing.id);
-    const problem = validateSingleTemplateShortcut(editing, others);
+    const problem = validateSingleTemplateShortcut(editing, others, values.templateShortcuts.find((item) => item.id === editing.id));
     if (problem) {
       setEditorError(problem);
       return { ok: false };
@@ -351,7 +354,7 @@ function SettingsForm({
       setLocalError("请先修正当前正在编辑的快捷映射。");
       return;
     }
-    const checkedShortcuts = validateTemplateShortcuts(merged.list);
+    const checkedShortcuts = validateTemplateShortcuts(merged.list, values.templateShortcuts);
     if (!checkedShortcuts.ok) {
       setShortcutError(checkedShortcuts.message);
       setLocalError(checkedShortcuts.message);
@@ -368,6 +371,7 @@ function SettingsForm({
     });
     const saved = await save(
       {
+        ...values,
         url: parsed.url,
         healthUrl: parsed.healthUrl,
         token: decision.token,
@@ -725,15 +729,10 @@ export function FolioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
     );
   }
   return (
+    <>
     <SettingsForm
       key={settings.revision}
-      values={{
-        url: settings.values.url,
-        healthUrl: settings.values.healthUrl,
-        token: settings.values.token,
-        enableAgentTools: settings.values.enableAgentTools,
-        templateShortcuts: settings.values.templateShortcuts,
-      }}
+      values={settings.values}
       revision={settings.revision}
       save={settings.save}
       saveError={settings.saveError}
@@ -741,5 +740,13 @@ export function FolioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       theme={theme}
       layout={layout}
     />
+    <CanvasTakeoverSettings theme={theme} canvas={settings.values.canvas} saving={settings.saving}
+      onSave={(canvas) => settings.save({ ...settings.values, canvas }, settings.revision)} />
+    {settings.values.templateShortcuts.some((item) => conflictsWithCanvasTool(item.toolName)) ? (
+      <SettingsSection title="画布工具名冲突">
+        <SettingsRow label="保留旧快捷映射" hint="与内置画布重名的 Agent 工具及其提示不再注入；已有斜杠命令仍可用。" />
+      </SettingsSection>
+    ) : null}
+    </>
   );
 }

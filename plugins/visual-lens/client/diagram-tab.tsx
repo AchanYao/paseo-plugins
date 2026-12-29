@@ -293,19 +293,18 @@ export function DiagramPreviewTab({
       });
 
       if (saved.canvasCardSaved) {
-        try {
-          workspaceLayout.open(
-            {
-              panelId: "canvas/canvas-review",
-              params: { cardId: saved.cardId, version: saved.version, agentId },
-            },
-            { placement: { type: "beside" } },
-          );
-          setActionNotice(`已在画布审阅面板打开「${diagram.title}」。`);
-          return;
-        } catch {
-          // Fall back to visual-lens built-in canvas stage panel when plugins/canvas is not active
+        for (const panelId of ["folio/canvas-review", "canvas/canvas-review"]) {
+          try {
+            workspaceLayout.open({ panelId, params: { cardId: saved.cardId, version: saved.version, agentId } },
+              { placement: { type: "beside" } });
+            setActionNotice(`已保存 v${saved.version}，已请求打开该版本。`);
+            return;
+          } catch {
+            // An unregistered panel is not an active Canvas reader.
+          }
         }
+        setActionNotice(`已保存 ${saved.cardId} v${saved.version}；当前没有可用的画布审阅面板。`);
+        return;
       }
 
       workspaceLayout.open(

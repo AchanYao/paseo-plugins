@@ -133,8 +133,10 @@ function buildSettingsKey(
   ].join("\0");
 }
 
-function buildSiteKey(siteUrl: string, healthUrl: string, token: string): string {
-  return `${siteUrl}\0${healthUrl}\0${tokenFingerprint(token)}`;
+function buildSiteKey(siteUrl: string, healthUrl: string, token: string, siteId: string): string {
+  // Same-URL Folio sites can be replaced (different `siteId`); include it so cached access,
+  // snapshots, and SSE streams never carry across a same-address identity change.
+  return `${siteUrl}\0${healthUrl}\0${tokenFingerprint(token)}\0${siteId}`;
 }
 
 function isActiveBoardStatus(status: string): boolean {
@@ -517,7 +519,12 @@ export function createFolioSyncHub(options: {
         problem: access.problem,
       };
     }
-    const siteKey = buildSiteKey(access.site.url, access.site.healthUrl, access.token);
+    const siteKey = buildSiteKey(
+      access.site.url,
+      access.site.healthUrl,
+      access.token,
+      access.site.siteId ?? "",
+    );
     return {
       ok: true,
       siteKey,

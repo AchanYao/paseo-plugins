@@ -4,14 +4,16 @@ Trusted extensions for Paseo, maintained outside the products they connect to. E
 
 ## Choose a plugin
 
-Follow a plugin name for its entry points, setup, data access, and limits. The install column supplies the Git source for the steps below. Minimums are the manifest declarations, not a record of the oldest version tested. For plugins with a client entry, both the daemon and app must meet the listed requirement; `dsh` has only a server entry.
+Follow a plugin name for its entry points, setup, data access, and limits. The install column supplies the Git source for the steps below. Minimums are the manifest declarations, not a record of the oldest version tested; no row asserts production readiness or Mac/Windows parity. For plugins with a client entry, both the daemon and app must meet the listed requirement; `dsh` has only a server entry.
+
+Canvas is built into the merged [Folio](plugins/folio/OVERVIEW.md) plugin as a local capability. The separate [canvas](plugins/canvas/OVERVIEW.md) package is not a normal installation target: it is a zero-writer, same-slot upgrade transition and rollback slot for an existing Canvas installation. Do not remove the `canvas` plugin to switch to Folio; removal deletes its saved settings. A new setup installs only Folio. An existing Canvas installation updates its `canvas` slot in place to this transition source, enables Folio, and completes the takeover described in [Canvas storage, takeover, and rollback](docs/operations.md#canvas-storage-takeover-and-rollback).
 
 ### Draft, review, and share
 
 | Plugin overview | Choose it when you want to… | Min Paseo | Git source |
 | --- | --- | --- | --- |
-| [canvas](plugins/canvas/OVERVIEW.md) | Iterate on an interactive HTML draft with point and box annotations | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/canvas` |
-| [folio](plugins/folio/OVERVIEW.md) | Track formal tasks and handle review briefs, decisions, and attachments | `>=0.22.1` | `git:AchanYao/paseo-plugins:plugins/folio` |
+| [canvas](plugins/canvas/OVERVIEW.md) | Upgrade transition and rollback slot for an existing Canvas installation (no writer or UI) | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/canvas` |
+| [folio](plugins/folio/OVERVIEW.md) | Track formal tasks and review briefs, and work with built-in local Canvas drafts, handoff, and safe previews | `>=0.22.1` | `git:AchanYao/paseo-plugins:plugins/folio` |
 | [visual-lens](plugins/visual-lens/OVERVIEW.md) | Inspect code diffs, diagrams, and tool calls from a coding session | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/visual-lens` |
 | [studio-review](plugins/studio-review/OVERVIEW.md) | Inspect local media bundles and attach material for review | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/studio-review` |
 | [chat-card](plugins/chat-card/OVERVIEW.md) | Convert selected conversation turns into PNGs for sharing | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/chat-card` |
@@ -50,6 +52,8 @@ Follow a plugin name for its entry points, setup, data access, and limits. The i
 
 4. Check that the selected host reports `running` with no error and the expected source and revision. Open the feature named in the overview—for Side Chat, open an agent's **副聊 Side Chat** panel. `running` confirms loading, not that optional integrations are configured.
 
+For an existing Canvas installation, use the prior slot instead of an extra install: update the `canvas` slot in place to the transition source, then install or update Folio and confirm the takeover in Folio's settings. Keep both settings stores and Canvas data in place. The [operations reference](docs/operations.md#canvas-storage-takeover-and-rollback) covers managed-source checks, disabled or missing-slot evidence, and rollback order.
+
 ## Upgrade a Git installation
 
 ```sh
@@ -58,7 +62,7 @@ paseo plugin update side-chat
 paseo plugin ls side-chat
 ```
 
-Review the proposed revision and confirm the update only if intended. A normal Git update targets the remote's default HEAD, not the branch, tag, or commit selected at install time. Use `--ref <ref>` on install to select the initial revision; on update it applies that exact target **without a prompt**, so use it only after explicit approval. Verify the resulting revision, `running` status, and the feature itself. Local directory sources are reloaded, not upgraded this way.
+Review the proposed revision and confirm the update only if intended. A normal Git update targets the remote's default HEAD, not the branch, tag, or commit selected at install time. Use `--ref <ref>` on install to select the initial revision; on update it applies that exact target **without a prompt**, so use it only after explicit approval. Verify the resulting revision, `running` status, and the feature itself. Local directory sources are reloaded, not upgraded this way. Never uninstall an existing Canvas slot to update it; replace or update that slot in place so its settings survive.
 
 ## Develop from a local directory
 

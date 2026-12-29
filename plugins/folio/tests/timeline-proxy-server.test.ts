@@ -110,6 +110,22 @@ describe("validateRasterImageBytes", () => {
 });
 
 describe("fetchFolioAttachmentBytes security proxy", () => {
+  it("does not send a saved preview bearer to a different health override", async () => {
+    const visited: string[] = [];
+    await expect(fetchFolioAttachmentBytes({
+      savedUrl: "https://folio.example",
+      savedHealthUrl: "https://another.example",
+      savedToken: "desk_fixture",
+      taskId: "tsk_fixture",
+      attachmentId: "att_fixture",
+      fetchImpl: async (url, init) => {
+        visited.push(url);
+        expect(Object.keys(init.headers ?? {}).map((header) => header.toLowerCase())).not.toContain("authorization");
+        return Response.json({ ok: true, demo: false, sdk: "test", siteId: "another-site" });
+      },
+    })).rejects.toThrow(/实际 API 地址不匹配/);
+    expect(visited).toEqual(["https://another.example/health"]);
+  });
   it("returns valid raster bytes and sends Bearer token with manual redirect & omit credentials", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {

@@ -1,4 +1,6 @@
+import * as paseoClient from "@getpaseo/plugin/client";
 import {
+  openExternalUrl,
   type PluginWorkspacePanelProps,
   useAgent,
   useAgents,
@@ -16,8 +18,24 @@ import {
   type FolioTaskCard,
   folioCreateMetaRpc,
   folioCreateTaskRpc,
+  folioSettings,
 } from "../shared/contract.js";
 import { pickAttachFields, resolveDefaultProject, taskCardData } from "../shared/create.js";
+import {
+  canvasHandoffAbandonRpc,
+  canvasHandoffCandidatesRpc,
+  canvasHandoffGetRpc,
+  canvasHandoffPreflightRpc,
+  canvasHandoffReconcileRpc,
+  canvasHandoffRetryUploadsRpc,
+  canvasHandoffStartRpc,
+  canvasHandoffSubmitRpc,
+  type CanvasHandoffCandidateCard,
+  type CanvasHandoffLaunchDraft,
+  type CanvasHandoffLaunchSource,
+  type CanvasHandoffOperation,
+  type CanvasHandoffSelection,
+} from "../shared/handoff.js";
 import { hasFolioStageLabel } from "../shared/wake.js";
 import {
   ATTACH_MODE_OPTIONS,
@@ -31,6 +49,7 @@ import {
   formatSelectionSourceBanner,
   selectionDraftStore,
   selectionSourceFields,
+  type FolioSelectionDraft,
   type FolioSelectionSource,
 } from "./chat-selection.js";
 import {
@@ -46,6 +65,44 @@ import {
   resolveEffectiveConversation,
   resolveSelectionDraftTransition,
 } from "./create-panel-state.js";
+import { handoffLaunchStore } from "./handoff-draft.js";
+import {
+  changeHandoffSelectionVersion,
+  formatHandoffProblem,
+  formatHandoffSourceShort,
+  handoffCandidatesQueryKey,
+  handoffCreateMetaQueryKey,
+  handoffEvaluationMap,
+  handoffFooterCountLabel,
+  handoffOperationCanStartNew,
+  handoffPreflightQueryKey,
+  handoffSelectionSignature,
+  handoffStartIntentLabel,
+  matchHandoffPreflight,
+  mergePersistedHandoffSubmission,
+  newClientSubmissionId,
+  readPersistedHandoffSubmission,
+  removeHandoffSelection,
+  resolveHandoffCardBlock,
+  resolveHandoffSource,
+  resolveHandoffStartIntent,
+  resolveHandoffSubmitState,
+  sameHandoffSource,
+  selectionFromLaunch,
+  shouldClearPersistedHandoffSubmission,
+  sortHandoffSelections,
+  toggleHandoffNotes,
+  toggleHandoffOriginalAsset,
+  type HandoffPreflightMatch,
+  type PersistedHandoffSubmission,
+} from "./handoff-logic.js";
+import {
+  HandoffBusyView,
+  HandoffPickerView,
+  HandoffRecoveryView,
+  HandoffResultView,
+  HandoffSection,
+} from "./handoff-section.js";
 import { FolioTaskCardView } from "./task-card.js";
 
 function AttachCandidateChip({
@@ -84,6 +141,77 @@ function AttachCandidateChip({
   );
 }
 
+type CreatePanelParamsWithCanvasDraft = FolioCreatePanelParams & { canvasDraftId?: string };
+
+type PendingPanelInput =
+  | { kind: "canvas"; launch: CanvasHandoffLaunchDraft }
+  | { kind: "selection"; draft: FolioSelectionDraft; projectId?: string; templateId?: string };
+
+function trimmedText(value: string | null | undefined): string | undefined {
+  const trimmed = (value ?? "").trim();
+  return trimmed || undefined;
+}
+
+function handoffSourceForSelection(
+  source: FolioSelectionSource,
+  context: {
+    hostId: string;
+    hostLabel: string;
+    workspaceId: string;
+    workspace:
+      | {
+          id: string;
+          name?: string | null;
+          title?: string | null;
+          branch?: string | null;
+          directory?: string | null;
+        }
+      | null
+      | undefined;
+  },
+): CanvasHandoffLaunchSource | null {
+  const hostId = trimmedText(source.hostId);
+  const workspaceId = trimmedText(source.workspaceId);
+  if (hostId && hostId !== context.hostId) return null;
+  if (workspaceId && workspaceId !== context.workspaceId) return null;
+  return {
+    hostId: context.hostId,
+    hostLabel: trimmedText(source.hostLabel) ?? trimmedText(context.hostLabel),
+    workspaceId: context.workspaceId,
+    workspaceName:
+      trimmedText(source.workspaceName) ??
+      trimmedText(context.workspace?.name) ??
+      trimmedText(context.workspace?.title),
+    workspaceBranch: trimmedText(source.workspaceBranch) ?? trimmedText(context.workspace?.branch),
+    workspaceDirectory:
+      trimmedText(source.workspaceDirectory) ?? trimmedText(context.workspace?.directory),
+    agentId: source.agentId,
+    agentTitle: trimmedText(source.agentTitle),
+  };
+}
+
+type SettingsHookLike = (definition: typeof folioSettings) => {
+  status?: string;
+  revision?: string;
+} | null;
+
+/** Public `useSettings` is present on supported hosts; older test doubles may omit it. */
+function readPaseoSettingsHook(): SettingsHookLike | null {
+  try {
+    const candidate = (paseoClient as unknown as { useSettings?: unknown }).useSettings;
+    return typeof candidate === "function" ? (candidate as SettingsHookLike) : null;
+  } catch {
+    return null;
+  }
+}
+
+type HandoffRecoveryState = {
+  clientSubmissionId: string;
+  handoffId?: string;
+  message: string;
+  canReturnToForm: boolean;
+};
+
 export function FolioCreatePanel({
   workspaceId,
   theme,
@@ -91,9 +219,18 @@ export function FolioCreatePanel({
   host,
   params,
   revision,
+  tab,
 }: PluginWorkspacePanelProps<FolioCreatePanelParams>) {
   const loadMeta = useRpc(folioCreateMetaRpc);
   const createTask = useRpc(folioCreateTaskRpc);
+  const loadHandoffCandidates = useRpc(canvasHandoffCandidatesRpc);
+  const loadHandoffPreflight = useRpc(canvasHandoffPreflightRpc);
+  const submitHandoff = useRpc(canvasHandoffSubmitRpc);
+  const getHandoff = useRpc(canvasHandoffGetRpc);
+  const reconcileHandoffRpc = useRpc(canvasHandoffReconcileRpc);
+  const retryHandoffUploadsRpc = useRpc(canvasHandoffRetryUploadsRpc);
+  const startHandoffRpc = useRpc(canvasHandoffStartRpc);
+  const abandonHandoffRpc = useRpc(canvasHandoffAbandonRpc);
   const queryClient = useQueryClient();
   const workspace = useWorkspace(workspaceId);
   const workspacePath = workspace?.directory ?? "";
@@ -109,34 +246,80 @@ export function FolioCreatePanel({
   const workspaceConversationAgentId = layoutAgentId ?? agentRefs[0]?.id ?? null;
   const workspaceConversationAgent = useAgent(workspaceConversationAgentId ?? "");
 
+  const canvasDraftId = (params as CreatePanelParamsWithCanvasDraft | undefined)?.canvasDraftId;
+  const peekCanvasLaunch = (draftId: string | undefined): CanvasHandoffLaunchDraft | null => {
+    const launch = handoffLaunchStore.get(draftId);
+    if (!launch) return null;
+    if (launch.source.workspaceId !== workspaceId || launch.source.hostId !== host.id) return null;
+    return launch;
+  };
+  const focusHandoffResolution = resolveHandoffSource({
+    host,
+    workspaceId,
+    workspace,
+    layoutAgentId,
+    agent: layoutAgentId ? workspaceConversationAgent : null,
+  });
+  const focusHandoffSource =
+    focusHandoffResolution.state === "ready" ? focusHandoffResolution.source : null;
+  const focusHandoffUnavailableReason =
+    focusHandoffResolution.state === "unavailable" ? focusHandoffResolution.reason : "";
+  const initialSelectionTransition = resolveSelectionDraftTransition({
+    params,
+    store: selectionDraftStore,
+  });
+  const initialSelectionDraft =
+    initialSelectionTransition.mode === "apply-draft" ? initialSelectionTransition.draft : null;
+  const initialLaunchCandidate = peekCanvasLaunch(canvasDraftId);
+  const initialCanvasLaunch = initialSelectionDraft || readPersistedHandoffSubmission(tab.state)
+    ? null : initialLaunchCandidate;
+  const initialPendingInput: PendingPanelInput | null =
+    initialLaunchCandidate && !initialCanvasLaunch
+      ? { kind: "canvas", launch: initialLaunchCandidate }
+      : null;
+
+  const readSettings = readPaseoSettingsHook();
+  const folioSettingsState = readSettings ? readSettings(folioSettings) : null;
+  const folioConfigRevision =
+    folioSettingsState?.status === "ready" || folioSettingsState?.status === "invalid"
+      ? folioSettingsState.revision ?? "invalid"
+      : (folioSettingsState?.status ?? "unavailable");
   const metaQuery = useQuery({
-    queryKey: ["folio", "create-meta"],
+    queryKey: handoffCreateMetaQueryKey({
+      hostId: host.id,
+      workspaceId,
+      configRevision: folioConfigRevision,
+    }),
     queryFn: () => loadMeta({}),
     retry: false,
   });
+  const handoffSiteUrl = metaQuery.data?.site?.url ?? "";
+  const handoffApiUrl = metaQuery.data?.site?.healthUrl ?? "";
 
-  const [seenRevision, setSeenRevision] = useState(revision);
+  const seenRevisionRef = useRef(revision);
   const [projectId, setProjectId] = useState(params?.projectId ?? "");
   const [templateChoice, setTemplateChoice] = useState<string | null>(
     params?.templateId !== undefined ? params.templateId : null,
   );
   const [activeDraftId, setActiveDraftId] = useState<string | null>(
-    () => resolveSelectionDraftTransition({ params, store: selectionDraftStore }).mode === "apply-draft"
-      ? (params?.draftId ?? null)
-      : null,
+    () => (initialSelectionDraft ? initialSelectionDraft.draftId : null),
   );
-  const [lockedSelection, setLockedSelection] = useState<FolioSelectionSource | null>(() => {
-    const initial = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
-    return initial.mode === "apply-draft" ? initial.draft.source : null;
-  });
-  const [title, setTitle] = useState(() => {
-    const initial = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
-    return initial.mode === "apply-draft" ? initial.draft.title : "";
-  });
-  const [description, setDescription] = useState(() => {
-    const initial = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
-    return initial.mode === "apply-draft" ? initial.draft.description : "";
-  });
+  const [lockedSelection, setLockedSelection] = useState<FolioSelectionSource | null>(
+    () => (initialSelectionDraft ? initialSelectionDraft.source : null),
+  );
+  const [initialHandoffLaunch] = useState<CanvasHandoffLaunchDraft | null>(() =>
+    initialCanvasLaunch,
+  );
+  const [title, setTitle] = useState(() =>
+    initialSelectionDraft
+      ? initialSelectionDraft.title
+      : initialCanvasLaunch
+        ? initialCanvasLaunch.card.title
+        : "",
+  );
+  const [description, setDescription] = useState(() =>
+    initialSelectionDraft ? initialSelectionDraft.description : "",
+  );
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [priority, setPriority] = useState("");
   const [autoStart, setAutoStart] = useState(true);
@@ -151,37 +334,234 @@ export function FolioCreatePanel({
   const [submitError, setSubmitError] = useState("");
   const [created, setCreated] = useState<FolioTaskCard | null>(null);
   const [timelineWarning, setTimelineWarning] = useState("");
+  const [handoffSource, setHandoffSource] = useState<CanvasHandoffLaunchSource | null>(() =>
+    initialCanvasLaunch
+      ? initialCanvasLaunch.source
+      : initialSelectionDraft
+        ? handoffSourceForSelection(initialSelectionDraft.source, {
+            hostId: host.id,
+            hostLabel: host.label,
+            workspaceId,
+            workspace,
+          })
+        : focusHandoffSource,
+  );
+  const [handoffSelections, setHandoffSelections] = useState<CanvasHandoffSelection[]>(() =>
+    initialCanvasLaunch ? [selectionFromLaunch(initialCanvasLaunch)] : [],
+  );
+  const [handoffSourceFromLaunch, setHandoffSourceFromLaunch] = useState(Boolean(initialCanvasLaunch));
+  const [pendingPanelInput, setPendingPanelInput] = useState<PendingPanelInput | null>(
+    initialPendingInput,
+  );
+  const [handoffSwitchConfirm, setHandoffSwitchConfirm] = useState(false);
+  const [handoffStaleMessage, setHandoffStaleMessage] = useState("");
+  const [handoffPreflightGeneration, setHandoffPreflightGeneration] = useState(1);
+  const [handoffPickerOpen, setHandoffPickerOpen] = useState(false);
+  const [handoffPickerEdits, setHandoffPickerEdits] = useState<Record<string, CanvasHandoffSelection>>({});
+  const [handoffPickerGeneration, setHandoffPickerGeneration] = useState(1);
+  const [handoffOperation, setHandoffOperation] = useState<CanvasHandoffOperation | null>(null);
+  const [handoffRecovery, setHandoffRecovery] = useState<HandoffRecoveryState | null>(null);
+  const [handoffBusyLabel, setHandoffBusyLabel] = useState("");
+  const [handoffAbandonConfirm, setHandoffAbandonConfirm] = useState(false);
+  const handoffInFlightRef = useRef(false);
+  const handoffRecoveryCheckedRef = useRef(false);
+  const handledLaunchIdsRef = useRef<Set<string>>(new Set());
+  const [handledSelectionDraftIds, setHandledSelectionDraftIds] = useState<Set<string>>(
+    () => new Set(initialSelectionDraft ? [initialSelectionDraft.draftId] : []),
+  );
+  const [appliedSelectionDraft, setAppliedSelectionDraft] = useState<{
+    draftId: string;
+    title: string;
+    description: string;
+  } | null>(
+    () =>
+      initialSelectionDraft
+        ? {
+            draftId: initialSelectionDraft.draftId,
+            title: initialSelectionDraft.title,
+            description: initialSelectionDraft.description,
+          }
+        : null,
+  );
 
-  if (revision !== seenRevision) {
-    const transition = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
-    setSeenRevision(revision);
-    setProjectId(transition.projectId);
-    setTemplateChoice(transition.templateChoice);
-    if (transition.mode === "apply-draft") {
-      setActiveDraftId(transition.draft.draftId);
-      setLockedSelection(transition.draft.source);
-      setTitle(transition.draft.title);
-      setDescription(transition.draft.description);
-      setCreated(null);
-      setSubmitError("");
-      setTimelineWarning("");
-      setWakeChoice(null);
-      setAttachAgentIdDraft("");
-    } else {
+  const panelHasFormEdits = (): boolean =>
+    Boolean(title.trim()) ||
+    Boolean(description.trim()) ||
+    Boolean(acceptanceCriteria.trim()) ||
+    Boolean(priority) ||
+    Boolean(projectId) ||
+    templateChoice !== null ||
+    autoStart !== true ||
+    wakeChoice !== null ||
+    attachEnabledDraft ||
+    Boolean(attachAgentIdDraft) ||
+    Boolean(attachManualAgentId) ||
+    Boolean(attachStageIdDraft) ||
+    Boolean(attachSummary.trim()) ||
+    handoffSelections.length > 0 ||
+    handoffSourceFromLaunch ||
+    lockedSelection !== null ||
+    handoffOperation !== null ||
+    handoffRecovery !== null ||
+    handoffInFlightRef.current ||
+    pendingPanelInput !== null;
+
+  const selectionDraftConflicts = (): boolean => {
+    if (handoffSelections.length > 0 || handoffSourceFromLaunch || handoffOperation || handoffRecovery) return true;
+    if (lockedSelection === null) return panelHasFormEdits();
+    const applied = appliedSelectionDraft;
+    if (!applied) return panelHasFormEdits();
+    return title !== applied.title || description !== applied.description;
+  };
+
+  const applySelectionDraft = (
+    draft: FolioSelectionDraft,
+    explicit?: { projectId?: string; templateId?: string },
+  ) => {
+    if (activeDraftId && activeDraftId !== draft.draftId) {
+      selectionDraftStore.consume(activeDraftId);
+    }
+    setActiveDraftId(draft.draftId);
+    setLockedSelection(draft.source);
+    setAppliedSelectionDraft({
+      draftId: draft.draftId,
+      title: draft.title,
+      description: draft.description,
+    });
+    setTitle(draft.title);
+    setDescription(draft.description);
+    setCreated(null);
+    setSubmitError("");
+    setTimelineWarning("");
+    if (explicit?.projectId !== undefined) setProjectId(explicit.projectId);
+    if (explicit?.templateId !== undefined) setTemplateChoice(explicit.templateId);
+    setHandoffSelections([]);
+    setHandoffSource(
+      handoffSourceForSelection(draft.source, {
+        hostId: host.id,
+        hostLabel: host.label,
+        workspaceId,
+        workspace,
+      }),
+    );
+    setHandoffSourceFromLaunch(false);
+    setPendingPanelInput(null);
+    setHandoffStaleMessage("");
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+    setHandoffSwitchConfirm(false);
+    setAttachEnabledDraft(false);
+    setAttachAgentIdDraft("");
+    setAttachManualAgentId("");
+    setAttachStageIdDraft("");
+    setWakeChoice(null);
+    setHandoffPreflightGeneration((value) => value + 1);
+    setHandoffPickerGeneration((value) => value + 1);
+  };
+
+  const applyCanvasLaunch = (
+    launch: CanvasHandoffLaunchDraft,
+    options?: { forceTitle?: boolean },
+  ) => {
+    if (activeDraftId || lockedSelection !== null) {
+      if (activeDraftId) selectionDraftStore.consume(activeDraftId);
       setActiveDraftId(null);
       setLockedSelection(null);
+      setAppliedSelectionDraft(null);
     }
-  }
+    setHandoffSource(launch.source);
+    setHandoffSourceFromLaunch(true);
+    setHandoffSelections([selectionFromLaunch(launch)]);
+    if (options?.forceTitle || !title.trim()) setTitle(launch.card.title);
+    setPendingPanelInput(null);
+    setHandoffStaleMessage("");
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+    setHandoffSwitchConfirm(false);
+    setAttachEnabledDraft(false);
+    setAttachAgentIdDraft("");
+    setAttachManualAgentId("");
+    setAttachStageIdDraft("");
+    setWakeChoice(null);
+    setSubmitError("");
+    setCreated(null);
+    setTimelineWarning("");
+    setHandoffPreflightGeneration((value) => value + 1);
+    setHandoffPickerGeneration((value) => value + 1);
+  };
+
+  useEffect(() => {
+    if (revision === seenRevisionRef.current) return;
+    seenRevisionRef.current = revision;
+    const transition = resolveSelectionDraftTransition({ params, store: selectionDraftStore });
+    let revisionLaunch: CanvasHandoffLaunchDraft | null = null;
+    if (canvasDraftId && !handledLaunchIdsRef.current.has(canvasDraftId)) {
+      revisionLaunch = peekCanvasLaunch(canvasDraftId);
+      if (revisionLaunch) {
+        handledLaunchIdsRef.current.add(canvasDraftId);
+        handoffLaunchStore.consume(canvasDraftId);
+      }
+    }
+    const incomingDraft =
+      transition.mode === "apply-draft" &&
+      !handledSelectionDraftIds.has(transition.draft.draftId)
+        ? transition.draft
+        : null;
+    if (revisionLaunch) {
+      if (panelHasFormEdits()) {
+        setPendingPanelInput({ kind: "canvas", launch: revisionLaunch });
+      } else {
+        applyCanvasLaunch(revisionLaunch);
+      }
+    } else if (incomingDraft) {
+      setHandledSelectionDraftIds((current) => new Set(current).add(incomingDraft.draftId));
+      if (selectionDraftConflicts()) {
+        setPendingPanelInput({
+          kind: "selection",
+          draft: incomingDraft,
+          ...(params?.projectId !== undefined ? { projectId: params.projectId } : {}),
+          ...(params?.templateId !== undefined ? { templateId: params.templateId } : {}),
+        });
+      } else {
+        applySelectionDraft(incomingDraft, {
+          ...(params?.projectId !== undefined ? { projectId: params.projectId } : {}),
+          ...(params?.templateId !== undefined ? { templateId: params.templateId } : {}),
+        });
+      }
+    } else if (transition.mode === "clear-lock") {
+      if (params?.projectId !== undefined) setProjectId(params.projectId);
+      if (params?.templateId !== undefined) setTemplateChoice(params.templateId);
+      if (pendingPanelInput?.kind === "selection") setPendingPanelInput(null);
+      if (lockedSelection !== null) {
+        if (activeDraftId) selectionDraftStore.consume(activeDraftId);
+        setActiveDraftId(null);
+        setLockedSelection(null);
+        setAppliedSelectionDraft(null);
+        setWakeChoice(null);
+        setAttachAgentIdDraft("");
+        if (!handoffSourceFromLaunch && handoffSelections.length === 0) {
+          setHandoffSource(focusHandoffSource);
+        }
+      }
+    }
+    // Treat a committed navigation revision as an input event, not a form-state observer.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revision]);
 
   const lockedAgent = useAgent(lockedSelection?.agentId ?? "");
+  const handoffAgent = useAgent(handoffSource?.agentId ?? "");
   const effectiveConversation = resolveEffectiveConversation({
     lockedSelection,
     lockedAgent,
     workspaceConversationAgentId,
     workspaceConversationAgent,
   });
-  const conversationAgentId = effectiveConversation.agentId;
-  const conversationAgent = effectiveConversation.agentForEligibility;
+  const useHandoffConversation = lockedSelection === null && handoffSource !== null;
+  const conversationAgentId = useHandoffConversation ? handoffSource!.agentId : effectiveConversation.agentId;
+  const conversationAgent = useHandoffConversation ? handoffAgent : effectiveConversation.agentForEligibility;
+  const conversationAgentTitle = useHandoffConversation
+    ? handoffSource!.agentTitle ?? handoffAgent?.title ?? null
+    : effectiveConversation.agentTitle;
 
   const lastConversationIdRef = useRef<string | null>(conversationAgentId);
   useEffect(() => {
@@ -198,9 +578,200 @@ export function FolioCreatePanel({
     }
     setActiveDraftId(null);
     setLockedSelection(null);
+    setAppliedSelectionDraft(null);
     setWakeChoice(null);
     setAttachAgentIdDraft("");
+    if (!handoffSourceFromLaunch && handoffSelections.length === 0) {
+      setHandoffSource(focusHandoffSource);
+    }
   };
+
+  const sortedHandoffSelections = useMemo(
+    () => sortHandoffSelections(handoffSelections),
+    [handoffSelections],
+  );
+  const handoffSelectionSig = useMemo(
+    () => handoffSelectionSignature(sortedHandoffSelections),
+    [sortedHandoffSelections],
+  );
+  const pickerSortedSelections = useMemo(
+    () => sortHandoffSelections(Object.values(handoffPickerEdits)),
+    [handoffPickerEdits],
+  );
+  const pickerSelectionSig = useMemo(
+    () => handoffSelectionSignature(pickerSortedSelections),
+    [pickerSortedSelections],
+  );
+  const hasHandoffAttachments = sortedHandoffSelections.length > 0;
+
+  const handoffPreflightEnabled =
+    handoffSource !== null && hasHandoffAttachments && handoffOperation === null;
+  const handoffPreflightQuery = useQuery({
+    queryKey: handoffPreflightQueryKey({
+      hostId: host.id,
+      sourceHostId: handoffSource?.hostId ?? "",
+      workspaceId: handoffSource?.workspaceId ?? workspaceId,
+      agentId: handoffSource?.agentId ?? "",
+      generation: handoffPreflightGeneration,
+      signature: handoffSelectionSig,
+      scope: "panel",
+      configRevision: folioConfigRevision,
+      siteUrl: handoffSiteUrl,
+      apiUrl: handoffApiUrl,
+    }),
+    queryFn: () => {
+      if (!handoffSource) throw new Error("缺少来源对话。");
+      return loadHandoffPreflight({
+        workspaceId: handoffSource.workspaceId,
+        agentId: handoffSource.agentId,
+        preflightGeneration: handoffPreflightGeneration,
+        selections: sortedHandoffSelections,
+      });
+    },
+    enabled: handoffPreflightEnabled,
+    retry: false,
+  });
+
+  const handoffCandidatesEnabled = handoffPickerOpen && handoffSource !== null;
+  const handoffCandidatesQuery = useQuery({
+    queryKey: handoffCandidatesQueryKey({
+      hostId: host.id,
+      sourceHostId: handoffSource?.hostId ?? "",
+      workspaceId: handoffSource?.workspaceId ?? workspaceId,
+      agentId: handoffSource?.agentId ?? "",
+    }),
+    queryFn: () => {
+      if (!handoffSource) throw new Error("缺少来源对话。");
+      return loadHandoffCandidates({
+        workspaceId: handoffSource.workspaceId,
+        agentId: handoffSource.agentId,
+      });
+    },
+    enabled: handoffCandidatesEnabled,
+    retry: false,
+  });
+
+  const pickerPreflightEnabled =
+    handoffPickerOpen && handoffSource !== null && pickerSortedSelections.length > 0;
+  const pickerPreflightQuery = useQuery({
+    queryKey: handoffPreflightQueryKey({
+      hostId: host.id,
+      sourceHostId: handoffSource?.hostId ?? "",
+      workspaceId: handoffSource?.workspaceId ?? workspaceId,
+      agentId: handoffSource?.agentId ?? "",
+      generation: handoffPickerGeneration,
+      signature: pickerSelectionSig,
+      scope: "picker",
+      configRevision: folioConfigRevision,
+      siteUrl: handoffSiteUrl,
+      apiUrl: handoffApiUrl,
+    }),
+    queryFn: () => {
+      if (!handoffSource) throw new Error("缺少来源对话。");
+      return loadHandoffPreflight({
+        workspaceId: handoffSource.workspaceId,
+        agentId: handoffSource.agentId,
+        preflightGeneration: handoffPickerGeneration,
+        selections: pickerSortedSelections,
+      });
+    },
+    enabled: pickerPreflightEnabled,
+    retry: false,
+  });
+
+  const handoffPreflightMatch = useMemo<HandoffPreflightMatch>(() => {
+    if (!handoffPreflightEnabled) return { state: "idle" };
+    if (handoffPreflightQuery.isError) {
+      return {
+        state: "problem",
+        problem: { state: "unexpected", message: "无法核对所选版本，请稍后重试。" },
+      };
+    }
+    return matchHandoffPreflight({
+      data: handoffPreflightQuery.data,
+      source: handoffSource,
+      generation: handoffPreflightGeneration,
+    });
+  }, [
+    handoffPreflightEnabled,
+    handoffPreflightQuery.isError,
+    handoffPreflightQuery.data,
+    handoffSource,
+    handoffPreflightGeneration,
+  ]);
+  const handoffPreflight = handoffPreflightMatch.state === "ready" ? handoffPreflightMatch.preflight : null;
+  const handoffPreflightProblemState =
+    handoffPreflightMatch.state === "problem" ? handoffPreflightMatch.problem.state : "";
+  const handoffPreflightProblem =
+    handoffPreflightMatch.state === "problem" ? formatHandoffProblem(handoffPreflightMatch.problem) : "";
+  const handoffEvaluations = useMemo(
+    () => handoffEvaluationMap(handoffPreflight),
+    [handoffPreflight],
+  );
+
+  const pickerPreflightMatch = useMemo<HandoffPreflightMatch>(() => {
+    if (!pickerPreflightEnabled) return { state: "idle" };
+    if (pickerPreflightQuery.isError) {
+      return {
+        state: "problem",
+        problem: { state: "unexpected", message: "无法核对所选版本，请稍后重试。" },
+      };
+    }
+    return matchHandoffPreflight({
+      data: pickerPreflightQuery.data,
+      source: handoffSource,
+      generation: handoffPickerGeneration,
+    });
+  }, [
+    pickerPreflightEnabled,
+    pickerPreflightQuery.isError,
+    pickerPreflightQuery.data,
+    handoffSource,
+    handoffPickerGeneration,
+  ]);
+  const pickerPreflight =
+    pickerPreflightMatch.state === "ready" ? pickerPreflightMatch.preflight : null;
+  const pickerEvaluations = useMemo(() => handoffEvaluationMap(pickerPreflight), [pickerPreflight]);
+  const pickerPreflightProblem =
+    pickerPreflightMatch.state === "problem" ? formatHandoffProblem(pickerPreflightMatch.problem) : "";
+
+  type HandoffCandidatesState = {
+    state: "loading" | "ready" | "problem";
+    cards: CanvasHandoffCandidateCard[];
+    message: string;
+  };
+  const handoffCandidates = useMemo<HandoffCandidatesState>(() => {
+    if (!handoffCandidatesEnabled) return { state: "loading", cards: [], message: "" };
+    if (handoffCandidatesQuery.isError) {
+      return { state: "problem", cards: [], message: "无法读取来源对话的画布，请稍后重试。" };
+    }
+    const data = handoffCandidatesQuery.data as
+      | {
+          state?: string;
+          message?: string;
+          source?: { workspaceId?: string; agentId?: string };
+          cards?: CanvasHandoffCandidateCard[];
+        }
+      | undefined;
+    if (!data) return { state: "loading", cards: [], message: "" };
+    if (data.state === "ready") {
+      if (
+        !handoffSource ||
+        !data.source ||
+        data.source.workspaceId !== handoffSource.workspaceId ||
+        data.source.agentId !== handoffSource.agentId ||
+        !Array.isArray(data.cards)
+      ) {
+        return { state: "loading", cards: [], message: "" };
+      }
+      return { state: "ready", cards: data.cards, message: "" };
+    }
+    return {
+      state: "problem",
+      cards: [],
+      message: formatHandoffProblem({ state: data.state ?? "unexpected", message: data.message }),
+    };
+  }, [handoffCandidatesEnabled, handoffCandidatesQuery.isError, handoffCandidatesQuery.data, handoffSource]);
 
   const styles = useMemo(
     () => ({
@@ -290,6 +861,19 @@ export function FolioCreatePanel({
         fontSize: theme.fontSize?.sm ?? 12,
         fontWeight: "600" as const,
       },
+      handoffFooter: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        justifyContent: "space-between" as const,
+        gap: 8,
+        flexWrap: "wrap" as const,
+      },
+      buttonRow: {
+        flexDirection: "row" as const,
+        alignItems: "center" as const,
+        flexWrap: "wrap" as const,
+        gap: 8,
+      },
     }),
     [theme, layout.compact],
   );
@@ -334,8 +918,511 @@ export function FolioCreatePanel({
   const effectiveAutoStart = attachState.enabled ? true : autoStart;
   const wakeEligible = conversationEligible && !attachState.isSelfAttach;
   const wakeOnComplete = resolvePanelWakeOnComplete({ eligible: wakeEligible, userChoice: wakeChoice });
+  const rawHandoffAgent = useAgent(handoffSource?.agentId ?? "");
+  const handoffWakeEligible = isAgentEligibleForWake(rawHandoffAgent);
+  const handoffWakeOnComplete = resolvePanelWakeOnComplete({ eligible: handoffWakeEligible, userChoice: wakeChoice });
+  const showWakeChoice = hasHandoffAttachments ? handoffWakeOnComplete : wakeOnComplete;
+  const canChooseWake = hasHandoffAttachments ? handoffWakeEligible : wakeEligible;
+  const shownTemplateChoice = hasHandoffAttachments ? templateChoice : templateId;
+
+  const handoffWillStart = resolveHandoffStartIntent({
+    hasSelections: hasHandoffAttachments,
+    attachEnabled: attachState.enabled,
+    autoStart,
+    templateId: templateChoice,
+  });
+  const handoffCardBlocked =
+    handoffPreflight !== null &&
+    sortedHandoffSelections.some(
+      (item) => resolveHandoffCardBlock(item, handoffEvaluations[item.cardId]).blocked,
+    );
+  const handoffSubmitCheck = resolveHandoffSubmitState({
+    source: handoffSource,
+    selections: sortedHandoffSelections,
+    preflight: handoffPreflight,
+    preflightProblem: handoffPreflightProblem,
+    expectedPreflightGeneration: handoffPreflightGeneration,
+    title,
+    attachEnabled: attachState.enabled,
+    pendingLaunch: pendingPanelInput !== null,
+    busy: saving || handoffBusyLabel !== "",
+    staleMessage: handoffStaleMessage,
+    siteUrl: handoffSiteUrl,
+    apiUrl: handoffApiUrl,
+  });
+
+  const bumpHandoffPreflight = () => setHandoffPreflightGeneration((value) => value + 1);
+  const bumpHandoffPicker = () => setHandoffPickerGeneration((value) => value + 1);
+
+  const persistHandoffSubmission = (pending: PersistedHandoffSubmission | null) => {
+    tab.setState(
+      mergePersistedHandoffSubmission(tab.state, pending) as unknown as Parameters<
+        typeof tab.setState
+      >[0],
+    );
+  };
+
+  useEffect(() => {
+    if (initialHandoffLaunch) {
+      handledLaunchIdsRef.current.add(initialHandoffLaunch.draftId);
+      handoffLaunchStore.consume(initialHandoffLaunch.draftId);
+    }
+    if (initialPendingInput?.kind === "canvas") {
+      handledLaunchIdsRef.current.add(initialPendingInput.launch.draftId);
+      handoffLaunchStore.consume(initialPendingInput.launch.draftId);
+    }
+    // One-shot launch params are consumed after mount so StrictMode double-renders stay pure.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const lookupPersistedSubmission = async (target: PersistedHandoffSubmission) => {
+    if (handoffInFlightRef.current) return;
+    handoffInFlightRef.current = true;
+    setHandoffBusyLabel("正在核对提交记录…");
+    try {
+      const response = await getHandoff({
+        ...(target.handoffId ? { handoffId: target.handoffId } : {}),
+        clientSubmissionId: target.clientSubmissionId,
+      });
+      if (response && response.state === "ready") {
+        setHandoffOperation(response.operation);
+        setHandoffRecovery(null);
+        setHandoffAbandonConfirm(false);
+        persistHandoffSubmission({
+          clientSubmissionId: response.operation.clientSubmissionId,
+          handoffId: response.operation.handoffId,
+        });
+        void queryClient.invalidateQueries({ queryKey: ["folio", "board"] });
+      } else if (response && response.state === "not_found") {
+        setHandoffRecovery({
+          ...target,
+          message:
+            "未找到已提交的交接记录（可能尚未到达服务端）。不会自动重发；请核对原站后决定是否返回重新填写。",
+          canReturnToForm: true,
+        });
+      } else if (response && typeof response.state === "string") {
+        setHandoffRecovery({
+          ...target,
+          message: formatHandoffProblem(response),
+          canReturnToForm: false,
+        });
+      } else {
+        setHandoffRecovery({
+          ...target,
+          message: "暂时无法核对提交记录。不会自动重发，请稍后重试。",
+          canReturnToForm: false,
+        });
+      }
+    } catch {
+      setHandoffRecovery({
+        ...target,
+        message: "暂时无法核对提交记录。不会自动重发，请稍后重试。",
+        canReturnToForm: false,
+      });
+    } finally {
+      handoffInFlightRef.current = false;
+      setHandoffBusyLabel("");
+    }
+  };
+
+  useEffect(() => {
+    if (handoffRecoveryCheckedRef.current) return;
+    handoffRecoveryCheckedRef.current = true;
+    const persisted = readPersistedHandoffSubmission(tab.state);
+    if (!persisted) return;
+    void lookupPersistedSubmission(persisted);
+    // Mount-loss recovery is read-only and runs once per mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const resetAttachAndWakeForSource = () => {
+    setAttachEnabledDraft(false);
+    setAttachAgentIdDraft("");
+    setAttachManualAgentId("");
+    setAttachStageIdDraft("");
+    setWakeChoice(null);
+  };
+
+  const refetchHandoffCandidates = () => {
+    const refetch = (handoffCandidatesQuery as { refetch?: () => unknown }).refetch;
+    if (typeof refetch === "function") void refetch();
+  };
+
+  const openHandoffPicker = () => {
+    if (attachState.enabled || !handoffSource) return;
+    const edits: Record<string, CanvasHandoffSelection> = {};
+    for (const item of sortedHandoffSelections) edits[item.cardId] = item;
+    setHandoffPickerEdits(edits);
+    setHandoffPickerOpen(true);
+    bumpHandoffPicker();
+  };
+
+  const cancelHandoffPicker = () => {
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+  };
+
+  const applyHandoffPicker = () => {
+    const next = sortHandoffSelections(Object.values(handoffPickerEdits)).map((item) => {
+      const count = pickerEvaluations[item.cardId]?.openNoteCount;
+      return item.includeNotes && count === 0 ? { ...item, includeNotes: false } : item;
+    });
+    setHandoffSelections(next);
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+    setPendingPanelInput(null);
+    setHandoffStaleMessage("");
+    bumpHandoffPreflight();
+  };
+
+  const updatePickerEdit = (
+    cardId: string,
+    updater: (selection: CanvasHandoffSelection) => CanvasHandoffSelection,
+  ) => {
+    setHandoffPickerEdits((current) => {
+      const existing = current[cardId];
+      if (!existing) return current;
+      return { ...current, [cardId]: updater(existing) };
+    });
+    bumpHandoffPicker();
+  };
+
+  const togglePickerCard = (card: CanvasHandoffCandidateCard, checked: boolean) => {
+    setHandoffPickerEdits((current) => {
+      if (checked) {
+        return {
+          ...current,
+          [card.cardId]: {
+            cardId: card.cardId,
+            version: card.latestVersion,
+            includeNotes: false,
+            originalAssetIds: [],
+          },
+        };
+      }
+      const next = { ...current };
+      delete next[card.cardId];
+      return next;
+    });
+    bumpHandoffPicker();
+  };
+
+  const selectPickerVersion = (cardId: string, version: number) => {
+    updatePickerEdit(cardId, (item) => changeHandoffSelectionVersion(item, version));
+  };
+
+  const togglePickerNotes = (cardId: string) => {
+    const edit = handoffPickerEdits[cardId];
+    if (!edit) return;
+    const candidateCard = handoffCandidates.cards.find((card) => card.cardId === cardId);
+    const candidateVersion = candidateCard?.versions.find((entry) => entry.version === edit.version);
+    const count =
+      pickerEvaluations[cardId]?.openNoteCount ?? candidateVersion?.openAnnotationCount ?? 0;
+    if (count === 0) return;
+    updatePickerEdit(cardId, (item) => ({ ...item, includeNotes: !item.includeNotes }));
+  };
+
+  const togglePickerOriginalAsset = (cardId: string, assetId: string) => {
+    updatePickerEdit(cardId, (item) => {
+      const has = item.originalAssetIds.includes(assetId);
+      return {
+        ...item,
+        originalAssetIds: has
+          ? item.originalAssetIds.filter((id) => id !== assetId)
+          : [...item.originalAssetIds, assetId],
+      };
+    });
+  };
+
+  const removePanelSelection = (cardId: string) => {
+    setHandoffSelections((current) => removeHandoffSelection(current, cardId));
+    setPendingPanelInput(null);
+    setHandoffStaleMessage("");
+    bumpHandoffPreflight();
+  };
+
+  const togglePanelNotes = (cardId: string) => {
+    const evaluation = handoffEvaluations[cardId];
+    if (!evaluation || evaluation.openNoteCount === 0) return;
+    setHandoffSelections((current) => toggleHandoffNotes(current, cardId));
+    setPendingPanelInput(null);
+    setHandoffStaleMessage("");
+    bumpHandoffPreflight();
+  };
+
+  const togglePanelOriginalAsset = (cardId: string, assetId: string) => {
+    setHandoffSelections((current) => toggleHandoffOriginalAsset(current, cardId, assetId));
+    setPendingPanelInput(null);
+    setHandoffStaleMessage("");
+    bumpHandoffPreflight();
+  };
+
+  const requestSwitchSource = () => setHandoffSwitchConfirm(true);
+  const dismissSwitchSource = () => setHandoffSwitchConfirm(false);
+  const confirmSwitchSource = () => {
+    if (!focusHandoffSource) return;
+    if (lockedSelection !== null) {
+      if (activeDraftId) selectionDraftStore.consume(activeDraftId);
+      setActiveDraftId(null);
+      setLockedSelection(null);
+      setAppliedSelectionDraft(null);
+    }
+    setHandoffSource(focusHandoffSource);
+    setHandoffSourceFromLaunch(false);
+    setHandoffSelections([]);
+    setPendingPanelInput(null);
+    setHandoffSwitchConfirm(false);
+    setHandoffStaleMessage("");
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+    resetAttachAndWakeForSource();
+    bumpHandoffPreflight();
+    bumpHandoffPicker();
+  };
+
+  const replaceWithPendingLaunch = () => {
+    if (pendingPanelInput?.kind !== "canvas") return;
+    applyCanvasLaunch(pendingPanelInput.launch);
+  };
+  const keepPendingOriginal = () => {
+    if (pendingPanelInput?.kind === "canvas") setPendingPanelInput(null);
+  };
+
+  const acceptPendingSelectionDraft = () => {
+    if (pendingPanelInput?.kind !== "selection") return;
+    setHandledSelectionDraftIds((current) =>
+      new Set(current).add(pendingPanelInput.draft.draftId),
+    );
+    applySelectionDraft(pendingPanelInput.draft, {
+      ...(pendingPanelInput.projectId !== undefined
+        ? { projectId: pendingPanelInput.projectId }
+        : {}),
+      ...(pendingPanelInput.templateId !== undefined
+        ? { templateId: pendingPanelInput.templateId }
+        : {}),
+    });
+  };
+
+  const rejectPendingSelectionDraft = () => {
+    if (pendingPanelInput?.kind !== "selection") return;
+    setHandledSelectionDraftIds((current) =>
+      new Set(current).add(pendingPanelInput.draft.draftId),
+    );
+    setPendingPanelInput(null);
+  };
+
+  const recheckHandoffSnapshot = () => {
+    setHandoffStaleMessage("");
+    bumpHandoffPreflight();
+  };
+
+  const cancelHandoffDraft = () => {
+    if (handoffInFlightRef.current || handoffBusyLabel) return;
+    setHandoffSelections([]);
+    if (lockedSelection === null) setHandoffSource(focusHandoffSource);
+    setHandoffSourceFromLaunch(false);
+    setPendingPanelInput(null);
+    setHandoffStaleMessage("");
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+    setHandoffAbandonConfirm(false);
+    setTitle("");
+    setDescription("");
+    setAcceptanceCriteria("");
+    setPriority("");
+    setAttachSummary("");
+    setSubmitError("");
+    setCreated(null);
+    setTimelineWarning("");
+    bumpHandoffPreflight();
+  };
+
+  const openHandoffTask = (url: string) => {
+    if (!url) return;
+    if (typeof openExternalUrl === "function") void openExternalUrl(url);
+  };
+
+  const runHandoffOperation = async (label: string, action: () => Promise<unknown>) => {
+    if (handoffInFlightRef.current || !handoffOperation) return;
+    handoffInFlightRef.current = true;
+    setHandoffBusyLabel(label);
+    setSubmitError("");
+    setHandoffAbandonConfirm(false);
+    try {
+      const response = (await action()) as
+        | { state?: string; operation?: CanvasHandoffOperation; message?: string }
+        | undefined;
+      if (response?.operation) {
+        const { operation } = response;
+        setHandoffOperation((current) => response.state !== "ready" && current?.blocked && !operation.blocked
+          ? { ...operation, blocked: current.blocked } : operation);
+        setHandoffRecovery(null);
+        persistHandoffSubmission({
+          clientSubmissionId: operation.clientSubmissionId,
+          handoffId: operation.handoffId,
+        });
+        void queryClient.invalidateQueries({ queryKey: ["folio", "board"] });
+        if (response.state !== "ready" && !operation.blocked) {
+          setSubmitError(formatHandoffProblem({ state: response.state ?? "unexpected", message: response.message }));
+        }
+      } else if (response && typeof response.state === "string") {
+        const message = formatHandoffProblem({ state: response.state, message: response.message });
+        if (
+          response.state === "site_changed" ||
+          response.state === "unauthorized" ||
+          response.state === "forbidden"
+        ) {
+          // Stop retries on the original operation and require an explicit read-only reconcile.
+          setHandoffOperation((current) =>
+            current
+              ? {
+                  ...current,
+                  blocked: {
+                    reason: response.state === "site_changed" ? "site_changed" : "auth_revoked",
+                    message,
+                  },
+                }
+              : current,
+          );
+        } else {
+          setSubmitError(message);
+        }
+      } else {
+        setSubmitError("未收到操作回执，请稍后核对原任务。不会自动重发。");
+      }
+    } catch {
+      setSubmitError("操作回执丢失或连接中断。不会自动重发，请核对原任务。");
+    } finally {
+      handoffInFlightRef.current = false;
+      setHandoffBusyLabel("");
+    }
+  };
+
+  const retryHandoffUploads = () => {
+    if (!handoffOperation) return;
+    const handoffId = handoffOperation.handoffId;
+    void runHandoffOperation("正在补传附件…", () => retryHandoffUploadsRpc({ handoffId }));
+  };
+  const retryHandoffStart = () => {
+    if (!handoffOperation) return;
+    const handoffId = handoffOperation.handoffId;
+    void runHandoffOperation("正在启动原任务…", () => startHandoffRpc({ handoffId }));
+  };
+  const reconcileHandoff = () => {
+    if (!handoffOperation) return;
+    const { handoffId, clientSubmissionId, createState, startState } = handoffOperation;
+    if (createState === "creating" || startState === "starting") {
+      void lookupPersistedSubmission({ handoffId, clientSubmissionId });
+      return;
+    }
+    void runHandoffOperation("正在核对原任务…", () => reconcileHandoffRpc({ handoffId }));
+  };
+
+  const confirmAbandonHandoff = async () => {
+    if (!handoffOperation || handoffInFlightRef.current) return;
+    handoffInFlightRef.current = true;
+    setHandoffBusyLabel("正在放弃交接记录…");
+    setHandoffAbandonConfirm(false);
+    setSubmitError("");
+    try {
+      const response = await abandonHandoffRpc({ handoffId: handoffOperation.handoffId });
+      if (response && response.state === "ready") {
+        persistHandoffSubmission(null);
+        setHandoffOperation(null);
+        setHandoffRecovery(null);
+        setHandoffSelections([]);
+        if (lockedSelection === null) setHandoffSource(focusHandoffSource);
+        setHandoffSourceFromLaunch(false);
+        setHandoffStaleMessage("");
+        setTitle("");
+        setDescription("");
+        setAcceptanceCriteria("");
+        bumpHandoffPreflight();
+      } else if (response && typeof response.state === "string") {
+        setSubmitError(formatHandoffProblem(response));
+      } else {
+        setSubmitError("未收到放弃回执，请稍后重试。");
+      }
+    } catch {
+      setSubmitError("未能放弃交接记录，请稍后重试。");
+    } finally {
+      handoffInFlightRef.current = false;
+      setHandoffBusyLabel("");
+    }
+  };
+
+  const checkHandoffRecovery = () => {
+    if (!handoffRecovery) return;
+    void lookupPersistedSubmission({
+      clientSubmissionId: handoffRecovery.clientSubmissionId,
+      ...(handoffRecovery.handoffId ? { handoffId: handoffRecovery.handoffId } : {}),
+    });
+  };
+
+  const returnToFormFromRecovery = () => {
+    if (!handoffRecovery?.canReturnToForm) return;
+    persistHandoffSubmission(null);
+    setHandoffRecovery(null);
+    setHandoffOperation(null);
+    setSubmitError("");
+  };
+
+  const startNewTaskFromResult = () => {
+    const finished = handoffOperation;
+    if (!finished || !handoffOperationCanStartNew(finished)) return;
+    if (shouldClearPersistedHandoffSubmission(tab.state, finished)) {
+      persistHandoffSubmission(null);
+    }
+    const pending = pendingPanelInput;
+    setHandoffOperation(null);
+    setHandoffRecovery(null);
+    setHandoffAbandonConfirm(false);
+    setSubmitError("");
+    setTimelineWarning("");
+    setCreated(null);
+    setHandoffStaleMessage("");
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+    setHandoffSwitchConfirm(false);
+    setTitle("");
+    setDescription("");
+    setAcceptanceCriteria("");
+    setPriority("");
+    setAttachSummary("");
+    setAttachEnabledDraft(false);
+    setAttachAgentIdDraft("");
+    setAttachManualAgentId("");
+    setAttachStageIdDraft("");
+    setWakeChoice(null);
+    if (activeDraftId) selectionDraftStore.consume(activeDraftId);
+    setActiveDraftId(null);
+    setLockedSelection(null);
+    setAppliedSelectionDraft(null);
+    setHandoffSelections([]);
+    setHandoffSource(focusHandoffSource);
+    setHandoffSourceFromLaunch(false);
+    setHandoffPreflightGeneration((value) => value + 1);
+    setHandoffPickerGeneration((value) => value + 1);
+    if (!pending) {
+      setPendingPanelInput(null);
+      return;
+    }
+    if (pending.kind === "canvas") {
+      applyCanvasLaunch(pending.launch, { forceTitle: true });
+    } else {
+      setHandledSelectionDraftIds((current) => new Set(current).add(pending.draft.draftId));
+      applySelectionDraft(pending.draft, {
+        ...(pending.projectId !== undefined ? { projectId: pending.projectId } : {}),
+        ...(pending.templateId !== undefined ? { templateId: pending.templateId } : {}),
+      });
+    }
+  };
 
   const submit = async () => {
+    if (pendingPanelInput !== null) {
+      setSubmitError("请先处理待确认的替换。");
+      return;
+    }
     setSubmitError("");
     setCreated(null);
     setTimelineWarning("");
@@ -365,6 +1452,100 @@ export function FolioCreatePanel({
       setSubmitError(attachCheck.message);
       return;
     }
+    if (hasHandoffAttachments) {
+      if (handoffInFlightRef.current) return;
+      const handoffCheck = resolveHandoffSubmitState({
+        source: handoffSource,
+        selections: sortedHandoffSelections,
+        preflight: handoffPreflight,
+        preflightProblem: handoffPreflightProblem,
+        expectedPreflightGeneration: handoffPreflightGeneration,
+        title: parsed.values.title,
+        attachEnabled: attachState.enabled,
+        pendingLaunch: pendingPanelInput !== null,
+        busy: saving || handoffBusyLabel !== "" || handoffInFlightRef.current,
+        staleMessage: handoffStaleMessage,
+        siteUrl: handoffSiteUrl,
+        apiUrl: handoffApiUrl,
+      });
+      if (!handoffCheck.ok) {
+        setSubmitError(handoffCheck.message);
+        return;
+      }
+      if (!handoffSource || !handoffPreflight) {
+        setSubmitError("正在核对所选版本，请稍候。");
+        return;
+      }
+      const clientSubmissionId = newClientSubmissionId();
+      handoffInFlightRef.current = true;
+      persistHandoffSubmission({ clientSubmissionId });
+      setSubmitError("");
+      setSaving(true);
+      setHandoffBusyLabel("正在创建任务…");
+      try {
+        const response = await submitHandoff({
+          clientSubmissionId,
+          source: { workspaceId: handoffSource.workspaceId, agentId: handoffSource.agentId },
+          preflightGeneration: handoffPreflightGeneration,
+          expectedSiteUrl: handoffSiteUrl,
+          expectedApiUrl: handoffApiUrl,
+          createInput: {
+            title: parsed.values.title,
+            projectId: parsed.values.projectId,
+            ...(parsed.values.description ? { description: parsed.values.description } : {}),
+            ...(parsed.values.acceptanceCriteria
+              ? { acceptanceCriteria: parsed.values.acceptanceCriteria }
+              : {}),
+            ...(parsed.values.priority ? { priority: parsed.values.priority } : {}),
+            ...(templateChoice !== null ? { templateId: templateChoice } : {}),
+            autoStart,
+            wakeOnComplete: handoffWakeOnComplete,
+          },
+          selections: sortedHandoffSelections,
+          expectedSnapshotDigest: handoffPreflight.snapshotDigest,
+          confirmationId: handoffPreflight.confirmationId ?? "",
+        });
+        if (response?.operation) {
+          setHandoffOperation(response.operation);
+          setHandoffRecovery(null);
+          setHandoffAbandonConfirm(false);
+          if (response.state !== "ready" && !response.operation.blocked) setSubmitError(formatHandoffProblem(response));
+          persistHandoffSubmission({
+            clientSubmissionId: response.operation.clientSubmissionId,
+            handoffId: response.operation.handoffId,
+          });
+          if (activeDraftId) selectionDraftStore.consume(activeDraftId);
+          setActiveDraftId(null);
+          void queryClient.invalidateQueries({ queryKey: ["folio", "board"] });
+        } else if (response && response.state === "snapshot_changed") {
+          persistHandoffSubmission(null);
+          setHandoffStaleMessage(formatHandoffProblem(response));
+          bumpHandoffPreflight();
+        } else if (response && typeof response.state === "string" && response.state !== "pending_check") {
+          persistHandoffSubmission(null);
+          setSubmitError(formatHandoffProblem(response));
+        } else {
+          setHandoffOperation(null);
+          setHandoffRecovery({
+            clientSubmissionId,
+            message: response?.state === "pending_check" ? response.message : "提交回执丢失或连接中断。不会自动重发；请核对原站后再决定。",
+            canReturnToForm: false,
+          });
+        }
+      } catch {
+        setHandoffOperation(null);
+        setHandoffRecovery({
+          clientSubmissionId,
+          message: "提交回执丢失或连接中断。不会自动重发；请核对原站后再决定。",
+          canReturnToForm: false,
+        });
+      } finally {
+        handoffInFlightRef.current = false;
+        setSaving(false);
+        setHandoffBusyLabel("");
+      }
+      return;
+    }
     setSaving(true);
     try {
       const response = await createTask({
@@ -392,7 +1573,7 @@ export function FolioCreatePanel({
               host,
               workspace,
               conversationAgentId,
-              agentTitle: effectiveConversation.agentTitle,
+              agentTitle: conversationAgentTitle,
             })),
       });
       if (response.result.state !== "created") {
@@ -432,9 +1613,84 @@ export function FolioCreatePanel({
     }
   };
 
+  const selectedProjectForTarget =
+    projects.find((project) => project.id === selectedProjectId) ?? null;
+  const siteHostForTarget = (() => {
+    const raw = metaQuery.data?.site?.url ?? "";
+    if (!raw) return "";
+    try {
+      return new URL(raw).host || raw;
+    } catch {
+      return raw;
+    }
+  })();
+  const handoffTargetLine = [siteHostForTarget, selectedProjectForTarget?.name ?? ""]
+    .filter(Boolean)
+    .join(" / ");
+  const attachCanEnable = attachState.canEnable && !hasHandoffAttachments;
+  const submitDisabled = hasHandoffAttachments
+    ? saving ||
+      handoffBusyLabel !== "" ||
+      projects.length === 0 ||
+      !handoffSubmitCheck.ok ||
+      pendingPanelInput !== null
+    : saving || projects.length === 0 || pendingPanelInput !== null;
+
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+      {handoffBusyLabel ? (
+        <HandoffBusyView theme={theme} compact={layout.compact} label={handoffBusyLabel} />
+      ) : handoffOperation ? (
+        <HandoffResultView
+          theme={theme}
+          compact={layout.compact}
+          operation={handoffOperation}
+          errorMessage={submitError}
+          abandonConfirmOpen={handoffAbandonConfirm}
+          onRetryUploads={retryHandoffUploads}
+          onRetryStart={retryHandoffStart}
+          onReconcile={reconcileHandoff}
+          onStartNew={startNewTaskFromResult}
+          onRequestAbandon={() => setHandoffAbandonConfirm(true)}
+          onConfirmAbandon={() => void confirmAbandonHandoff()}
+          onCancelAbandon={() => setHandoffAbandonConfirm(false)}
+          onOpenTask={openHandoffTask}
+        />
+      ) : handoffRecovery ? (
+        <HandoffRecoveryView
+          theme={theme}
+          compact={layout.compact}
+          message={handoffRecovery.message || submitError}
+          canReturnToForm={handoffRecovery.canReturnToForm}
+          onCheck={checkHandoffRecovery}
+          onReturnToForm={returnToFormFromRecovery}
+        />
+      ) : handoffPickerOpen ? (
+        <HandoffPickerView
+          theme={theme}
+          compact={layout.compact}
+          source={handoffSource}
+          candidatesState={handoffCandidates.state}
+          candidates={handoffCandidates.cards}
+          candidatesMessage={handoffCandidates.message}
+          edits={pickerSortedSelections}
+          evaluations={pickerEvaluations}
+          preflightLoading={
+            pickerPreflightMatch.state === "loading" && pickerSortedSelections.length > 0
+          }
+          pickerProblem={pickerPreflightProblem}
+          onToggleCard={togglePickerCard}
+          onSelectVersion={selectPickerVersion}
+          onToggleNotes={togglePickerNotes}
+          onToggleOriginalAsset={togglePickerOriginalAsset}
+          onCancel={cancelHandoffPicker}
+          onApply={applyHandoffPicker}
+          onRetryCandidates={refetchHandoffCandidates}
+        />
+      ) : (
+        <>
       <Text style={styles.title}>新建 Folio 任务</Text>
+      {handoffTargetLine ? <Text style={styles.hint}>目标 · {handoffTargetLine}</Text> : null}
       <Text style={styles.hint}>
         提交后会在当前工作区的 Folio 看板刷新，并在相邻对话时间线写入结果卡片（如果当前工作区有打开的对话）。
       </Text>
@@ -455,6 +1711,32 @@ export function FolioCreatePanel({
           >
             <Text style={styles.selectionClearText}>清除划词来源</Text>
           </Pressable>
+        </View>
+      ) : null}
+
+      {pendingPanelInput?.kind === "selection" ? (
+        <View style={styles.attachCard}>
+          <Text style={styles.warning}>
+            面板已有草稿。换为划词草稿「{pendingPanelInput.draft.title}」？将替换来源、标题与说明，并清除旧选稿；不会合并旧附件。
+          </Text>
+          <View style={styles.buttonRow}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="换成此划词草稿"
+              onPress={acceptPendingSelectionDraft}
+              style={styles.button}
+            >
+              <Text style={styles.buttonText}>换为划词草稿</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="保留当前表单"
+              onPress={rejectPendingSelectionDraft}
+              style={[styles.button, styles.secondary]}
+            >
+              <Text style={styles.secondaryText}>保留表单</Text>
+            </Pressable>
+          </View>
         </View>
       ) : null}
 
@@ -524,17 +1806,23 @@ export function FolioCreatePanel({
             </Text>
           ) : null}
           <View style={styles.chips}>
+            {hasHandoffAttachments ? (
+              <Pressable accessibilityRole="button" accessibilityState={{ selected: shownTemplateChoice === null }}
+                onPress={() => setTemplateChoice(null)} style={[styles.chip, shownTemplateChoice === null ? styles.chipOn : null]}>
+                <Text style={shownTemplateChoice === null ? styles.chipOnText : styles.chipText}>项目默认（启动时决定）</Text>
+              </Pressable>
+            ) : null}
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="无流程模板"
-              accessibilityState={{ selected: templateId === "" }}
+              accessibilityState={{ selected: shownTemplateChoice === "" }}
               onPress={() => setTemplateChoice("")}
-              style={[styles.chip, templateId === "" ? styles.chipOn : null]}
+              style={[styles.chip, shownTemplateChoice === "" ? styles.chipOn : null]}
             >
-              <Text style={templateId === "" ? styles.chipOnText : styles.chipText}>无流程模板</Text>
+              <Text style={shownTemplateChoice === "" ? styles.chipOnText : styles.chipText}>无流程模板</Text>
             </Pressable>
             {templates.map((template) => {
-              const selected = templateId === template.id;
+              const selected = shownTemplateChoice === template.id;
               return (
                 <Pressable
                   key={template.id}
@@ -592,21 +1880,63 @@ export function FolioCreatePanel({
             })}
           </View>
 
+          <HandoffSection
+            theme={theme}
+            compact={layout.compact}
+            source={handoffSource}
+            sourceUnavailableReason={focusHandoffUnavailableReason}
+            focusLabel={
+              focusHandoffSource &&
+              handoffSource &&
+              !sameHandoffSource(handoffSource, focusHandoffSource)
+                ? formatHandoffSourceShort(focusHandoffSource)
+                : null
+            }
+            focusChanged={
+              handoffSource !== null &&
+              (!focusHandoffSource || !sameHandoffSource(handoffSource, focusHandoffSource))
+            }
+            switchConfirmOpen={handoffSwitchConfirm}
+            pendingLaunch={
+              pendingPanelInput?.kind === "canvas" ? pendingPanelInput.launch : null
+            }
+            selections={sortedHandoffSelections}
+            evaluations={handoffEvaluations}
+            preflight={handoffPreflight}
+            preflightLoading={handoffPreflightMatch.state === "loading" && hasHandoffAttachments}
+            preflightProblem={handoffPreflightProblem}
+            preflightProblemState={handoffPreflightProblemState}
+            staleMessage={handoffStaleMessage}
+            attachEnabled={attachState.enabled}
+            onOpenPicker={openHandoffPicker}
+            onRemove={removePanelSelection}
+            onToggleNotes={togglePanelNotes}
+            onToggleOriginalAsset={togglePanelOriginalAsset}
+            onRecheck={recheckHandoffSnapshot}
+            onRequestSwitchSource={requestSwitchSource}
+            onConfirmSwitchSource={confirmSwitchSource}
+            onDismissSwitchSource={dismissSwitchSource}
+            onReplaceLaunch={replaceWithPendingLaunch}
+            onKeepOriginal={keepPendingOriginal}
+          />
+
           <View style={styles.attachCard}>
             <Pressable
               accessibilityRole="checkbox"
               accessibilityLabel="关联已有会话到指定阶段"
-              accessibilityState={{ checked: attachState.enabled, disabled: !attachState.canEnable }}
-              disabled={!attachState.canEnable}
+              accessibilityState={{ checked: attachState.enabled, disabled: !attachCanEnable }}
+              disabled={!attachCanEnable}
               onPress={() => setAttachEnabledDraft((value) => !value)}
-              style={[styles.checkboxRow, !attachState.canEnable ? { opacity: 0.55 } : null]}
+              style={[styles.checkboxRow, !attachCanEnable ? { opacity: 0.55 } : null]}
             >
               <View style={[styles.checkbox, attachState.enabled ? styles.checkboxOn : null]}>
                 {attachState.enabled ? <Text style={styles.checkboxMark}>✓</Text> : null}
               </View>
               <Text style={[styles.chipText, { flexShrink: 1 }]}>关联已有会话到指定阶段</Text>
             </Pressable>
-            {!attachState.canEnable ? (
+            {hasHandoffAttachments ? (
+              <Text style={styles.hint}>已选画布。关联会立即启动，移除画布后才能关联。</Text>
+            ) : !attachState.canEnable ? (
               <Text style={styles.hint}>{attachState.disabledReason}</Text>
             ) : null}
 
@@ -721,7 +2051,9 @@ export function FolioCreatePanel({
             <View style={[styles.checkbox, effectiveAutoStart ? styles.checkboxOn : null]}>
               {effectiveAutoStart ? <Text style={styles.checkboxMark}>✓</Text> : null}
             </View>
-            <Text style={styles.chipText}>创建后立即启动流程</Text>
+            <Text style={styles.chipText}>
+              {hasHandoffAttachments ? "附件全部入库后启动流程" : "创建后立即启动流程"}
+            </Text>
           </Pressable>
           {attachState.enabled ? (
             <Text style={styles.hint}>关联已有会话时将自动立即启动流程。</Text>
@@ -730,15 +2062,17 @@ export function FolioCreatePanel({
           <Pressable
             accessibilityRole="checkbox"
             accessibilityLabel="任务完成后自动唤醒当前对话"
-            accessibilityState={{ checked: wakeOnComplete, disabled: !wakeEligible }}
-            disabled={!wakeEligible}
+            accessibilityState={{ checked: showWakeChoice, disabled: !canChooseWake }}
+            disabled={!canChooseWake}
             onPress={() => setWakeChoice((current) => !(current ?? true))}
-            style={[styles.checkboxRow, !wakeEligible ? { opacity: 0.55 } : null]}
+            style={[styles.checkboxRow, !canChooseWake ? { opacity: 0.55 } : null]}
           >
-            <View style={[styles.checkbox, wakeOnComplete ? styles.checkboxOn : null]}>
-              {wakeOnComplete ? <Text style={styles.checkboxMark}>✓</Text> : null}
+            <View style={[styles.checkbox, showWakeChoice ? styles.checkboxOn : null]}>
+              {showWakeChoice ? <Text style={styles.checkboxMark}>✓</Text> : null}
             </View>
-            <Text style={[styles.chipText, { flexShrink: 1 }]}>任务完成后自动唤醒当前对话</Text>
+            <Text style={[styles.chipText, { flexShrink: 1 }]}>
+              {hasHandoffAttachments ? "任务完成后提醒来源对话" : "任务完成后自动唤醒当前对话"}
+            </Text>
           </Pressable>
           {attachState.isSelfAttach ? (
             <Text style={styles.hint}>当前会话将直接关联到任务阶段，不再注册游离完成唤醒。</Text>
@@ -750,21 +2084,55 @@ export function FolioCreatePanel({
             </Text>
           ) : null}
 
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="创建任务"
-            disabled={saving || projects.length === 0}
-            onPress={() => void submit()}
-            style={[styles.button, saving || projects.length === 0 ? { opacity: 0.5 } : null]}
-          >
-            <Text style={styles.buttonText}>{saving ? "提交中…" : "创建任务"}</Text>
-          </Pressable>
+          <View style={styles.handoffFooter}>
+            <Text style={styles.hint}>
+              {handoffFooterCountLabel({
+                selections: sortedHandoffSelections,
+                preflight: handoffPreflight,
+                blocked: handoffCardBlocked,
+              })}
+            </Text>
+            <Text style={styles.hint}>
+              {handoffStartIntentLabel({
+                hasSelections: hasHandoffAttachments,
+                willStart: handoffWillStart,
+              })}
+            </Text>
+          </View>
+          {hasHandoffAttachments && !handoffSubmitCheck.ok && !saving ? (
+            <Text style={styles.hint}>{handoffSubmitCheck.message}</Text>
+          ) : null}
+          <View style={styles.buttonRow}>
+            {hasHandoffAttachments ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="取消建单"
+                onPress={cancelHandoffDraft}
+                style={[styles.button, styles.secondary]}
+              >
+                <Text style={styles.secondaryText}>取消</Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={hasHandoffAttachments ? "创建任务并上传" : "创建任务"}
+              disabled={submitDisabled}
+              onPress={() => void submit()}
+              style={[styles.button, submitDisabled ? { opacity: 0.5 } : null]}
+            >
+              <Text style={styles.buttonText}>
+                {saving ? "提交中…" : hasHandoffAttachments ? "创建任务并上传" : "创建任务"}
+              </Text>
+            </Pressable>
+          </View>
         </>
       ) : null}
 
       {submitError ? <Text style={styles.error}>{submitError}</Text> : null}
       {created ? <FolioTaskCardView data={created} theme={theme} layout={layout} /> : null}
       {timelineWarning ? <Text style={styles.warning}>{timelineWarning}</Text> : null}
+        </>
+      )}
     </ScrollView>
   );
 }

@@ -1,7 +1,7 @@
 {
   "id": "canvas",
   "name": "Canvas",
-  "description": "Inline interactive UI cards, semantic/box visual annotations, versioned patching, and a workspace review panel.",
+  "description": "Upgrade transition package: exports legacy Canvas settings into a root-private handoff snapshot with zero canvas writer, tools, hooks, commands, or panels.",
   "requirements": {
     "paseo": ">=0.21.3"
   }

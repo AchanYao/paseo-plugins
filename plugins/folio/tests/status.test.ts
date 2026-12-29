@@ -67,6 +67,28 @@ describe("probeFolioStatus", () => {
     await expect(result).resolves.toMatchObject({ state: "online", demo: true, sdk: "0.17.1", message: "" });
   });
 
+  it("keeps optional /health.siteId observable at the same address while remaining compatible when absent", async () => {
+    const withSiteA = await probe({ savedUrl: "http://127.0.0.1:47321" }, json(200, { ok: true, demo: false, sdk: "0.22.1", siteId: "site_a" })).result;
+    expect(withSiteA).toMatchObject({
+      state: "online",
+      url: "http://127.0.0.1:47321",
+      healthUrl: "http://127.0.0.1:47321",
+      siteId: "site_a",
+    });
+    const withSiteB = await probe({ savedUrl: "http://127.0.0.1:47321" }, json(200, { ok: true, demo: false, sdk: "0.22.1", siteId: "site_b" })).result;
+    expect(withSiteB.state).toBe("online");
+    expect(withSiteB.siteId).toBe("site_b");
+    expect(withSiteB.siteId).not.toBe(withSiteA.siteId);
+
+    const legacy = await probe({ savedUrl: "http://127.0.0.1:47321" }, json(200, { ok: true, demo: false, sdk: "0.17.1" })).result;
+    expect(legacy.state).toBe("online");
+    expect("siteId" in legacy).toBe(false);
+
+    const blank = await probe({ savedUrl: "http://127.0.0.1:47321" }, json(200, { ok: true, demo: false, sdk: "0.22.1", siteId: "   " })).result;
+    expect(blank.state).toBe("online");
+    expect("siteId" in blank).toBe(false);
+  });
+
   it("uses a separate health URL and strips trailing slashes", async () => {
     const saved = Object.freeze({ url: "https://example.com/folio/", healthUrl: "http://127.0.0.1:9/" });
     const { calls, result } = probe({ savedUrl: saved.url, savedHealthUrl: saved.healthUrl });
