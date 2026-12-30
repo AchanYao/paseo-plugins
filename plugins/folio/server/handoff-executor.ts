@@ -80,7 +80,6 @@ const MAX_SOURCE_JSON_CHARS = 8 * 1024;
 const MAX_JSON_DEPTH = 32;
 const DEFAULT_MAX_FILES = 24;
 const DEFAULT_MAX_TOTAL_BYTES = 24 * 1024 * 1024;
-const DEFAULT_BYTE_CACHE_BYTES = 24 * 1024 * 1024;
 const MAX_OLD_SHA_CANDIDATES = 5;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
@@ -119,6 +118,7 @@ export type SnapshotReconstructionResult =
 export type ReconstructSnapshot = (input: {
   source: HandoffSource;
   selections: readonly unknown[];
+  storageGeneration?: string;
   signal?: AbortSignal;
 }) => Promise<SnapshotReconstructionResult>;
 
@@ -137,13 +137,14 @@ export type HandoffExecutorDeps = {
   resolveAuth: ResolveHandoffAuth;
   validateSource: ValidateHandoffSource;
   reconstructSnapshot: ReconstructSnapshot;
+  /** Synchronous local storage authority fence; separate from network site identity/auth. */
+  isStorageCurrent?: (storageGeneration: string) => boolean;
   onCreated?: (info: HandoffCreatedInfo) => Promise<HandoffJournalRecord["creationNotice"]> | HandoffJournalRecord["creationNotice"];
   fetchImpl?: FetchLike;
   now?: () => Date;
   timeoutMs?: number;
   maxJsonBytes?: number;
   maxDownloadBytes?: number;
-  byteCacheBytes?: number;
   maxFiles?: number;
   maxTotalBytes?: number;
   maxHtmlBytes?: number;
@@ -157,6 +158,7 @@ export type PrepareHandoffInput = {
   source: unknown;
   create: unknown;
   selections: unknown;
+  storageGeneration?: string;
   expectedSnapshotDigest?: string;
   signal?: AbortSignal;
 };
@@ -189,12 +191,13 @@ export type PrepareHandoffResult =
       planDigest: string;
       items: readonly HandoffPreparedItem[];
     }
-  | { ok: false; code: "invalid_input" | "snapshot_changed" | "snapshot_invalid" | "aborted"; message: string };
+  | { ok: false; code: "invalid_input" | "snapshot_changed" | "snapshot_invalid" | "storage_changed" | "aborted"; message: string };
 
 export type HandoffErrorCode =
   | "invalid_input"
   | "snapshot_changed"
   | "snapshot_drifted"
+  | "storage_changed"
   | "site_or_auth_changed"
   | "auth_unavailable"
   | "unauthorized"
@@ -250,7 +253,7 @@ export type HandoffActionResult =
   | { ok: true; handoff: HandoffReceipt }
   | { ok: false; code: HandoffErrorCode; message: string; handoff?: HandoffReceipt; status?: number };
 
-export type HandoffActionOptions = { signal?: AbortSignal; expectedSite?: HandoffPinnedSite };
+export type HandoffActionOptions = { signal?: AbortSignal; expectedSite?: HandoffPinnedSite; storageGeneration?: string };
 
 export type HandoffExecutor = {
   prepareHandoff(input: PrepareHandoffInput): Promise<PrepareHandoffResult>;
@@ -265,6 +268,7 @@ export type HandoffExecutor = {
 
 type PreparedEntry = {
   operationId: string;
+  storageGeneration?: string;
   snapshotDigest: string;
   planDigest: string;
   source: HandoffSource;
@@ -667,15 +671,12 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
   };
   const timeoutMs = deps.timeoutMs ?? HANDOFF_DEFAULT_TIMEOUT_MS;
   const maxJsonBytes = deps.maxJsonBytes ?? HANDOFF_DEFAULT_MAX_JSON_BYTES;
-  const byteCacheCap = Math.max(0, deps.byteCacheBytes ?? DEFAULT_BYTE_CACHE_BYTES);
   const log = deps.log ?? ((message: string) => console.error(message));
   const nowIso = () => (deps.now ? deps.now() : new Date()).toISOString();
   const nowMs = () => (deps.now ? deps.now() : new Date()).getTime();
   const fetchImpl = deps.fetchImpl;
   const preparedRegistry = new WeakMap<PreparedHandoff, PreparedEntry>();
   const operationLocks = new Map<string, Promise<void>>();
-  const byteCache = new Map<string, Uint8Array[]>();
-  let byteCacheBytes = 0;
   let journalReady: Promise<void> | null = null;
 
   const ensureJournalReady = (): Promise<void> => {
@@ -688,38 +689,10 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
     return journalReady;
   };
 
-  const cachePut = (operationId: string, files: readonly Uint8Array[]): void => {
-    let total = 0;
-    for (const file of files) total += file.byteLength;
-    if (byteCacheCap <= 0 || total > byteCacheCap) return;
-    const existing = byteCache.get(operationId);
-    if (existing) {
-      byteCacheBytes -= existing.reduce((sum, file) => sum + file.byteLength, 0);
-      byteCache.delete(operationId);
-    }
-    while (byteCacheBytes + total > byteCacheCap && byteCache.size > 0) {
-      const oldestKey = byteCache.keys().next().value as string | undefined;
-      if (oldestKey === undefined) break;
-      const oldest = byteCache.get(oldestKey);
-      byteCache.delete(oldestKey);
-      if (oldest) byteCacheBytes -= oldest.reduce((sum, file) => sum + file.byteLength, 0);
-    }
-    const copies = files.map((file) => {
-      const copy = new Uint8Array(file.byteLength);
-      copy.set(file);
-      return copy;
-    });
-    byteCache.set(operationId, copies);
-    byteCacheBytes += total;
-  };
-
-  const cacheGet = (operationId: string): Uint8Array[] | null => {
-    const found = byteCache.get(operationId);
-    if (!found) return null;
-    byteCache.delete(operationId);
-    byteCache.set(operationId, found);
-    return found;
-  };
+  // Local storage authority is checked synchronously and separately from network site identity/auth.
+  const storageStillCurrent = (storageGeneration: string | undefined): boolean =>
+    !deps.isStorageCurrent ||
+    (typeof storageGeneration === "string" && storageGeneration.length > 0 && deps.isStorageCurrent(storageGeneration));
 
   const exclusive = async <T>(operationId: string, fn: () => Promise<T>): Promise<T> => {
     const previous = operationLocks.get(operationId) ?? Promise.resolve();
@@ -916,6 +889,16 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
     record: HandoffJournalRecord,
     files: readonly SnapshotFile[],
   ): string | null => {
+    const manifest = record.items.map(({ index, filename, mimeType, byteLength, contentSha256 }) => ({
+      index,
+      filename,
+      mimeType,
+      byteLength,
+      contentSha256,
+    }));
+    if (sha256Hex(stableStringify(manifest)) !== record.snapshotDigest) {
+      return "交接清单摘要与冻结记录不一致。";
+    }
     if (files.length !== record.items.length) {
       return "重建快照的附件件数与交接记录不一致。";
     }
@@ -929,17 +912,6 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       if (sha256Hex(file.bytes) !== item.contentSha256) return `第 ${item.index + 1} 个附件内容摘要已变化。`;
     }
     return null;
-  };
-
-  const validateCachedBytes = (record: HandoffJournalRecord, files: readonly Uint8Array[]): boolean => {
-    if (files.length !== record.items.length) return false;
-    for (const item of record.items) {
-      const bytes = files[item.index];
-      if (!(bytes instanceof Uint8Array)) return false;
-      if (bytes.byteLength !== item.byteLength) return false;
-      if (sha256Hex(bytes) !== item.contentSha256) return false;
-    }
-    return true;
   };
 
   const ensureBaselineCaptured = async (
@@ -1016,11 +988,26 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
     return { ok: true, record: committed.record };
   };
 
+  const rollbackUploadWriteAhead = async (
+    record: HandoffJournalRecord,
+    index: number,
+    loopItem: HandoffItemRecord,
+  ): Promise<CommitResult> =>
+    commitRecord(record, nowIso(), (next) => {
+      const item = itemByIndex(next, index);
+      if (!item) return;
+      item.status = loopItem.status;
+      item.attempts = Math.max(0, item.attempts - 1);
+      if (loopItem.failure) item.failure = { ...loopItem.failure };
+      else delete item.failure;
+    });
+
   const executeUploads = async (
     initialRecord: HandoffJournalRecord,
     files: readonly Uint8Array[],
     ctx: AuthContext,
     signal?: AbortSignal,
+    storageGeneration?: string,
   ): Promise<UploadOutcome> => {
     let record = initialRecord;
     if (!record.taskId) {
@@ -1050,16 +1037,20 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       // 写前日志落稳后再做最后一次配置/身份核验；失配时尚未发 POST，回滚为可证未发状态。
       const gate = await currentAuthStillPinned(ctx, record.pinned, signal);
       if (!gate.ok) {
-        const rolledBack = await commitRecord(record, nowIso(), (next) => {
-          const item = itemByIndex(next, index);
-          if (!item) return;
-          item.status = loopItem.status;
-          item.attempts = Math.max(0, item.attempts - 1);
-          if (loopItem.failure) item.failure = { ...loopItem.failure };
-          else delete item.failure;
-        });
+        const rolledBack = await rollbackUploadWriteAhead(record, index, loopItem);
         if (!rolledBack.ok) return rolledBack;
         return { ok: false, code: gate.code, message: gate.message, record: rolledBack.record };
+      }
+      // 同步本机存储代权威核验，与网络站点身份/授权分离；未发 POST 时止写并回滚为可证未发。
+      if (!storageStillCurrent(storageGeneration)) {
+        const rolledBack = await rollbackUploadWriteAhead(record, index, loopItem);
+        if (!rolledBack.ok) return rolledBack;
+        return {
+          ok: false,
+          code: "storage_changed",
+          message: "本机画布存储已切换或已停用；未发送后续上传请求。",
+          record: rolledBack.record,
+        };
       }
 
       const result = await uploadAttachmentHttp({
@@ -1580,6 +1571,9 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       return { ok: false, code: "invalid_input", message: "交接操作编号格式非法。" };
     }
     if (input.signal?.aborted) return { ok: false, code: "aborted", message: "操作已取消。" };
+    if (!storageStillCurrent(input.storageGeneration)) {
+      return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；未准备交接。" };
+    }
     let sourceResult: ValidateSourceResult;
     try {
       sourceResult = await deps.validateSource(input.source);
@@ -1607,16 +1601,26 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
 
     let reconstructed: SnapshotReconstructionResult;
     try {
-      reconstructed = await deps.reconstructSnapshot({ source: source.source, selections, signal: input.signal });
+      reconstructed = await deps.reconstructSnapshot({
+        source: source.source,
+        selections,
+        ...(input.storageGeneration === undefined ? {} : { storageGeneration: input.storageGeneration }),
+        signal: input.signal,
+      });
     } catch {
       return { ok: false, code: "snapshot_invalid", message: "读取画稿快照失败。" };
     }
     if (!reconstructed.ok) {
       return {
         ok: false,
-        code: reconstructed.code === "snapshot_changed" ? "snapshot_changed" : "snapshot_invalid",
+        code: reconstructed.code === "snapshot_changed" || reconstructed.code === "storage_changed"
+          ? reconstructed.code
+          : "snapshot_invalid",
         message: reconstructed.message || "画稿快照不可用。",
       };
+    }
+    if (!storageStillCurrent(input.storageGeneration)) {
+      return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；未准备交接。" };
     }
     if (!Array.isArray(reconstructed.files) || reconstructed.files.length === 0) {
       return { ok: false, code: "snapshot_invalid", message: "画稿快照没有可交付的附件。" };
@@ -1701,6 +1705,7 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
     });
     preparedRegistry.set(prepared, {
       operationId: input.operationId,
+      ...(input.storageGeneration === undefined ? {} : { storageGeneration: input.storageGeneration }),
       snapshotDigest,
       planDigest,
       source: JSON.parse(JSON.stringify(source.source)) as HandoffSource,
@@ -1712,7 +1717,6 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       result: null,
       inFlight: null,
     });
-    cachePut(input.operationId, bytes);
     return {
       ok: true,
       prepared,
@@ -1799,12 +1803,16 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
     entry: PreparedEntry,
     signal?: AbortSignal,
     expectedSite?: HandoffPinnedSite,
+    storageGeneration?: string,
   ): Promise<HandoffActionResult> => {
     const integrityProblem = verifyPreparedIntegrity(entry);
     if (integrityProblem) {
       return { ok: false, code: "snapshot_changed", message: `${integrityProblem} 请重新预检。` };
     }
     if (signal?.aborted) return { ok: false, code: "aborted", message: "操作已取消。" };
+    if (!storageStillCurrent(storageGeneration)) {
+      return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；未发送建单请求。请重新预检确认。" };
+    }
     try {
       if (await journal.isTombstoned(entry.operationId)) {
         return {
@@ -1907,6 +1915,25 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       return { ok: false, code: stillPinned.code, message: "站点或授权已变更；未发送建单请求。",
         handoff: buildReceipt(updated.ok ? updated.record : createdRecord, nowMs()) };
     }
+    // 首次 POST 前在写前日志与再授权之后同步复核本机存储代；未发 POST 时零建单并结案。
+    if (!storageStillCurrent(storageGeneration)) {
+      const changedAt = nowIso();
+      const updated = await commitRecord(createdRecord, changedAt, (next) => {
+        next.createState = "create_failed";
+        next.createFailure = {
+          code: "storage_changed",
+          message: "本机画布存储已切换或已停用；未发送建单请求。",
+          at: changedAt,
+        };
+        closeTerminal(next, changedAt);
+      });
+      return {
+        ok: false,
+        code: "storage_changed",
+        message: "本机画布存储已切换或已停用；未发送建单请求。请重新预检确认。",
+        handoff: buildReceipt(updated.ok ? updated.record : createdRecord, nowMs()),
+      };
+    }
     const createCall = await createTaskHttp({
       fetchImpl,
       apiUrl: createdRecord.pinned.apiUrl,
@@ -2007,7 +2034,7 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       return { ok: false, code: "aborted", message: "操作已取消，尚未开始上传附件。", handoff: buildReceipt(record, nowMs()) };
     }
 
-    const uploaded = await executeUploads(record, entry.bytes, auth.ctx, signal);
+    const uploaded = await executeUploads(record, entry.bytes, auth.ctx, signal, storageGeneration);
     record = uploaded.record;
     if (!uploaded.ok) {
       return {
@@ -2029,6 +2056,10 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
     if (!entry) {
       return { ok: false, code: "invalid_input", message: "交接计划无效或不属于当前执行器，请重新预检。" };
     }
+    if (options?.storageGeneration && entry.storageGeneration && options.storageGeneration !== entry.storageGeneration) {
+      return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；请重新预检确认。" };
+    }
+    const storageGeneration = options?.storageGeneration ?? entry.storageGeneration;
     if (entry.inFlight) return entry.inFlight;
     const run = exclusive(entry.operationId, async (): Promise<HandoffActionResult> => {
       try {
@@ -2039,7 +2070,7 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       const existing = await existingForPlan(entry.operationId, (record) => matchesPrepared(entry, record));
       if (existing) return existing;
       if (entry.result) return entry.result;
-      return confirmNew(entry, options?.signal, options?.expectedSite);
+      return confirmNew(entry, options?.signal, options?.expectedSite, storageGeneration);
     });
     entry.inFlight = run;
     try {
@@ -2261,14 +2292,18 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
   const loadFilesForRetry = async (
     record: HandoffJournalRecord,
     signal?: AbortSignal,
-  ): Promise<{ ok: true; files: Uint8Array[] } | { ok: false; code: "snapshot_drifted"; message: string }> => {
-    const cached = cacheGet(record.operationId);
-    if (cached && validateCachedBytes(record, cached)) return { ok: true, files: cached };
+    storageGeneration?: string,
+  ): Promise<
+    | { ok: true; files: Uint8Array[] }
+    | { ok: false; code: "snapshot_drifted" | "storage_changed"; message: string }
+  > => {
+    // 即使内存中存在冻结字节，也必须经当前本机读取权限重建并核对原出处与持久化清单摘要。
     let reconstructed: SnapshotReconstructionResult;
     try {
       reconstructed = await deps.reconstructSnapshot({
         source: record.source,
         selections: record.selections,
+        ...(storageGeneration === undefined ? {} : { storageGeneration }),
         signal,
       });
     } catch {
@@ -2277,7 +2312,7 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
     if (!reconstructed.ok) {
       return {
         ok: false,
-        code: "snapshot_drifted",
+        code: reconstructed.code === "storage_changed" ? "storage_changed" : "snapshot_drifted",
         message: reconstructed.message || "重建交接快照失败，已拒绝补传。",
       };
     }
@@ -2294,7 +2329,6 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
       copy.set(file.bytes);
       bytes.push(copy);
     }
-    cachePut(record.operationId, bytes);
     return { ok: true, files: bytes };
   };
 
@@ -2345,6 +2379,14 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
           handoff: buildReceipt(record, nowMs()),
         };
       }
+      if (!storageStillCurrent(options?.storageGeneration)) {
+        return {
+          ok: false,
+          code: "storage_changed",
+          message: "本机画布存储已切换或已停用；未补传任何附件。",
+          handoff: buildReceipt(record, nowMs()),
+        };
+      }
       const auth = await resolveVerifiedAuth(options?.signal, record.pinned);
       if (!auth.ok) {
         return {
@@ -2372,6 +2414,33 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
           ok: false,
           code: "forbidden",
           message: "当前 Folio 令牌缺少 tasks:write 权限，无法补传附件。",
+          handoff: buildReceipt(record, nowMs()),
+        };
+      }
+      let sourceResult: ValidateSourceResult;
+      try {
+        sourceResult = await deps.validateSource(record.source);
+      } catch {
+        sourceResult = { ok: false, message: "来源核验失败。" };
+      }
+      if (
+        !sourceResult.ok ||
+        sourceResult.source.hostId !== record.source.hostId ||
+        sourceResult.source.workspaceId !== record.source.workspaceId ||
+        sourceResult.source.agentId !== record.source.agentId
+      ) {
+        return {
+          ok: false,
+          code: "invalid_state",
+          message: sourceResult.ok ? "原画布出处与交接记录不一致，已拒绝补传。" : sourceResult.message || "无法核实原画布出处，已拒绝补传。",
+          handoff: buildReceipt(record, nowMs()),
+        };
+      }
+      if (!storageStillCurrent(options?.storageGeneration)) {
+        return {
+          ok: false,
+          code: "storage_changed",
+          message: "本机画布存储已切换或已停用；未补传任何附件。",
           handoff: buildReceipt(record, nowMs()),
         };
       }
@@ -2448,11 +2517,11 @@ export function createHandoffExecutor(deps: HandoffExecutorDeps): HandoffExecuto
         };
       }
       record = baseline.record;
-      const rebuilt = await loadFilesForRetry(record, options?.signal);
+      const rebuilt = await loadFilesForRetry(record, options?.signal, options?.storageGeneration);
       if (!rebuilt.ok) {
         return { ok: false, code: rebuilt.code, message: rebuilt.message, handoff: buildReceipt(record, nowMs()) };
       }
-      const uploaded = await executeUploads(record, rebuilt.files, auth.ctx, options?.signal);
+      const uploaded = await executeUploads(record, rebuilt.files, auth.ctx, options?.signal, options?.storageGeneration);
       record = uploaded.record;
       if (!uploaded.ok) {
         return {

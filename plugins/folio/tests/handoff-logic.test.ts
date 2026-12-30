@@ -147,15 +147,15 @@ describe("handoff launch store", () => {
       now: () => now,
       nextDraftId: () => `d${++counter}`,
     });
-    const first = store.save({ source: { ...source, hostLabel: "  " }, card: { cardId: "crd_1", title: " 首页 ", version: 2 } });
+    const first = store.save({ storageGeneration: "gen_A", source: { ...source, hostLabel: "  " }, card: { cardId: "crd_1", title: " 首页 ", version: 2 } });
     expect(first.draftId).toBe("d1");
     expect(first.source.hostLabel).toBeUndefined();
     expect(first.card).toEqual({ cardId: "crd_1", title: "首页", version: 2 });
     expect(store.size()).toBe(1);
 
-    const second = store.save({ source, card: { cardId: "crd_2", title: "详情", version: 1 } });
+    const second = store.save({ storageGeneration: "gen_A", source, card: { cardId: "crd_2", title: "详情", version: 1 } });
     now += 10;
-    const third = store.save({ source, card: { cardId: "crd_3", title: "列表", version: 3 } });
+    const third = store.save({ storageGeneration: "gen_A", source, card: { cardId: "crd_3", title: "列表", version: 3 } });
     expect(store.size()).toBe(2);
     expect(store.get(first.draftId)).toBeNull();
     expect(store.get(second.draftId)?.card.cardId).toBe("crd_2");
@@ -171,13 +171,14 @@ describe("handoff launch store", () => {
     expect(store.get(second.draftId)).toBeNull();
 
     expect(() =>
-      store.save({ source, card: { cardId: "crd_4", title: "x", version: 0 } }),
+      store.save({ storageGeneration: "gen_A", source, card: { cardId: "crd_4", title: "x", version: 0 } }),
     ).toThrow();
   });
 
   it("turns a launch draft into an explicit-version selection with notes off and no originals", () => {
     const draft = {
       draftId: "d1",
+      storageGeneration: "gen_A",
       source,
       card: { cardId: "crd_1", title: "首页", version: 2 },
       createdAt: 1,
@@ -337,6 +338,8 @@ describe("preflight card blocking and submit gating", () => {
       preflight,
       preflightProblem: "",
       expectedPreflightGeneration: 1,
+      expectedStorageGeneration: "gen_1",
+      preflightStorageGeneration: "gen_1",
       title: "岛屿行记",
       attachEnabled: false,
       pendingLaunch: false,
@@ -345,20 +348,36 @@ describe("preflight card blocking and submit gating", () => {
     });
     expect(ok.ok).toBe(true);
 
+    const baseSubmit = {
+      source,
+      selections: [selection()],
+      preflight,
+      preflightProblem: "",
+      expectedPreflightGeneration: 1,
+      expectedStorageGeneration: "gen_1",
+      preflightStorageGeneration: "gen_1",
+      title: "t",
+      attachEnabled: false,
+      pendingLaunch: false,
+      busy: false,
+    };
     const cases: Array<[string, Parameters<typeof resolveHandoffSubmitState>[0]]> = [
-      ["no source", { source: null, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false }],
-      ["no selections", { source, selections: [], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false }],
-      ["attach", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: true, pendingLaunch: false, busy: false }],
-      ["pending launch", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: true, busy: false }],
-      ["empty title", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: " ", attachEnabled: false, pendingLaunch: false, busy: false }],
-      ["busy", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: true }],
-      ["stale", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false, staleMessage: "已变更" }],
-      ["old generation", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 2, title: "t", attachEnabled: false, pendingLaunch: false, busy: false }],
-      ["other source", { source: { ...source, agentId: "agt-b" }, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false }],
-      ["empty digest", { source, selections: [selection()], preflight: readyPreflight({ snapshotDigest: "" }), preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false }],
-      ["problem", { source, selections: [selection()], preflight, preflightProblem: "缺少令牌", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false }],
-      ["site missing", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false, siteUrl: "", apiUrl: "https://folio.example" }],
-      ["api missing", { source, selections: [selection()], preflight, preflightProblem: "", expectedPreflightGeneration: 1, title: "t", attachEnabled: false, pendingLaunch: false, busy: false, siteUrl: "https://folio.example", apiUrl: "" }],
+      ["no source", { ...baseSubmit, source: null }],
+      ["no selections", { ...baseSubmit, selections: [] }],
+      ["attach", { ...baseSubmit, attachEnabled: true }],
+      ["pending launch", { ...baseSubmit, pendingLaunch: true }],
+      ["empty title", { ...baseSubmit, title: " " }],
+      ["busy", { ...baseSubmit, busy: true }],
+      ["stale", { ...baseSubmit, staleMessage: "已变更" }],
+      ["old generation", { ...baseSubmit, expectedPreflightGeneration: 2 }],
+      ["other source", { ...baseSubmit, source: { ...source, agentId: "agt-b" } }],
+      ["empty digest", { ...baseSubmit, preflight: readyPreflight({ snapshotDigest: "" }) }],
+      ["problem", { ...baseSubmit, preflightProblem: "缺少令牌" }],
+      ["site missing", { ...baseSubmit, siteUrl: "", apiUrl: "https://folio.example" }],
+      ["api missing", { ...baseSubmit, siteUrl: "https://folio.example", apiUrl: "" }],
+      ["missing current storage", { ...baseSubmit, expectedStorageGeneration: "" }],
+      ["missing preflight storage", { ...baseSubmit, preflightStorageGeneration: "" }],
+      ["storage changed", { ...baseSubmit, preflightStorageGeneration: "gen_0" }],
     ];
     for (const [name, input] of cases) {
       expect(resolveHandoffSubmitState(input).ok, name).toBe(false);
@@ -623,7 +642,7 @@ describe("panel persistence, footer intent, and scoped keys", () => {
   });
 
   it("scopes query keys by host, source host, workspace, agent, generation, signature and scope", () => {
-    const base = { hostId: "host-1", sourceHostId: "host-1", workspaceId: "wks-1", agentId: "agt-a" };
+    const base = { hostId: "host-1", sourceHostId: "host-1", workspaceId: "wks-1", agentId: "agt-a", storageGeneration: "gen_1" };
     const key = handoffPreflightQueryKey({
       ...base,
       generation: 1,
@@ -651,6 +670,8 @@ describe("panel persistence, footer intent, and scoped keys", () => {
         apiUrl: "https://folio.other.example",
       }),
     ).not.toEqual(key);
+    expect(handoffPreflightQueryKey({ ...base, generation: 1, signature: "[]", scope: "panel", storageGeneration: "gen_2" })).not.toEqual(key);
+    expect(handoffCandidatesQueryKey({ ...base, storageGeneration: "gen_2" })).not.toEqual(handoffCandidatesQueryKey(base));
     expect(handoffCandidatesQueryKey(base)).not.toEqual(handoffCandidateKeyForOtherHost(base));
   });
 
@@ -681,15 +702,30 @@ describe("panel persistence, footer intent, and scoped keys", () => {
         expectedSiteUrl: "https://folio.example",
         expectedApiUrl: "https://folio.example",
         confirmationId: "a5522ebd-b576-4d2d-8f87-adfed029f1db",
+        storageGeneration: "gen_1",
         createInput: { title: "t" },
         selections: [selection()],
         expectedSnapshotDigest: "dig_1",
       }).success,
     ).toBe(true);
-    expect(canvasHandoffPreflightInputSchema.safeParse({ workspaceId: "wks-1", agentId: "agt-a", preflightGeneration: 0, selections: [] }).success).toBe(false);
+    expect(
+      canvasHandoffSubmitInputSchema.safeParse({
+        clientSubmissionId: "sub_1",
+        source: { workspaceId: "wks-1", agentId: "agt-a" },
+        preflightGeneration: 1,
+        expectedSiteUrl: "https://folio.example",
+        expectedApiUrl: "https://folio.example",
+        confirmationId: "a5522ebd-b576-4d2d-8f87-adfed029f1db",
+        createInput: { title: "t" },
+        selections: [selection()],
+        expectedSnapshotDigest: "dig_1",
+      }).success,
+    ).toBe(false);
+    expect(canvasHandoffPreflightInputSchema.safeParse({ workspaceId: "wks-1", agentId: "agt-a", preflightGeneration: 0, selections: [], storageGeneration: "gen_1" }).success).toBe(false);
+    expect(canvasHandoffPreflightInputSchema.safeParse({ workspaceId: "wks-1", agentId: "agt-a", preflightGeneration: 0, selections: [selection()] }).success).toBe(false);
   });
 });
 
-function handoffCandidateKeyForOtherHost(base: { hostId: string; sourceHostId: string; workspaceId: string; agentId: string }) {
+function handoffCandidateKeyForOtherHost(base: { hostId: string; sourceHostId: string; workspaceId: string; agentId: string; storageGeneration: string }) {
   return handoffCandidatesQueryKey({ ...base, hostId: "host-other" });
 }

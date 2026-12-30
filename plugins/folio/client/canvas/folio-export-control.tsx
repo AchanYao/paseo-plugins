@@ -10,7 +10,7 @@ import {
   type CanvasCardAsset,
 } from "../../shared/canvas/contract.js";
 import { formatByteSize } from "./tool-call-transform.js";
-import { useCanvasStorageGeneration } from "./storage-generation.js";
+import { useCanvasReady, useCanvasStorageGeneration } from "./storage-generation.js";
 import { stageReceiptStore } from "./stage-receipts.js";
 
 function shortMimeLabel(mimeType: CanvasAssetMimeType): string {
@@ -69,13 +69,19 @@ export function useFolioExport(input: {
 }): FolioExportController {
   const send = useRpc(canvasExportFolioAttachmentRpc);
   const loadBinding = useRpc(canvasStageBindingRpc);
-  const enabled = Boolean(input.folioTaskId && input.cardId && input.agentId);
-  const assets = input.assets ?? [];
   const storage = useCanvasStorageGeneration();
+  const canvasReady = useCanvasReady();
+  const enabled = Boolean(input.folioTaskId && input.cardId && input.agentId) && canvasReady;
+  const assets = input.assets ?? [];
   const key = JSON.stringify([input.hostId, input.workspaceId, input.agentId, input.cardId, input.folioTaskId, storage]);
   const binding = useQuery({
     queryKey: ["canvas", "stage-binding", key], enabled, retry: false,
-    queryFn: () => loadBinding({ workspaceId: input.workspaceId, agentId: input.agentId, cardId: input.cardId! }),
+    queryFn: () => loadBinding({
+      workspaceId: input.workspaceId,
+      agentId: input.agentId,
+      cardId: input.cardId!,
+      storageGeneration: storage,
+    }),
   });
   const [seen, setSeen] = useState<{ key: string; round: string } | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -98,7 +104,7 @@ export function useFolioExport(input: {
   }, [versionScope]);
 
   const upload = async (assetId?: string) => {
-    if (!enabled || !input.cardId || stageReceiptStore.pending(key)) return;
+    if (!enabled || !canvasReady || !input.cardId || stageReceiptStore.pending(key)) return;
     if (!current) {
       setLocalError("缺少已见轮次或有效绑定。未发送。");
       return;
@@ -113,7 +119,8 @@ export function useFolioExport(input: {
     setLocalError("");
     try {
       settle(await send({ workspaceId: input.workspaceId, cardId: input.cardId,
-        expectedRunId: current, version: input.activeVersion, ...(assetId ? { assetId } : {}) }));
+        expectedRunId: current, version: input.activeVersion, storageGeneration: storage,
+        ...(assetId ? { assetId } : {}) }));
     } catch {
       settle({ state: "transport_unknown", message: "连接回执待核对。请打开原任务附件；不要重发。", taskUrl: binding.data?.taskUrl });
     }

@@ -36,6 +36,9 @@ export function validateStorageDir(
   if (UNC_PATH_RE.test(trimmed)) {
     return { ok: false, message: "不支持 UNC 网络路径作为画布存储目录，请填写本机专用目录。" };
   }
+  if (platform === "posix" && trimmed.includes("\\")) {
+    return { ok: false, message: "POSIX 存储目录不能包含反斜杠。" };
+  }
   if (TRAVERSAL_SEGMENT_RE.test(trimmed)) {
     return { ok: false, message: "存储目录不能包含 `..` 路径穿越段，请填写规范化的绝对路径。" };
   }
@@ -67,6 +70,10 @@ export function validateStorageDir(
       ok: false,
       message: "不能将系统根目录（`/` 或盘符根目录如 `C:\\`）设为画布存储目录，请指定专用子目录。",
     };
+  }
+  if (isWinAbs && trimmed.slice(2).split(/[\\/]+/).some((segment) => segment &&
+      (/[<>:"|?*]|[. ]$/.test(segment) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment)))) {
+    return { ok: false, message: "Windows 存储目录不能包含设备名、备用数据流或路径别名。" };
   }
 
   const normalized = trimmed.replace(/[\\/]+$/, "");

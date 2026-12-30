@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { createHash } from "node:crypto";
-import { createCanvasTakeoverController, registerCanvasTakeover } from "./canvas-takeover.js";
 import { registerCanvas } from "./canvas/contribute.js";
+import { CanvasSettingsController, registerCanvasSettings } from "./canvas/settings.js";
+import { registerFolioSettings } from "./settings.js";
 import { registerCanvasHandoff } from "./handoff-rpc.js";
 import { invalidSettingsStatus, probeFolioStatus } from "./probe.js";
 import { buildFolioTools, sessionInjectionForOpen, type FolioToolDeps } from "./agent-tools.js";
@@ -49,7 +49,6 @@ import {
   folioBoardStateSub,
   folioCreateMetaRpc,
   folioCreateTaskRpc,
-  folioSettings,
   folioStatusRpc,
   folioTaskCloseRpc,
   folioTaskCommentRpc,
@@ -77,17 +76,10 @@ import { pickAttachFields, taskCardData } from "../shared/create.js";
 import { folioWorkspaceStatesSub } from "../shared/workspace-states.js";
 
 export default function contribute(server: PluginServerContext) {
-  const settings = server.registerSettings(folioSettings);
-  let canvasSettingsSig: string | null = null;
-  const takeover = createCanvasTakeoverController({ readSettings: async () => {
-    const read = await settings.read();
-    if (canvasSettingsSig === null) canvasSettingsSig = read.status === "ready" ? JSON.stringify(read.values.canvas ?? null) : "invalid";
-    return read.status === "ready"
-      ? { status: "ready", revision: createHash("sha256").update(JSON.stringify(read.values.canvas ?? null)).digest("hex"), canvas: read.values.canvas }
-      : { status: "unavailable", error: read.error };
-  } });
-  const offCanvasRuntime = registerCanvasTakeover(server, takeover);
-  const canvas = registerCanvas(server, takeover);
+  const settings = registerFolioSettings(server);
+  const canvasSettings = new CanvasSettingsController(() => settings.read());
+  registerCanvasSettings(server, canvasSettings);
+  const canvas = registerCanvas(server, canvasSettings);
   const readSyncSettings = async () => {
     const read = await settings.read();
     if (read.status !== "ready") return { status: "invalid" as const, error: read.error };
@@ -121,12 +113,7 @@ export default function contribute(server: PluginServerContext) {
       syncHub.onSettingsChanged();
     }
     observedAuthGeneration = nextGeneration;
-    const nextCanvas = state.status === "ready" ? JSON.stringify(state.values.canvas ?? null) : "invalid";
-    if (canvasSettingsSig !== nextCanvas) {
-      canvasSettingsSig = nextCanvas;
-      canvas.invalidate();
-      return takeover.onSettingsChanged();
-    }
+    void canvasSettings.apply(state);
   });
   const workspaceStatesHub = createWorkspaceStatesHub({
     readSettings: readSyncSettings,
@@ -743,8 +730,8 @@ export default function contribute(server: PluginServerContext) {
     }
   });
   return async () => {
+    const drainingCanvas = canvasSettings.stop();
     offHandoff();
-    offCanvasRuntime();
     canvas.dispose();
     offSettingsSync();
     offOpen();
@@ -758,6 +745,6 @@ export default function contribute(server: PluginServerContext) {
     workspaceStatesHub.stop();
     wakeService.stop();
     syncHub.stop();
-    await takeover.stop();
+    await drainingCanvas;
   };
 }

@@ -3,7 +3,10 @@ import type { PluginHandlerContext, PluginServerContext, PluginSessionOpenReques
 import { expect, it, vi } from "vitest";
 import { StageCanvasExports } from "../server/canvas/stage-export.js";
 import { registerCanvas } from "../server/canvas/contribute.js";
-import type { CanvasStorageResolution, CanvasTakeoverController } from "../server/canvas-takeover.js";
+import { CanvasSettingsController, type CanvasSettingsRead } from "../server/canvas/settings.js";
+import { DEFAULT_FOLIO_CANVAS_SETTINGS } from "../shared/canvas-settings.js";
+import { realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
 
 const base = "https://folio.test";
 const taskId = "tsk_original";
@@ -14,6 +17,7 @@ const stage = "tstg_physical";
 const workspaceId = "wks_original";
 const hostId = "srv_local";
 const storageGeneration = "unchanged";
+const storageRoot = "/test/canvas";
 const filename = "crd_selected-v2.html";
 const bytes = Buffer.from("<p>Second version</p>");
 const payload = { filename, mimeType: "text/html", bytes };
@@ -71,7 +75,7 @@ function site(options: {
       mimeType: "text/html", sizeBytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } }, { status: 201 });
   });
   const service = new StageCanvasExports(fetch);
-  service.record(session(), hostId, storageGeneration, true);
+  service.record(session(), hostId, storageGeneration, storageRoot, true);
   return { service, sends };
 }
 
@@ -106,8 +110,8 @@ it("does not POST after local cancellation and never retries an unknown receipt 
   const lost = site({ loseReceipt: true });
   expect(await lost.service.submit(intent())).toMatchObject({ state: "unknown", taskId });
   lost.service.close(agentId);
-  lost.service.record(session(), hostId, storageGeneration, true);
-  expect(await lost.service.submit(intent({ bindingRevision: lost.service.revision }))).toMatchObject({ state: "unknown", taskId });
+  lost.service.record(session(), hostId, "new-generation", storageRoot, true);
+  expect(await lost.service.submit(intent({ storageGeneration: "new-generation", bindingRevision: lost.service.revision }))).toMatchObject({ state: "unknown", taskId });
   expect(lost.sends).toEqual([old, "context", "attachments"]);
 });
 
@@ -135,7 +139,7 @@ it("refuses only documented upload-route rejections and keeps gateway 4xx receip
 it("has no network fallback for missing stage pair or forged card task", async () => {
   const { service, sends } = site();
   expect(await service.submit({ ...intent(), taskId: "tsk_forged" })).toMatchObject({ state: "rejected" });
-  service.record(session({ env: {} }), hostId, storageGeneration, true);
+  service.record(session({ env: {} }), hostId, storageGeneration, storageRoot, true);
   expect(await service.submit(intent())).toMatchObject({ state: "rejected" });
   expect(sends).toEqual([]);
 });
@@ -153,21 +157,22 @@ it("does not reuse an unrelated old-root receipt after switching storage", async
   const { service, sends } = site();
   expect(await service.submit(intent())).toMatchObject({ state: "uploaded" });
   service.clear();
-  service.record(session(), hostId, "other-root", true);
+  service.record(session(), hostId, "other-root", "/test/other-canvas", true);
   expect(await service.submit(intent({ storageGeneration: "other-root", bindingRevision: service.revision }))).toMatchObject({ state: "uploaded" });
   expect(sends).toEqual([old, "context", "attachments", old, "context", "attachments"]);
 });
 
 it("does not attach tools from an open that completes after the same session closed", async () => {
-  const storage = Promise.withResolvers<CanvasStorageResolution>();
-  const takeover = { resolveStorage: () => storage.promise, subscribeRuntime: () => () => {} } as unknown as CanvasTakeoverController;
+  const storage = Promise.withResolvers<CanvasSettingsRead>();
+  const settings = new CanvasSettingsController(() => storage.promise, { PASEO_HOME: await realpath(tmpdir()) });
   const handlers = { handle() {} } as unknown as PluginServerContext;
   const paseo = { hosts: { list: async () => ({ self: { serverId: hostId } }) } } as unknown as PluginHandlerContext["paseo"];
-  const canvas = registerCanvas(handlers, takeover);
+  const canvas = registerCanvas(handlers, settings);
   const waiting = canvas.attach(session(), paseo);
   canvas.close(agentId);
-  storage.resolve({ ok: true, rootGeneration: storageGeneration,
-    effectiveSettings: { enableAgentTools: true, allowFolioStageAgents: true } } as CanvasStorageResolution);
-  expect(await waiting).toBeNull();
-  expect((await canvas.attach(session(), paseo))?.tools.map((tool) => tool.name)).toContain("canvas_export_folio_attachment");
+  storage.resolve({ status: "ready", values: { canvas: { ...DEFAULT_FOLIO_CANVAS_SETTINGS } } });
+  try {
+    expect(await waiting).toBeNull();
+    expect((await canvas.attach(session(), paseo))?.tools.map((tool) => tool.name)).toContain("canvas_export_folio_attachment");
+  } finally { canvas.dispose(); await settings.stop(); }
 });

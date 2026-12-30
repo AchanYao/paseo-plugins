@@ -4,11 +4,13 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { CanvasCardDetail } from "../../shared/canvas/contract.js";
 import { handoffLaunchStore } from "../handoff-draft.js";
+import { getCanvasStorageGate } from "./storage-generation.js";
 
-export function CanvasHandoffButton({ card, agentId, hostId, theme, compact }: {
+export function CanvasHandoffButton({ card, agentId, hostId, storageGeneration, theme, compact }: {
   card: CanvasCardDetail | null;
   agentId: string;
   hostId: string;
+  storageGeneration: string;
   theme: PluginTheme;
   compact: boolean;
 }) {
@@ -23,7 +25,10 @@ export function CanvasHandoffButton({ card, agentId, hostId, theme, compact }: {
   return (
     <View>
       <Pressable accessibilityRole="button" onPress={() => {
+        const gate = getCanvasStorageGate();
+        if (!gate.ready || gate.storageGeneration !== storageGeneration) return;
         const draft = handoffLaunchStore.save({
+          storageGeneration,
           source: { hostId, workspaceId, workspaceName: workspace.name, agentId: owner.id, agentTitle: owner.title ?? undefined },
           card: { cardId: card.cardId, title: card.title, version: card.activeVersion },
         });

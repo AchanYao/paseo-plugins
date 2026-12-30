@@ -11,6 +11,7 @@ import {
   type SlashCommandContribution,
 } from "../client/template-shortcuts-logic.js";
 import { folioCreatePanelParamsSchema, folioCreateTaskRpc, folioSettings } from "../shared/contract.js";
+import { DEFAULT_FOLIO_CANVAS_SETTINGS } from "../shared/canvas-settings.js";
 import {
   buildShortcutsSystemPrompt,
   buildSlashCommandSnapshots,
@@ -42,11 +43,12 @@ function shortcut(overrides: Partial<FolioTemplateShortcut> = {}): FolioTemplate
 }
 
 describe("template shortcut schema and backward compatibility", () => {
-  it("loads version 1 saved settings without templateShortcuts", () => {
+  it("loads migrated version 1 settings without templateShortcuts", () => {
     const parsed = folioSettings.schema.parse({
       url: "https://folio.example",
       healthUrl: "",
       token: "saved",
+      canvas: DEFAULT_FOLIO_CANVAS_SETTINGS,
     });
     expect(parsed.enableAgentTools).toBe(true);
     expect(parsed.templateShortcuts).toEqual([]);

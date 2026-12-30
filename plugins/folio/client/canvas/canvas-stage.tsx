@@ -118,7 +118,13 @@ function CanvasAssetBridge({
   const queries = useQueries({
     queries: assets.map((asset) => ({
       queryKey: ["canvas", "asset", workspaceId, cardId, asset.assetId, storage] as const,
-      queryFn: () => getAsset({ workspaceId, cardId, assetId: asset.assetId }),
+      queryFn: () =>
+        getAsset({
+          workspaceId,
+          cardId,
+          assetId: asset.assetId,
+          storageGeneration: storage,
+        }),
       staleTime: Infinity,
       gcTime: 10 * 60 * 1000,
     })),

@@ -1,7 +1,7 @@
 {
   "id": "canvas",
   "name": "Canvas",
-  "description": "Upgrade transition package: exports legacy Canvas settings into a root-private handoff snapshot with zero canvas writer, tools, hooks, commands, or panels.",
+  "description": "Retired same-slot placeholder for old Canvas installations: contributes no settings, writer, tools, hooks, commands, RPCs, or UI.",
   "requirements": {
     "paseo": ">=0.21.3"
   }

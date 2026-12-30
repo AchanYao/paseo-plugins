@@ -55,7 +55,7 @@ it("only applies messages from the committed, ready card version, even across a 
     const old = current;
     const oldId = frameId();
     await act(async () => old.onMessage({ type: "canvas:ready", frameId: oldId }));
-    const seek = { cardId: "crd_versioned", version: 1, html: "<p>v1</p>", storage: "not-loaded", annotationId: "ann_version_1", timecodeSec: 6 };
+    const seek = { cardId: "crd_versioned", version: 1, html: "<p>v1</p>", storage: "unavailable", annotationId: "ann_version_1", timecodeSec: 6 };
     await render(1, seek);
     await render(1);
     const freshSeek = { ...seek, timecodeSec: 7 };

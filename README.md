@@ -6,13 +6,13 @@ Trusted extensions for Paseo, maintained outside the products they connect to. E
 
 Follow a plugin name for its entry points, setup, data access, and limits. The install column supplies the Git source for the steps below. Minimums are the manifest declarations, not a record of the oldest version tested; no row asserts production readiness or Mac/Windows parity. For plugins with a client entry, both the daemon and app must meet the listed requirement; `dsh` has only a server entry.
 
-Canvas is built into the merged [Folio](plugins/folio/OVERVIEW.md) plugin as a local capability. The separate [canvas](plugins/canvas/OVERVIEW.md) package is not a normal installation target: it is a zero-writer, same-slot upgrade transition and rollback slot for an existing Canvas installation. Do not remove the `canvas` plugin to switch to Folio; removal deletes its saved settings. A new setup installs only Folio. An existing Canvas installation updates its `canvas` slot in place to this transition source, enables Folio, and completes the takeover described in [Canvas storage, takeover, and rollback](docs/operations.md#canvas-storage-takeover-and-rollback).
+Canvas is built into the merged [Folio](plugins/folio/OVERVIEW.md) plugin as a local capability. The separate [canvas](plugins/canvas/OVERVIEW.md) package is not a normal installation target: it is a retired, zero-contribution same-slot placeholder for an existing Canvas installation. Do not remove the `canvas` plugin to switch to Folio; removal deletes its saved settings. A new setup installs only Folio. An existing Canvas installation keeps its `canvas` slot and settings in place and uses the deployment agent's explicit local settings migration before upgrading Folio; there is no takeover page or confirmation flow. See [Canvas storage, migration, and rollback](docs/operations.md#canvas-storage-migration-and-rollback).
 
 ### Draft, review, and share
 
 | Plugin overview | Choose it when you want to… | Min Paseo | Git source |
 | --- | --- | --- | --- |
-| [canvas](plugins/canvas/OVERVIEW.md) | Upgrade transition and rollback slot for an existing Canvas installation (no writer or UI) | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/canvas` |
+| [canvas](plugins/canvas/OVERVIEW.md) | Retired same-slot placeholder for an existing Canvas installation (contributes nothing) | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/canvas` |
 | [folio](plugins/folio/OVERVIEW.md) | Track formal tasks and review briefs, and work with built-in local Canvas drafts, handoff, and safe previews | `>=0.22.1` | `git:AchanYao/paseo-plugins:plugins/folio` |
 | [visual-lens](plugins/visual-lens/OVERVIEW.md) | Inspect code diffs, diagrams, and tool calls from a coding session | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/visual-lens` |
 | [studio-review](plugins/studio-review/OVERVIEW.md) | Inspect local media bundles and attach material for review | `>=0.21.3` | `git:AchanYao/paseo-plugins:plugins/studio-review` |
@@ -52,7 +52,7 @@ Canvas is built into the merged [Folio](plugins/folio/OVERVIEW.md) plugin as a l
 
 4. Check that the selected host reports `running` with no error and the expected source and revision. Open the feature named in the overview—for Side Chat, open an agent's **副聊 Side Chat** panel. `running` confirms loading, not that optional integrations are configured.
 
-For an existing Canvas installation, use the prior slot instead of an extra install: update the `canvas` slot in place to the transition source, then install or update Folio and confirm the takeover in Folio's settings. Keep both settings stores and Canvas data in place. The [operations reference](docs/operations.md#canvas-storage-takeover-and-rollback) covers managed-source checks, disabled or missing-slot evidence, and rollback order.
+For an existing Canvas installation, keep the prior `canvas` slot and both settings stores in place; never remove the slot. The deployment agent records the old runtime/source/revision/state and rollback channel, stops old Canvas and old Folio and confirms exit and settled writes, runs Folio's local migration script, then installs or updates Folio explicitly. On a machine that previously had no Folio slot, migrate and verify the settings file before installing Folio. Do not use `update --all` as the upgrade entry. The [operations reference](docs/operations.md#canvas-storage-migration-and-rollback) covers the command, protected settings and path rules, required-state restoration, and both rollback branches.
 
 ## Upgrade a Git installation
 

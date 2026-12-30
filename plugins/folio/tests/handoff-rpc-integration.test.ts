@@ -10,6 +10,9 @@ import {
   canvasHandoffCandidatesRpc,
   canvasHandoffGetRpc,
   canvasHandoffPreflightRpc,
+  canvasHandoffReconcileRpc,
+  canvasHandoffRetryUploadsRpc,
+  canvasHandoffStartRpc,
   canvasHandoffSubmitRpc,
   type CanvasHandoffGet,
   type CanvasHandoffPreflight,
@@ -30,6 +33,7 @@ const AGENT_B_ID = "agt_other";
 const SITE_URL = "https://folio.example";
 const TOKEN = "desk_fixture_token_123";
 const ASSET_ID = "ast_0123456789ab";
+const STORAGE_GEN = "gen_fixture_1";
 const PNG_BYTES = Uint8Array.from([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
   0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
@@ -469,6 +473,8 @@ type Harness = HarnessDirs & {
   wakeCalls: Array<Parameters<WakeService["registerWatch"]>[0]>;
   getAccess(): HandoffAccessSettings;
   setAccess(next: HandoffAccessSettings): void;
+  getStorageGeneration(): string;
+  setStorageGeneration(next: string): void;
   call<Output>(contract: RpcContract<Output>, input: unknown): Promise<Output>;
 };
 
@@ -510,12 +516,16 @@ async function makeHarness(options: {
     token: options.token ?? TOKEN,
     authGeneration: 1,
   };
+  let storageGeneration = STORAGE_GEN;
   const canvas: CanvasService = {
-    withStore: async (_paseo, run) => run(store),
+    withStore: async (_paseo, generation, run) => {
+      if (generation !== storageGeneration) throw new Error("stale storage generation");
+      return run(store);
+    },
+    isCurrent: (generation) => generation === storageGeneration,
     attach: async () => null,
     close: () => undefined,
     closeWorkspace: () => undefined,
-    invalidate: () => undefined,
     dispose: () => undefined,
   };
   const wakeCalls: Array<Parameters<WakeService["registerWatch"]>[0]> = [];
@@ -540,6 +550,10 @@ async function makeHarness(options: {
     getAccess: () => access,
     setAccess: (next) => {
       access = next;
+    },
+    getStorageGeneration: () => storageGeneration,
+    setStorageGeneration: (next) => {
+      storageGeneration = next;
     },
     call: (contract, input) => callRpc(handlers, contract, input, paseo.api()),
   };
@@ -624,11 +638,13 @@ function preflightInput(input: {
   version: number;
   includeNotes?: boolean;
   preflightGeneration?: number;
+  storageGeneration?: string;
   source?: { workspaceId: string; agentId: string };
 }) {
   return {
     ...(input.source ?? { workspaceId: WORKSPACE_ID, agentId: AGENT_ID }),
     preflightGeneration: input.preflightGeneration ?? 1,
+    storageGeneration: input.storageGeneration ?? STORAGE_GEN,
     selections: [
       {
         cardId: input.cardId,
@@ -650,11 +666,13 @@ function submitInput(input: {
   createInput?: Record<string, unknown>;
   expectedApiUrl?: string;
   expectedSiteUrl?: string;
+  storageGeneration?: string;
   source?: { workspaceId: string; agentId: string };
 }) {
   return {
     clientSubmissionId: input.id,
     source: input.source ?? { workspaceId: WORKSPACE_ID, agentId: AGENT_ID },
+    storageGeneration: input.storageGeneration ?? STORAGE_GEN,
     preflightGeneration: input.preflightGeneration ?? 1,
     confirmationId: input.preflight.confirmationId!,
     expectedSiteUrl: input.expectedSiteUrl ?? SITE_URL,
@@ -922,6 +940,7 @@ describe("canvas handoff RPC integration", () => {
     const candidates = await h.call(canvasHandoffCandidatesRpc, {
       workspaceId: WORKSPACE_ID,
       agentId: AGENT_ID,
+      storageGeneration: STORAGE_GEN,
     });
     expect(candidates.state).toBe("ready");
     if (candidates.state !== "ready") return;
@@ -1218,5 +1237,81 @@ describe("canvas handoff RPC integration", () => {
     expect(restarted.site.requests).toEqual([]);
     expect(restarted.site.tasks.size).toBe(0);
     expect(h.site.requests).toHaveLength(requestsAfterFirst);
+  });
+
+  it("binds preflight confirmation to storageGeneration and cutover before first POST creates zero tasks", async () => {
+    const h = await makeHarness({ permissions: ["tasks:read", "tasks:write"] });
+    const cardId = await seedCard(h.store);
+    const preflightA = readyPreflight(
+      await h.call(canvasHandoffPreflightRpc, preflightInput({ cardId, version: 2, storageGeneration: STORAGE_GEN })),
+    );
+    const requestsBefore = h.site.requests.length;
+
+    // Root changed before submit: old generation is rejected with zero POST and zero journal.
+    h.setStorageGeneration("gen_fixture_2");
+    const staleSubmit = await h.call(
+      canvasHandoffSubmitRpc,
+      submitInput({ id: "sub_storage_stale", cardId, version: 2, preflight: preflightA, storageGeneration: STORAGE_GEN }),
+    );
+    expect(staleSubmit).toMatchObject({ state: "storage_changed" });
+    expect(h.site.posts).toEqual([]);
+    expect(h.site.tasks.size).toBe(0);
+    expect(h.site.requests).toHaveLength(requestsBefore);
+    expect(await journalRecordFiles(h.paseoHome)).not.toContain("sub_storage_stale.json");
+
+    // New generation preflight is ready, but the old confirmation is still bound to the old generation.
+    const preflightB = readyPreflight(
+      await h.call(canvasHandoffPreflightRpc, preflightInput({ cardId, version: 2, storageGeneration: "gen_fixture_2" })),
+    );
+    const mismatch = await h.call(
+      canvasHandoffSubmitRpc,
+      submitInput({
+        id: "sub_storage_mismatch",
+        cardId,
+        version: 2,
+        preflight: { ...preflightB, confirmationId: preflightA.confirmationId },
+        storageGeneration: "gen_fixture_2",
+      }),
+    );
+    expect(mismatch).toMatchObject({ state: "storage_changed" });
+    expect(h.site.posts).toEqual([]);
+    expect(h.site.tasks.size).toBe(0);
+
+    const candidates = await h.call(canvasHandoffCandidatesRpc, {
+      workspaceId: WORKSPACE_ID,
+      agentId: AGENT_ID,
+      storageGeneration: STORAGE_GEN,
+    });
+    expect(candidates).toMatchObject({ state: "storage_changed" });
+    expect(canvasHandoffRetryUploadsRpc.input.safeParse({ handoffId: "op_1" }).success).toBe(false);
+    expect(canvasHandoffRetryUploadsRpc.input.safeParse({ handoffId: "op_1", storageGeneration: "gen_fixture_2" }).success).toBe(true);
+  });
+
+  it("keeps get/reconcile/start/abandon independent of storageGeneration after cutover", async () => {
+    const h = await makeHarness({ permissions: ["tasks:read", "tasks:write"] });
+    const cardId = await seedCard(h.store);
+    const preflight = readyPreflight(await h.call(canvasHandoffPreflightRpc, preflightInput({ cardId, version: 2 })));
+    const submit = submitInput({
+      id: "sub_storage_recovery",
+      cardId,
+      version: 2,
+      preflight,
+      createInput: { title: "Recovery", projectId: "prj_1", autoStart: false, wakeOnComplete: false },
+    });
+    const first = readyOperation(await h.call(canvasHandoffSubmitRpc, submit));
+    expect(first.files.every((file) => file.status === "uploaded")).toBe(true);
+    const postsAfterSubmit = h.site.posts.length;
+
+    h.setStorageGeneration("gen_fixture_2");
+    expect(readyGetOperation(await h.call(canvasHandoffGetRpc, { handoffId: first.handoffId }))).toEqual(first);
+    const reconciled = await h.call(canvasHandoffReconcileRpc, { handoffId: first.handoffId });
+    expect(reconciled).toMatchObject({ state: "ready", operation: { taskId: first.taskId } });
+    const started = await h.call(canvasHandoffStartRpc, { handoffId: first.handoffId });
+    expect(started).toMatchObject({ state: "ready", operation: { taskId: first.taskId } });
+    const abandoned = await h.call(canvasHandoffAbandonRpc, { handoffId: first.handoffId });
+    expect(abandoned).toMatchObject({ state: "invalid_input" });
+    expect(abandoned).not.toMatchObject({ state: "storage_changed" });
+    expect(h.site.posts).toHaveLength(postsAfterSubmit);
+    expect(h.site.tasks.size).toBe(1);
   });
 });

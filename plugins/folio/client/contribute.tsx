@@ -44,21 +44,28 @@ import {
   folioToolCardDataSchema,
 } from "../shared/timeline-cards.js";
 import { folioWorkspaceStatesSub } from "../shared/workspace-states.js";
-import { folioCanvasRuntimeStateSub } from "../shared/canvas-takeover.js";
+import { folioCanvasStateSub, type CanvasState } from "../shared/canvas-settings.js";
 import mountCanvas from "./canvas/contribute.js";
-import { setCanvasStorageGeneration } from "./canvas/storage-generation.js";
+import { isCanvasStateReady, setCanvasState } from "./canvas/storage-generation.js";
 
 export default function contribute(client: PluginClientContext) {
   let stopCanvas: (() => void) | undefined;
-  const stopCanvasState = client.subscribe(folioCanvasRuntimeStateSub, {}, (state) => {
-    setCanvasStorageGeneration(state);
-    if (state.state === "active") stopCanvas ??= mountCanvas(client);
-    else if (stopCanvas) {
+  const syncCanvasState = (state: CanvasState | null) => {
+    setCanvasState(state);
+    if (isCanvasStateReady(state)) {
+      stopCanvas ??= mountCanvas(client);
+    } else if (stopCanvas) {
       stopCanvas();
       stopCanvas = undefined;
     }
-  });
-  void stopCanvasState.ready?.catch(() => undefined);
+  };
+  const stopCanvasState = client.subscribe(
+    folioCanvasStateSub,
+    {},
+    (state) => syncCanvasState(state),
+    { onClosed: () => syncCanvasState(null) },
+  );
+  void stopCanvasState.ready?.catch(() => syncCanvasState(null));
   // Lightweight cold-start handshake so the plugin subprocess captures PaseoApi on client connect.
   if (typeof client.rpc === "function") {
     void client.rpc(folioWakeAttachRpc, {}).catch(() => {});
@@ -290,7 +297,7 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     stopCanvasState();
-    setCanvasStorageGeneration(null);
+    setCanvasState(null);
     stopCanvas?.();
     stopChatSelectionAction();
     selectionDraftStore.clear();

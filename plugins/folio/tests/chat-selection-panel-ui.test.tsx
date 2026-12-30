@@ -74,6 +74,7 @@ vi.mock("react", async () => {
       return [stateSlots[idx], stateSetters[idx]];
     },
     useMemo: (fn: () => unknown) => fn(),
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
     useEffect: (effect: () => void, deps?: readonly unknown[]) => {
       const idx = hookCursor++;
       const previous = effectDeps[idx];

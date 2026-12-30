@@ -27,7 +27,7 @@ import { CanvasStage, type CanvasScrollSignal, type CanvasSelectionMeta } from "
 import { FeedbackBar } from "./feedback-bar.js";
 import { FolioExportBanner, FolioExportButton, useFolioExport } from "./folio-export-control.js";
 import { CanvasHandoffButton } from "./handoff-button.js";
-import { useCanvasStorageGeneration } from "./storage-generation.js";
+import { useCanvasReady, useCanvasStorageGeneration } from "./storage-generation.js";
 import {
   countAnnotationsByStatus,
   hasHtmlMediaElements,
@@ -64,6 +64,9 @@ export function CanvasReviewPanel({
   host,
 }: PluginWorkspacePanelProps<CanvasReviewPanelParams>) {
   const storage = useCanvasStorageGeneration();
+  const canvasReady = useCanvasReady();
+  const storageRef = useRef(storage);
+  storageRef.current = storage;
   const queryClient = useQueryClient();
   const listCards = useRpc(canvasListCardsRpc);
   const getCard = useRpc(canvasGetCardRpc);
@@ -72,8 +75,28 @@ export function CanvasReviewPanel({
   const updateAnnotation = useRpc(canvasUpdateAnnotationRpc);
   const deleteAnnotation = useRpc(canvasDeleteAnnotationRpc);
 
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(params.cardId ?? null);
-  const [selectedVersion, setSelectedVersion] = useState<number | null>(params.version ?? null);
+  const [selectedCardState, setSelectedCardState] = useState<{
+    storage: string;
+    cardId: string | null;
+  }>(() => ({ storage, cardId: params.cardId ?? null }));
+  const [selectedVersionState, setSelectedVersionState] = useState<{
+    storage: string;
+    version: number | null;
+  }>(() => ({ storage, version: params.version ?? null }));
+  const selectedCardId =
+    selectedCardState.storage === storage ? selectedCardState.cardId : (params.cardId ?? null);
+  const selectedVersion =
+    selectedVersionState.storage === storage
+      ? selectedVersionState.version
+      : (params.version ?? null);
+  const selectCardId = useCallback(
+    (cardId: string | null) => setSelectedCardState({ storage, cardId }),
+    [storage],
+  );
+  const selectVersion = useCallback(
+    (version: number | null) => setSelectedVersionState({ storage, version }),
+    [storage],
+  );
   const [mode, setMode] = useState<CanvasMode>("annotate");
   const [viewportPreset, setViewportPreset] = useState<HtmlViewportPresetId>(DEFAULT_HTML_VIEWPORT_PRESET_ID);
   const [compactTab, setCompactTab] = useState<"preview" | "annotations">("preview");
@@ -87,36 +110,61 @@ export function CanvasReviewPanel({
   const [actionError, setActionError] = useState("");
 
   const focusedRevision = useRef(revision);
+  const previousStorageRef = useRef(storage);
+  useEffect(() => {
+    if (previousStorageRef.current === storage) return;
+    previousStorageRef.current = storage;
+    selectCardId(params.cardId ?? null);
+    selectVersion(params.version ?? null);
+    setPendingDraft(null);
+    setSelectedAnnotationId(null);
+    setScrollToSignal(null);
+    setClearDraftNonce((n) => n + 1);
+    setPinTimecodeNonce(0);
+    setAssetRetryNonce(0);
+    setFrameHasMedia(false);
+    setActionError("");
+    setCompactTab("preview");
+  }, [storage, params.cardId, params.version, selectCardId, selectVersion]);
 
   const listQuery = useQuery({
     queryKey: ["canvas", "list", workspaceId, host.id, storage, params.agentId ?? ""] as const,
-    queryFn: () => listCards({ workspaceId, agentId: params.agentId }),
+    enabled: canvasReady,
+    queryFn: () =>
+      listCards({ workspaceId, agentId: params.agentId, storageGeneration: storage }),
   });
 
   const storageInfoQuery = useQuery({
     queryKey: ["canvas", "storage-info", workspaceId, host.id, storage] as const,
-    queryFn: () => fetchStorageInfo({ workspaceId }),
+    enabled: canvasReady,
+    queryFn: () => fetchStorageInfo({ workspaceId, storageGeneration: storage }),
   });
 
   const activeCardId = selectedCardId ?? listQuery.data?.cards[0]?.cardId ?? null;
 
   const cardQuery = useQuery({
     queryKey: ["canvas", "card", workspaceId, activeCardId, selectedVersion ?? "latest", host.id, storage, params.agentId ?? ""] as const,
-    enabled: Boolean(activeCardId),
+    enabled: canvasReady && Boolean(activeCardId),
     queryFn: () =>
       getCard({
         workspaceId,
         cardId: activeCardId!,
+        storageGeneration: storage,
         ...(selectedVersion !== null ? { version: selectedVersion } : {}),
       }),
   });
 
-  const subState = useSubscription(canvasWatchCardSub, { workspaceId }, (event) => {
-    void queryClient.invalidateQueries({ queryKey: ["canvas", "list", workspaceId] });
-    if (activeCardId && event.cardId === activeCardId) {
-      void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, activeCardId] });
-    }
-  });
+  const subState = useSubscription(
+    canvasWatchCardSub,
+    { workspaceId, storageGeneration: storage },
+    (event) => {
+      if (event.storageGeneration !== storageRef.current) return;
+      void queryClient.invalidateQueries({ queryKey: ["canvas", "list", workspaceId] });
+      if (activeCardId && event.cardId === activeCardId) {
+        void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, activeCardId] });
+      }
+    },
+  );
 
   const prevSubStatusRef = useRef<string | null>(null);
   useEffect(() => {
@@ -148,7 +196,13 @@ export function CanvasReviewPanel({
   }, [card?.cardId, card?.title, card?.latestVersion, setTitle]);
 
   const addMutation = useMutation({
-    mutationFn: (submission: AnnotationDraftSubmission) => {
+    mutationFn: ({
+      submission,
+      storageGeneration,
+    }: {
+      submission: AnnotationDraftSubmission;
+      storageGeneration: string;
+    }) => {
       if (!pendingDraft || !card) throw new Error("未选择标注目标。");
       return addAnnotation({
         workspaceId,
@@ -156,13 +210,15 @@ export function CanvasReviewPanel({
         version: card.activeVersion,
         comment: submission.comment,
         target: pendingDraft.target,
+        storageGeneration,
         ...(submission.timecodeSec !== undefined ? { timecodeSec: submission.timecodeSec } : {}),
         ...(submission.timecodeLabel ? { timecodeLabel: submission.timecodeLabel } : {}),
         ...(submission.tag ? { tag: submission.tag } : {}),
         ...(submission.decisionChoice ? { decisionChoice: submission.decisionChoice } : {}),
       });
     },
-    onSuccess: (res) => {
+    onSuccess: (res, variables) => {
+      if (variables.storageGeneration !== storageRef.current) return;
       setPendingDraft(null);
       setClearDraftNonce((n) => n + 1);
       setSelectedAnnotationId(res.annotation.id);
@@ -170,37 +226,68 @@ export function CanvasReviewPanel({
       void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, res.card.cardId] });
       void queryClient.invalidateQueries({ queryKey: ["canvas", "list", workspaceId] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (variables.storageGeneration !== storageRef.current) return;
       setActionError(err instanceof Error ? err.message : "保存批注失败。");
     },
   });
 
   const updateMutation = useMutation({
-    mutationFn: ({ annotationId, comment }: { annotationId: string; comment: string }) => {
+    mutationFn: ({
+      annotationId,
+      comment,
+      storageGeneration,
+    }: {
+      annotationId: string;
+      comment: string;
+      storageGeneration: string;
+    }) => {
       if (!card) throw new Error("未加载画布。");
-      return updateAnnotation({ workspaceId, cardId: card.cardId, annotationId, comment });
+      return updateAnnotation({
+        workspaceId,
+        cardId: card.cardId,
+        annotationId,
+        comment,
+        storageGeneration,
+      });
     },
-    onSuccess: (res) => {
+    onSuccess: (res, variables) => {
+      if (variables.storageGeneration !== storageRef.current) return;
       setActionError("");
       void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, res.card.cardId] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (variables.storageGeneration !== storageRef.current) return;
       setActionError(err instanceof Error ? err.message : "更新批注失败。");
     },
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (annotationId: string) => {
+    mutationFn: ({
+      annotationId,
+      storageGeneration,
+    }: {
+      annotationId: string;
+      storageGeneration: string;
+    }) => {
       if (!card) throw new Error("未加载画布。");
-      return deleteAnnotation({ workspaceId, cardId: card.cardId, annotationId });
+      return deleteAnnotation({
+        workspaceId,
+        cardId: card.cardId,
+        annotationId,
+        storageGeneration,
+      });
     },
-    onSuccess: (res, annotationId) => {
+    onSuccess: (res, variables) => {
+      if (variables.storageGeneration !== storageRef.current) return;
+      const annotationId = variables.annotationId;
       if (selectedAnnotationId === annotationId) setSelectedAnnotationId(null);
       setActionError("");
       void queryClient.invalidateQueries({ queryKey: ["canvas", "card", workspaceId, res.card.cardId] });
       void queryClient.invalidateQueries({ queryKey: ["canvas", "list", workspaceId] });
     },
-    onError: (err) => {
+    onError: (err, variables) => {
+      if (variables.storageGeneration !== storageRef.current) return;
       setActionError(err instanceof Error ? err.message : "删除批注失败。");
     },
   });
@@ -265,19 +352,19 @@ export function CanvasReviewPanel({
     activeVersion: card?.activeVersion ?? 1,
     assets: referencedAssets,
     folioTaskId: card?.folioTaskId,
-    pinVersion: setSelectedVersion,
+    pinVersion: selectVersion,
   });
   useEffect(() => {
     if (focusedRevision.current === revision || folioExport.isPending) return;
     focusedRevision.current = revision;
-    setSelectedCardId(params.cardId ?? null);
-    setSelectedVersion(params.version ?? null);
+    selectCardId(params.cardId ?? null);
+    selectVersion(params.version ?? null);
     setSelectedAnnotationId(null);
     setPendingDraft(null);
     setScrollToSignal(null);
     setPinTimecodeNonce(0);
     setActionError("");
-  }, [params.cardId, params.version, revision, folioExport.isPending]);
+  }, [params.cardId, params.version, revision, folioExport.isPending, selectCardId, selectVersion]);
   const htmlFrameReady = isHtmlFrameSupported(HtmlFrame);
   const showPinTimecode = htmlFrameReady && Boolean(card) && (frameHasMedia || hasHtmlMediaElements(card!.html));
 
@@ -376,8 +463,8 @@ export function CanvasReviewPanel({
                     accessibilityRole="button"
                     disabled={folioExport.isPending}
                     onPress={() => {
-                      setSelectedCardId(summary.cardId);
-                      setSelectedVersion(null);
+                      selectCardId(summary.cardId);
+                      selectVersion(null);
                       setSelectedAnnotationId(null);
                       setPendingDraft(null);
                       setScrollToSignal(null);
@@ -430,7 +517,7 @@ export function CanvasReviewPanel({
               compact={layout.compact}
               onChange={(ver) => {
                 if (folioExport.isPending) return;
-                setSelectedVersion(ver);
+                selectVersion(ver);
                 setPendingDraft(null);
                 setScrollToSignal(null);
                 setPinTimecodeNonce(0);
@@ -483,7 +570,7 @@ export function CanvasReviewPanel({
                 </Pressable>
               ) : null}
               <FolioExportButton controller={folioExport} theme={theme} compact={false} />
-              <CanvasHandoffButton card={card} agentId={effectiveAgentId} hostId={host.id} theme={theme} compact={false} />
+              <CanvasHandoffButton card={card} agentId={effectiveAgentId} hostId={host.id} storageGeneration={storage} theme={theme} compact={false} />
             </>
           ) : (
             <View
@@ -592,7 +679,7 @@ export function CanvasReviewPanel({
               </View>
             )}
             <FolioExportButton controller={folioExport} theme={theme} compact={true} />
-            <CanvasHandoffButton card={card} agentId={effectiveAgentId} hostId={host.id} theme={theme} compact />
+            <CanvasHandoffButton card={card} agentId={effectiveAgentId} hostId={host.id} storageGeneration={storage} theme={theme} compact />
           </View>
         ) : null}
 
@@ -671,7 +758,7 @@ export function CanvasReviewPanel({
                   error={actionError}
                   onCancel={handleCancelDraft}
                   onSubmit={async (submission) => {
-                    await addMutation.mutateAsync(submission);
+                    await addMutation.mutateAsync({ submission, storageGeneration: storage });
                   }}
                 />
               ) : null}
@@ -689,14 +776,18 @@ export function CanvasReviewPanel({
                 busy={busy}
                 onSelect={handleSelectAnnotation}
                 onSaveEdit={async (annotationId, comment) => {
-                  await updateMutation.mutateAsync({ annotationId, comment });
+                  await updateMutation.mutateAsync({
+                    annotationId,
+                    comment,
+                    storageGeneration: storage,
+                  });
                 }}
                 onDelete={async (annotationId) => {
-                  await deleteMutation.mutateAsync(annotationId);
+                  await deleteMutation.mutateAsync({ annotationId, storageGeneration: storage });
                 }}
                 onCompareVersion={(ver) => {
                   if (folioExport.isPending) return;
-                  setSelectedVersion(ver);
+                  selectVersion(ver);
                   setCompactTab("preview");
                 }}
               />
@@ -805,7 +896,7 @@ export function CanvasReviewPanel({
                 error={actionError}
                 onCancel={handleCancelDraft}
                 onSubmit={async (submission) => {
-                  await addMutation.mutateAsync(submission);
+                  await addMutation.mutateAsync({ submission, storageGeneration: storage });
                 }}
               />
             ) : null}
@@ -839,12 +930,16 @@ export function CanvasReviewPanel({
                 busy={busy}
                 onSelect={handleSelectAnnotation}
                 onSaveEdit={async (annotationId, comment) => {
-                  await updateMutation.mutateAsync({ annotationId, comment });
+                  await updateMutation.mutateAsync({
+                    annotationId,
+                    comment,
+                    storageGeneration: storage,
+                  });
                 }}
                 onDelete={async (annotationId) => {
-                  await deleteMutation.mutateAsync(annotationId);
+                  await deleteMutation.mutateAsync({ annotationId, storageGeneration: storage });
                 }}
-                onCompareVersion={(ver) => { if (!folioExport.isPending) setSelectedVersion(ver); }}
+                onCompareVersion={(ver) => { if (!folioExport.isPending) selectVersion(ver); }}
               />
             </ScrollView>
 

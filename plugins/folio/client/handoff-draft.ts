@@ -10,7 +10,7 @@ import {
 
 export interface HandoffLaunchStore {
   /** One-shot launch draft produced by a Canvas/Review "交给 Folio" press. */
-  save(input: { source: CanvasHandoffLaunchSource; card: CanvasHandoffLaunchCard }): CanvasHandoffLaunchDraft;
+  save(input: { source: CanvasHandoffLaunchSource; card: CanvasHandoffLaunchCard; storageGeneration: string }): CanvasHandoffLaunchDraft;
   /** Peek without consuming. */
   get(draftId: string | undefined): CanvasHandoffLaunchDraft | null;
   /** One-use: returns and removes the draft so a later open without params cannot reuse it. */
@@ -92,6 +92,7 @@ export function createHandoffLaunchStore(options?: {
         draftId,
         source,
         card,
+        storageGeneration: input.storageGeneration,
         createdAt: now(),
       });
       drafts.set(draftId, draft);

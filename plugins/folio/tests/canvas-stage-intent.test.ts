@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { canvasExportFolioAttachmentRpc } from "../shared/canvas/contract.js";
 
 describe("stage Canvas upload consent", () => {
-  const card = { workspaceId: "wks_team", cardId: "crd_design", version: 2 };
+  const card = { workspaceId: "wks_team", cardId: "crd_design", version: 2, storageGeneration: "fixture:1" };
 
   it("does not let a request without its seen round follow a rebound bearer", () => {
     expect(canvasExportFolioAttachmentRpc.input.safeParse(card).success).toBe(false);

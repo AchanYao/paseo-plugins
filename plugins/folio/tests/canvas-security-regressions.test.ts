@@ -5,7 +5,7 @@ import type { PluginHandlerContext, PluginServerContext, PluginSessionOpenReques
 import { Window, type HTMLElement as HappyHtmlElement } from "happy-dom";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { registerCanvas } from "../server/canvas/contribute.js";
-import { createCanvasTakeoverController } from "../server/canvas-takeover.js";
+import { CanvasSettingsController } from "../server/canvas/settings.js";
 import { applyCanvasPatch } from "../server/canvas/patch.js";
 import { CanvasStore, resolveCanvasBaseDir, sanitizeWorkspaceKey } from "../server/canvas/storage.js";
 import { buildSandboxDocument, sanitizeCssColor } from "../shared/canvas/sandbox-document.js";
@@ -267,16 +267,12 @@ describe("Storage symlink isolation, cross-platform validation, and patch OOM pr
 
   it("fails closed in agent.open.before when settings are invalid or read throws", async () => {
     let mode: "invalid" | "throw" = "invalid";
-    const takeover = createCanvasTakeoverController({
-      homedir: tmpDir,
-      env: {},
-      readSettings: async () => {
-        if (mode === "throw") throw new Error("disk failure");
-        return { status: "unavailable", error: "corrupt settings" };
-      },
-    });
-    const canvas = registerCanvas({ handle() {} } as unknown as PluginServerContext, takeover);
-    const paseo = { config: { get: async () => ({ config: { plugins: {} } }) } } as unknown as PluginHandlerContext["paseo"];
+    const settings = new CanvasSettingsController(async () => {
+      if (mode === "throw") throw new Error("disk failure");
+      return { status: "invalid", error: "corrupt settings" };
+    }, { PASEO_HOME: tmpDir });
+    const canvas = registerCanvas({ handle() {} } as unknown as PluginServerContext, settings);
+    const paseo = {} as PluginHandlerContext["paseo"];
     try {
       const req = {
         purpose: "interactive",
@@ -289,7 +285,8 @@ describe("Storage symlink isolation, cross-platform validation, and patch OOM pr
       mode = "throw";
       expect(await canvas.attach(req, paseo)).toBeNull();
     } finally {
-      await takeover.stop();
+      canvas.dispose();
+      await settings.stop();
     }
   });
 });

@@ -1,5 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
+import { canvasStorageGenerationSchema } from "./canvas-settings.js";
 
 /**
  * Contracts for the ordinary Conversation → Folio Canvas handoff.
@@ -30,6 +31,7 @@ export const canvasHandoffLaunchCardSchema = z.object({
 export type CanvasHandoffLaunchCard = z.infer<typeof canvasHandoffLaunchCardSchema>;
 
 export const canvasHandoffLaunchDraftSchema = z.object({
+  storageGeneration: canvasStorageGenerationSchema,
   draftId: z.string().min(1),
   source: canvasHandoffLaunchSourceSchema,
   card: canvasHandoffLaunchCardSchema,
@@ -107,6 +109,7 @@ const canvasHandoffProblemOptions = [
   z.object({ state: z.literal("source_invalid"), message: z.string() }),
   z.object({ state: z.literal("site_changed"), message: z.string() }),
   z.object({ state: z.literal("snapshot_changed"), message: z.string() }),
+  z.object({ state: z.literal("storage_changed"), message: z.string() }),
   z.object({ state: z.literal("pending_check"), message: z.string() }),
 ] as const;
 
@@ -132,9 +135,14 @@ export const canvasHandoffCandidateCardSchema = z.object({
 });
 export type CanvasHandoffCandidateCard = z.infer<typeof canvasHandoffCandidateCardSchema>;
 
+export const canvasHandoffCandidatesInputSchema = canvasHandoffSourceRefSchema.extend({
+  storageGeneration: canvasStorageGenerationSchema,
+});
+export type CanvasHandoffCandidatesInput = z.infer<typeof canvasHandoffCandidatesInputSchema>;
+
 export const canvasHandoffCandidatesRpc = defineRpc({
   name: "folio.canvas_handoff_candidates",
-  input: canvasHandoffSourceRefSchema,
+  input: canvasHandoffCandidatesInputSchema,
   output: z.discriminatedUnion("state", [
     z.object({
       state: z.literal("ready"),
@@ -150,6 +158,7 @@ export const canvasHandoffCandidatesRpc = defineRpc({
     z.object({ state: z.literal("unexpected"), message: z.string() }),
     z.object({ state: z.literal("invalid_input"), message: z.string() }),
     z.object({ state: z.literal("source_invalid"), message: z.string() }),
+    z.object({ state: z.literal("storage_changed"), message: z.string() }),
   ]),
 });
 export type CanvasHandoffCandidates = z.infer<typeof canvasHandoffCandidatesRpc.output>;
@@ -159,6 +168,7 @@ export const canvasHandoffPreflightInputSchema = z.object({
   agentId: z.string().min(1),
   preflightGeneration: z.number().int().nonnegative(),
   selections: z.array(canvasHandoffSelectionSchema).min(1).max(32),
+  storageGeneration: canvasStorageGenerationSchema,
 });
 export type CanvasHandoffPreflightInput = z.infer<typeof canvasHandoffPreflightInputSchema>;
 
@@ -208,6 +218,7 @@ export type CanvasHandoffCreateInput = z.infer<typeof canvasHandoffCreateInputSc
 export const canvasHandoffSubmitInputSchema = z.object({
   clientSubmissionId: z.string().min(1),
   source: canvasHandoffSourceRefSchema,
+  storageGeneration: canvasStorageGenerationSchema,
   /** Must match the preflight generation the client confirmed for this source/selections. */
   preflightGeneration: z.number().int().nonnegative(),
   confirmationId: z.string().uuid(),
@@ -310,6 +321,11 @@ export type CanvasHandoffGet = z.infer<typeof canvasHandoffGetRpc.output>;
 const handoffOperationIdInputSchema = z.object({ handoffId: z.string().min(1) });
 export type CanvasHandoffOperationIdInput = z.infer<typeof handoffOperationIdInputSchema>;
 
+const canvasHandoffRetryUploadsInputSchema = handoffOperationIdInputSchema.extend({
+  storageGeneration: canvasStorageGenerationSchema,
+});
+export type CanvasHandoffRetryUploadsInput = z.infer<typeof canvasHandoffRetryUploadsInputSchema>;
+
 export const canvasHandoffReconcileRpc = defineRpc({
   name: "folio.canvas_handoff_reconcile",
   input: handoffOperationIdInputSchema,
@@ -319,7 +335,7 @@ export type CanvasHandoffReconcile = z.infer<typeof canvasHandoffReconcileRpc.ou
 
 export const canvasHandoffRetryUploadsRpc = defineRpc({
   name: "folio.canvas_handoff_retry_uploads",
-  input: handoffOperationIdInputSchema,
+  input: canvasHandoffRetryUploadsInputSchema,
   output: canvasHandoffOperationOutputSchema,
 });
 export type CanvasHandoffRetryUploads = z.infer<typeof canvasHandoffRetryUploadsRpc.output>;

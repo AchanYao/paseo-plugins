@@ -24,11 +24,12 @@ import { appendTaskCard } from "./timeline.js";
 import type { WakeService } from "./wake-service.js";
 
 type Paseo = PluginHandlerContext["paseo"];
-type Scope = { paseo: Paseo; frozen?: FrozenCanvasSelection; expectedGeneration?: number };
+type Scope = { paseo: Paseo; frozen?: FrozenCanvasSelection; expectedGeneration?: number; storageGeneration?: string };
 const ready = <T>(operation: T) => ({ state: "ready" as const, operation });
 const problem = <S extends CanvasHandoffProblem["state"]>(state: S, message: string) => ({ state, message });
 const wrongSource = () => problem("source_invalid", "无法核实当前画布的原会话；可以不带画稿建单。");
 const originalChanged = () => problem("snapshot_changed", "确认的版本、批注或图片已变化，请重新预检。未创建任务。");
+const storageChanged = () => problem("storage_changed", "本机画布存储已切换或已停用；未发送。请重新预检确认。");
 const handoffKind = (kind: CanvasSnapshotItemManifest["kind"]): CanvasHandoffFileKind =>
   kind === "image" ? "original_image" : kind === "annotations" ? "notes" : "html";
 const fileKind = (mime: string): CanvasHandoffFileKind => mime === "text/html" ? "html" : mime === "text/plain" ? "notes" : "original_image";
@@ -60,7 +61,8 @@ async function verifyOriginalMode(store: CanvasSnapshotStore, ref: CanvasHandoff
   return alternatives;
 }
 const scalar = (v: unknown): string | undefined => typeof v === "string" && v ? v : undefined;
-const keyFor = (source: HandoffSource, generation: number, digest: string) => JSON.stringify([source.hostId, source.workspaceId, source.agentId, generation, digest]);
+const keyFor = (source: HandoffSource, generation: number, digest: string, storageGeneration: string) =>
+  JSON.stringify([source.hostId, source.workspaceId, source.agentId, generation, digest, storageGeneration]);
 
 async function proveSource(paseo: Paseo, ref: CanvasHandoffSourceRef): Promise<HandoffSource | null> {
   try {
@@ -116,7 +118,8 @@ function actionResult(result: HandoffActionResult) {
   if (result.ok && recoverable) return ready(asOperation(receipt));
   if (result.ok) return problem("invalid_input", receipt?.create.failure?.message ?? "该交接已经结束。");
   const issue = problem(result.code === "site_or_auth_changed" ? "site_changed" : result.code === "snapshot_changed" ||
-    result.code === "snapshot_drifted" ? "snapshot_changed" : result.code === "unauthorized" ? "unauthorized" :
+    result.code === "snapshot_drifted" ? "snapshot_changed" : result.code === "storage_changed" ? "storage_changed" :
+      result.code === "unauthorized" ? "unauthorized" :
       result.code === "forbidden" ? "forbidden" :
       ["invalid_input", "invalid_state", "operation_conflict", "operation_expired", "not_found", "not_ready", "unknown_items"].includes(result.code)
         ? "invalid_input" : "unavailable", result.message);
@@ -131,7 +134,7 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
   wakeService: Pick<WakeService, "registerWatch">;
 }) {
   const scope = new AsyncLocalStorage<Scope>();
-  const confirmations = new Map<string, { key: string; site: HandoffPinnedSite; expiresAt: number }>();
+  const confirmations = new Map<string, { key: string; site: HandoffPinnedSite; storageGeneration: string; expiresAt: number }>();
   const submissions = new Set<string>();
   const journal = createHandoffJournalStore({ dir: join(process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"), "folio-data", "canvas-handoff") });
   const loadAccess = async () => {
@@ -147,6 +150,7 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
     maxFiles: MAX_SNAPSHOT_ITEMS,
     maxTextBytes: MAX_SNAPSHOT_BYTES,
     resolveAuth: loadAccess,
+    isStorageCurrent: (generation) => canvas.isCurrent(generation),
     async validateSource(raw) {
       const source = raw as HandoffSource;
       const local = scope.getStore();
@@ -154,21 +158,37 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
       if (!verified || verified.hostId !== source.hostId) return { ok: false, message: wrongSource().message };
       return { ok: true, source };
     },
-    async reconstructSnapshot({ source, selections }) {
+    async reconstructSnapshot({ source, selections, storageGeneration: requestedGeneration }) {
       const local = scope.getStore();
       const parsed = canvasHandoffSelectionSchema.array().safeParse(selections);
       const nonce = scalar(source.fileNonce);
       if (!local || !parsed.success || !nonce || !/^[0-9a-f-]{36}$/.test(nonce)) return { ok: false, message: "缺少原选版或回执文件身份。" };
+      const generation = local.storageGeneration;
+      if (!generation || (requestedGeneration !== undefined && requestedGeneration !== generation) || !canvas.isCurrent(generation)) {
+        return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；未读取画稿。" };
+      }
       try {
         const verified = await proveSource(local.paseo, source);
         if (!verified || verified.hostId !== source.hostId) return { ok: false, message: wrongSource().message };
-        const batch = local.frozen ?? await canvas.withStore(local.paseo, (store) => freezeCanvasSelection({
-          store, workspaceId: source.workspaceId, agentId: source.agentId, selections: parsed.data.map(selection),
-        }));
+        if (!canvas.isCurrent(generation)) {
+          return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；未读取画稿。" };
+        }
+        const batch = await canvas.withStore(local.paseo, generation, async (store) => {
+          if (!canvas.isCurrent(generation)) throw new Error("storage_changed");
+          return local.frozen ?? freezeCanvasSelection({
+            store, workspaceId: source.workspaceId, agentId: source.agentId, selections: parsed.data.map(selection),
+          });
+        });
+        if (!canvas.isCurrent(generation)) {
+          return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；未读取画稿。" };
+        }
         return { ok: true, files: batch.manifests.map((manifest, index) => ({
           filename: dedicatedFilename(manifest, index, nonce), mimeType: manifest.mimeType, bytes: batch.bytes[index]!,
         })) };
       } catch {
+        if (!canvas.isCurrent(generation)) {
+          return { ok: false, code: "storage_changed", message: "本机画布存储已切换或已停用；未读取画稿。" };
+        }
         return { ok: false, message: "画布已变更或无法安全读取；未重新上传。" };
       }
     },
@@ -193,10 +213,13 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
     },
   });
 
-  server.handle(canvasHandoffCandidatesRpc, async (ref, { paseo }) => {
+  server.handle(canvasHandoffCandidatesRpc, async (input, { paseo }) => {
+    const { storageGeneration, ...ref } = input;
+    if (!canvas.isCurrent(storageGeneration)) return storageChanged();
     const source = await proveSource(paseo, ref);
     if (!source) return wrongSource();
     try {
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       // Use only the chosen conversation's projected card references, not the workspace's other conversations.
       const cardIds = new Set<string>();
       const timeline = paseo.agents.ref(ref.agentId).timeline;
@@ -214,7 +237,8 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
         if (!found.hasOlder || !found.startCursor || (cursor && found.startCursor.seq >= cursor.seq)) break;
         cursor = found.startCursor;
       }
-      const cards = await canvas.withStore(paseo, async (store) => {
+      const cards = await canvas.withStore(paseo, storageGeneration, async (store) => {
+        if (!canvas.isCurrent(storageGeneration)) throw new Error("storage_changed");
         const out = [];
         for (const cardId of cardIds) {
           const card = await store.readCardMeta({ ...ref, cardId });
@@ -229,18 +253,24 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
         }
         return out;
       });
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       return { state: "ready" as const, source: { ...ref, workspaceName: scalar(source.workspaceName), agentTitle: scalar(source.agentTitle) }, cards };
     } catch {
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       return problem("unavailable", "当前会话的画布清单不可用。");
     }
   });
 
   server.handle(canvasHandoffPreflightRpc, async (input, { paseo }) => {
     const ref = { workspaceId: input.workspaceId, agentId: input.agentId };
+    const storageGeneration = input.storageGeneration;
+    if (!canvas.isCurrent(storageGeneration)) return storageChanged();
     const source = await proveSource(paseo, ref);
     if (!source) return wrongSource();
     try {
-      const { snapshot, cards } = await canvas.withStore(paseo, async (store) => {
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
+      const { snapshot, cards } = await canvas.withStore(paseo, storageGeneration, async (store) => {
+        if (!canvas.isCurrent(storageGeneration)) throw new Error("storage_changed");
         const originalOptions = new Map<string, CanvasAssetAlternative[]>();
         const read = async (picks: CanvasHandoffSelection[]) => {
           for (const [id, options] of await verifyOriginalMode(store, ref, picks)) originalOptions.set(id, options);
@@ -271,6 +301,7 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
         if (!batch && cards.every((card) => card.state === "ready")) throw snapshot;
         return { snapshot: batch, cards };
       });
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       let snapshotDigest = "";
       let confirmationId: string | undefined;
       if (snapshot) {
@@ -278,12 +309,13 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
         if (!access.ok) return problem(access.code === "missing_token" ? "missing_token" : access.code === "site_changed" ? "site_changed" : "unavailable", access.message);
         const verified = await verifySiteIdentity(access);
         if (!verified.ok) return problem(verified.status === 401 ? "unauthorized" : verified.status === 403 ? "forbidden" : "unavailable", verified.message);
+        if (!canvas.isCurrent(storageGeneration)) return storageChanged();
         snapshotDigest = snapshot.snapshotDigest;
         if (confirmations.size >= 64) confirmations.delete(confirmations.keys().next().value!);
         confirmationId = randomUUID();
         confirmations.set(confirmationId, {
-          key: keyFor(source, input.preflightGeneration, snapshotDigest),
-          site: pinSiteIdentity(verified.identity, access.displayUrl), expiresAt: Date.now() + 10 * 60_000,
+          key: keyFor(source, input.preflightGeneration, snapshotDigest, storageGeneration),
+          site: pinSiteIdentity(verified.identity, access.displayUrl), storageGeneration, expiresAt: Date.now() + 10 * 60_000,
         });
       }
       return { state: "ready" as const, source: ref, preflightGeneration: input.preflightGeneration,
@@ -291,15 +323,18 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
           ...file, filename: dedicatedFilename(file, index, confirmationId!), kind: handoffKind(file.kind),
         })) ?? [] };
     } catch (error) {
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       return problem("invalid_input", error instanceof CanvasSnapshotError ? error.message : "未能安全预检选定版本。");
     }
   });
 
   server.handle(canvasHandoffSubmitRpc, async (input, { paseo }) => {
     const operationId = input.clientSubmissionId;
+    const storageGeneration = input.storageGeneration;
     if (!validateOperationId(operationId) || input.createInput.attachSession || !input.createInput.projectId) {
       return problem("invalid_input", "带画布建单必须指定项目，且不能同时关联已有会话。");
     }
+    if (!canvas.isCurrent(storageGeneration)) return storageChanged();
     // Never return another invocation's partially written receipt or skip checking its plan.
     if (submissions.has(operationId)) {
       return problem("pending_check", "该次提交仍在处理；请核对原交接编号，不要重发。");
@@ -309,22 +344,28 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
     try {
       const source = await proveSource(paseo, input.source);
       if (!source) return wrongSource();
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       // The validated RPC already carries the preflight digest. Pin its exact confirmed intent
       // separately from the executor's digest of the final, dedicated filenames and bytes.
       const submitDigest = createHash("sha256").update(JSON.stringify(input)).digest("hex");
       const existing = await executor.findSubmission(operationId, source.hostId, submitDigest);
       if (existing) return actionResult(existing);
-      const key = keyFor(source, input.preflightGeneration, input.expectedSnapshotDigest);
+      const key = keyFor(source, input.preflightGeneration, input.expectedSnapshotDigest, storageGeneration);
       const confirmed = confirmations.get(input.confirmationId);
-      if (!confirmed || confirmed.key !== key || confirmed.expiresAt <= Date.now()) return originalChanged();
+      if (!confirmed || confirmed.expiresAt <= Date.now()) return originalChanged();
+      if (confirmed.storageGeneration !== storageGeneration) return storageChanged();
+      if (confirmed.key !== key) return originalChanged();
       if (confirmed.site.apiUrl !== input.expectedApiUrl || confirmed.site.displayUrl !== input.expectedSiteUrl) {
         return problem("site_changed", "目标站点已变更。未创建任务。");
       }
       confirmations.delete(input.confirmationId);
-      const frozen = await canvas.withStore(paseo, async (store) => {
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
+      const frozen = await canvas.withStore(paseo, storageGeneration, async (store) => {
+        if (!canvas.isCurrent(storageGeneration)) throw new Error("storage_changed");
         await verifyOriginalMode(store, input.source, input.selections);
         return freezeCanvasSelection({ store, ...input.source, selections: input.selections.map(selection) });
       });
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       if (input.expectedSnapshotDigest !== frozen.snapshotDigest) return originalChanged();
       const { wakeOnComplete, attachSession: _attach, ...create } = input.createInput;
       const description = composeTaskDescription(create.description, {
@@ -333,16 +374,19 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
       });
       const selections = input.selections;
       const expectedGeneration = Number(confirmed.site.authGeneration);
-      return await scope.run({ paseo, frozen, expectedGeneration }, async () => {
+      return await scope.run({ paseo, frozen, expectedGeneration, storageGeneration }, async () => {
         const prepared = await executor.prepareHandoff({ operationId,
           create: { ...create, projectId: input.createInput.projectId!, description },
           source: { ...source, title: create.title, projectId: create.projectId, wakeRequested: wakeOnComplete ?? true,
-            fileNonce: input.confirmationId, submitDigest }, selections,
+            fileNonce: input.confirmationId, submitDigest },
+          selections,
+          storageGeneration,
         });
-        if (!prepared.ok) return problem("invalid_input", prepared.message);
-        return actionResult(await executor.confirmHandoff(prepared.prepared, { expectedSite: confirmed.site }));
+        if (!prepared.ok) return prepared.code === "storage_changed" ? storageChanged() : problem("invalid_input", prepared.message);
+        return actionResult(await executor.confirmHandoff(prepared.prepared, { expectedSite: confirmed.site, storageGeneration }));
       });
     } catch (error) {
+      if (!canvas.isCurrent(storageGeneration)) return storageChanged();
       return error instanceof CanvasSnapshotError ? originalChanged() : problem("pending_check", "未收到完整交接回执；请核对原交接编号，不要重发。");
     } finally {
       submissions.delete(operationId);
@@ -366,7 +410,13 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
     return scope.run({ paseo }, async () => actionResult(await action(id)));
   };
   server.handle(canvasHandoffReconcileRpc, (input, ctx) => runAction(ctx.paseo, input.handoffId, executor.reconcileHandoff));
-  server.handle(canvasHandoffRetryUploadsRpc, (input, ctx) => runAction(ctx.paseo, input.handoffId, executor.retryUploadsHandoff));
+  server.handle(canvasHandoffRetryUploadsRpc, async (input, ctx) => {
+    const { handoffId, storageGeneration } = input;
+    if (!canvas.isCurrent(storageGeneration)) return storageChanged();
+    if (!(await fromHost(ctx.paseo, handoffId))) return problem("invalid_input", "此宿主没有该交接编号。");
+    return scope.run({ paseo: ctx.paseo, storageGeneration }, async () =>
+      actionResult(await executor.retryUploadsHandoff(handoffId, { storageGeneration })));
+  });
   server.handle(canvasHandoffStartRpc, (input, ctx) => runAction(ctx.paseo, input.handoffId, executor.startHandoff));
   server.handle(canvasHandoffAbandonRpc, (input, ctx) => runAction(ctx.paseo, input.handoffId, executor.abandonHandoff));
   return () => confirmations.clear();

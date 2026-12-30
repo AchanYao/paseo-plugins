@@ -1,5 +1,6 @@
-import { defineAttachmentSource, defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { defineAttachmentSource, defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { canvasStorageGenerationSchema } from "../canvas-settings.js";
 
 export const CANVAS_CARD_TIMELINE_KIND = "canvas-card";
 export const CANVAS_CARD_TIMELINE_VERSION = 1;
@@ -7,7 +8,6 @@ export const CANVAS_TOOL_CALL_TIMELINE_KIND = "canvas-tool-call";
 export const CANVAS_TOOL_CALL_TIMELINE_VERSION = 1;
 export const CANVAS_REVIEW_PANEL_ID = "canvas-review";
 export const CANVAS_ATTACHMENT_SOURCE_ID = "canvas-annotations";
-export const CANVAS_SETTINGS_ID = "canvas";
 
 export const CANVAS_TOOL_NAMES = [
   "canvas_create",
@@ -85,21 +85,6 @@ export const canvasCardAssetSchema = z.object({
   height: z.number().int().positive().optional(),
 });
 export type CanvasCardAsset = z.infer<typeof canvasCardAssetSchema>;
-
-export const canvasSettings = defineSettings({
-  id: CANVAS_SETTINGS_ID,
-  scope: "host",
-  version: 1,
-  schema: z.object({
-    enableAgentTools: z.boolean().default(true),
-    allowFolioStageAgents: z.boolean().default(true),
-    storageDir: z.string().default(""),
-  }),
-});
-
-export type CanvasSettingsValues = z.output<typeof canvasSettings.schema>;
-
-export type SaveCanvasSettings = (values: CanvasSettingsValues, revision: string) => Promise<boolean>;
 
 export const canvasModeSchema = z.enum(["interact", "annotate", "box"]);
 export type CanvasMode = z.infer<typeof canvasModeSchema>;
@@ -232,6 +217,7 @@ export type CanvasReviewPanelParams = z.infer<typeof canvasReviewPanelParamsSche
 export const canvasGetCardRpc = defineRpc({
   name: "canvas.card.get",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema,
     cardId: cardIdSchema,
     version: z.number().int().positive().optional(),
@@ -245,6 +231,7 @@ export const canvasGetCardRpc = defineRpc({
 export const canvasGetAssetRpc = defineRpc({
   name: "canvas.asset.get",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema,
     cardId: cardIdSchema,
     assetId: assetIdSchema,
@@ -255,6 +242,7 @@ export const canvasGetAssetRpc = defineRpc({
 export const canvasListCardsRpc = defineRpc({
   name: "canvas.card.list",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema,
     agentId: z.string().min(1).max(200).optional(),
   }),
@@ -266,6 +254,7 @@ export const canvasListCardsRpc = defineRpc({
 export const canvasAddAnnotationRpc = defineRpc({
   name: "canvas.annotation.add",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema,
     cardId: cardIdSchema,
     version: z.number().int().positive(),
@@ -285,6 +274,7 @@ export const canvasAddAnnotationRpc = defineRpc({
 export const canvasUpdateAnnotationRpc = defineRpc({
   name: "canvas.annotation.update",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema,
     cardId: cardIdSchema,
     annotationId: z.string().min(1).max(100),
@@ -301,6 +291,7 @@ export const canvasUpdateAnnotationRpc = defineRpc({
 export const canvasDeleteAnnotationRpc = defineRpc({
   name: "canvas.annotation.delete",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema,
     cardId: cardIdSchema,
     annotationId: z.string().min(1).max(100),
@@ -343,6 +334,7 @@ export const canvasAttachmentSource = defineAttachmentSource({
 export const canvasStorageInfoRpc = defineRpc({
   name: "canvas.storage.info",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema.optional(),
   }),
   output: z.object({
@@ -392,13 +384,13 @@ export type CanvasStageReceipt = z.infer<typeof canvasStageReceiptSchema>;
 
 export const canvasStageBindingRpc = defineRpc({
   name: "canvas.folio.binding",
-  input: z.object({ workspaceId: workspaceIdSchema, cardId: cardIdSchema, agentId: z.string().min(1).max(200) }),
+  input: z.object({ storageGeneration: canvasStorageGenerationSchema, workspaceId: workspaceIdSchema, cardId: cardIdSchema, agentId: z.string().min(1).max(200) }),
   output: z.object({ taskId: stageTaskIdSchema, initialRunId: stageRunIdSchema.nullable(), taskUrl: z.string().optional() }).nullable(),
 });
 
 export const canvasExportFolioAttachmentRpc = defineRpc({
   name: "canvas.folio.export_attachment",
-  input: canvasStageIntentSchema.extend({ workspaceId: workspaceIdSchema }),
+  input: canvasStageIntentSchema.extend({ workspaceId: workspaceIdSchema, storageGeneration: canvasStorageGenerationSchema }),
   output: canvasStageReceiptSchema,
 });
 
@@ -414,8 +406,9 @@ export type CanvasWatchCardEvent = z.infer<typeof canvasWatchCardEventSchema>;
 export const canvasWatchCardSub = defineSubscription({
   name: "canvas.card.watch",
   input: z.object({
+    storageGeneration: canvasStorageGenerationSchema,
     workspaceId: workspaceIdSchema,
     cardId: cardIdSchema.optional(),
   }),
-  event: canvasWatchCardEventSchema,
+  event: canvasWatchCardEventSchema.extend({ storageGeneration: canvasStorageGenerationSchema }),
 });

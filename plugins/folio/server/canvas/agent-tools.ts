@@ -155,12 +155,18 @@ function resolveAgentWorkspaceId(context: AgentToolContext): string {
 
 export interface CanvasToolsDeps {
   store: CanvasStore;
-  events: CanvasEventBus;
-  withAdmission?<T>(context: AgentToolContext, run: () => Promise<T>): Promise<T>;
+  events: Pick<CanvasEventBus, "emit">;
+  withAdmission?<T>(context: AgentToolContext, operation: "read" | "write", run: (folioTaskId?: string) => Promise<T>): Promise<T>;
   exportCard?(input: z.infer<typeof canvasStageIntentSchema>, context: AgentToolContext): Promise<CanvasStageReceipt>;
 }
 
 export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
+  const admit = <T>(context: AgentToolContext, operation: "read" | "write", run: () => Promise<T>) =>
+    deps.withAdmission ? deps.withAdmission(context, operation, run) : run();
+  const create = async (context: AgentToolContext, input: Parameters<CanvasStore["createCard"]>[0]) => {
+    if (deps.withAdmission) return deps.withAdmission(context, "write", (folioTaskId) => deps.store.createCard({ ...input, folioTaskId }));
+    return deps.store.createCard({ ...input, folioTaskId: await lookupAgentFolioTaskId(context) });
+  };
   const createTool = defineAgentTool({
     name: "canvas_create",
     title: "创建可视化画布卡片",
@@ -174,14 +180,12 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     async execute(input, context) {
       const workspaceId = resolveAgentWorkspaceId(context);
       try {
-        const folioTaskId = await lookupAgentFolioTaskId(context);
-        const card = await deps.store.createCard({
+        const card = await create(context, {
           workspaceId,
           agentId: context.agent.id,
           title: input.title,
           html: input.html,
           summary: input.summary,
-          ...(folioTaskId ? { folioTaskId } : {}),
         });
         const timelineWarning = await appendCanvasCard(
           (item) => context.paseo.agents.ref(context.agent.id).timeline.append(item),
@@ -279,14 +283,12 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
         const defaultSummaryParts: string[] = [];
         if (mediaCount > 0) defaultSummaryParts.push(`${mediaCount} 项媒体`);
         if (decisionCount > 0) defaultSummaryParts.push(`${decisionCount} 个决策方案`);
-        const folioTaskId = await lookupAgentFolioTaskId(context);
-        const card = await deps.store.createCard({
+        const card = await create(context, {
           workspaceId,
           agentId: context.agent.id,
           title: input.title,
           html,
           summary: input.summary?.trim() || `审阅卡片（${defaultSummaryParts.join("，")}）`,
-          ...(folioTaskId ? { folioTaskId } : {}),
           ...(stagedAssets.length > 0 ? { assets: stagedAssets } : {}),
         });
         const timelineWarning = await appendCanvasCard(
@@ -346,7 +348,7 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     async execute(input, context) {
       const workspaceId = resolveAgentWorkspaceId(context);
       try {
-        const card = await deps.store.getCard(workspaceId, input.cardId, input.version);
+        const card = await admit(context, "read", () => deps.store.getCard(workspaceId, input.cardId, input.version, context.agent.id));
         if (!card) {
           return { text: `未找到画布 ${input.cardId}。`, isError: true };
         }
@@ -402,14 +404,15 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     async execute(input, context) {
       const workspaceId = resolveAgentWorkspaceId(context);
       try {
-        const updated = await deps.store.patchCard({
+        const updated = await admit(context, "write", () => deps.store.patchCard({
           workspaceId,
           cardId: input.cardId,
+          agentId: context.agent.id,
           edits: input.edits,
           html: input.html,
           summary: input.summary,
           resolvedAnnotationIds: input.resolvedAnnotationIds,
-        });
+        }));
         deps.events.emit({
           type: "card-updated",
           workspaceId: updated.workspaceId,
@@ -456,11 +459,12 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     async execute(input, context) {
       const workspaceId = resolveAgentWorkspaceId(context);
       try {
-        const result = await deps.store.getAnnotations({
+        const result = await admit(context, "read", () => deps.store.getAnnotations({
           workspaceId,
           cardId: input.cardId,
+          agentId: context.agent.id,
           status: input.status ?? "open",
-        });
+        }));
         const payload = {
           cardId: input.cardId,
           cardTitle: result.cardTitle,
@@ -513,18 +517,5 @@ export function buildCanvasTools(deps: CanvasToolsDeps): AgentToolDefinition[] {
     },
   });
 
-  const tools: AgentToolDefinition[] = [createTool, createReviewTool, readTool, patchTool, getAnnotationsTool];
-  const withAdmission = deps.withAdmission;
-  const localTools = withAdmission ? tools.map<AgentToolDefinition>((tool) => ({
-    ...tool,
-    async execute(input, context) {
-      try {
-        return await withAdmission(context, async () => tool.execute(input, context));
-      } catch {
-        return { text: "画布权限或当前存储接管状态不可用。未执行操作。", isError: true };
-      }
-    },
-  })) : tools;
-  // Stage export owns its admission and must capture the binding before the first await.
-  return [...localTools, exportFolioTool];
+  return [createTool, createReviewTool, readTool, patchTool, getAnnotationsTool, exportFolioTool];
 }

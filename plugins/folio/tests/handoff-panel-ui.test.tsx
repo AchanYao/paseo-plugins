@@ -25,6 +25,7 @@ import {
   mergePersistedHandoffSubmission,
   selectionFromLaunch,
 } from "../client/handoff-logic.js";
+import { setCanvasState } from "../client/canvas/storage-generation.js";
 
 // --- Hook harness ---------------------------------------------------------
 
@@ -87,6 +88,7 @@ vi.mock("react", async () => {
     useEffect: (fn: () => void | (() => void), deps?: unknown[]) => {
       pendingEffects.push({ index: effectCursor++, fn, deps });
     },
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
   };
 });
 
@@ -410,7 +412,7 @@ const LAUNCH_SOURCE = {
 };
 
 function saveLaunch(card = { cardId: "crd_A17", title: "岛屿行记 · 专题首页", version: 2 }) {
-  return handoffLaunchStore.save({ source: LAUNCH_SOURCE, card });
+  return handoffLaunchStore.save({ source: LAUNCH_SOURCE, card, storageGeneration: "gen_test_1" });
 }
 
 function htmlFile(cardId = "crd_A17", version = 2) {
@@ -489,7 +491,7 @@ function seedPreflightForActive(
   const agentId = key[6] as string;
   const data =
     body.state && body.state !== "ready"
-      ? { state: body.state, message: body.message ?? "" }
+      ? { state: body.state, message: body.message ?? "", clientStorageGeneration: key[12] as string }
       : {
           state: "ready",
           preflightGeneration: generation,
@@ -498,6 +500,7 @@ function seedPreflightForActive(
           files: body.files ?? [],
           snapshotDigest: body.digest ?? `dig_${generation}`,
           confirmationId: "a5522ebd-b576-4d2d-8f87-adfed029f1db",
+          clientStorageGeneration: key[12] as string,
         };
   queryData.set(JSON.stringify(key), data);
   return { key, generation };
@@ -543,6 +546,19 @@ function submitOperationFromInput(input: { clientSubmissionId: string; createInp
 
 beforeEach(() => {
   resetHooks();
+  setCanvasState({
+    state: "ready",
+    enabled: true,
+    enableAgentTools: true,
+    allowFolioStageAgents: true,
+    storageDir: "",
+    storageRoot: "/private/canvas-data",
+    defaultBaseDir: "/private/canvas-data",
+    isCustom: false,
+    storageError: null,
+    hostPlatform: "posix",
+    storageGeneration: "gen_test_1",
+  });
   queryData.clear();
   queryErrors.clear();
   queryCalls.length = 0;
@@ -804,6 +820,7 @@ describe("one-shot launch entry and submit", () => {
       agentId: "agt-a",
       preflightGeneration: 1,
       selections: [{ cardId: "crd_A17", version: 2, includeNotes: false, originalAssetIds: [] }],
+      storageGeneration: "gen_test_1",
     });
     const activeKey = activePreflightKey("panel");
     expect(activeKey).toContain("host-1");
@@ -852,6 +869,7 @@ describe("one-shot launch entry and submit", () => {
       confirmationId: "a5522ebd-b576-4d2d-8f87-adfed029f1db",
       source: { workspaceId: "wks-pane", agentId: "agt-a" },
       preflightGeneration: 1,
+      storageGeneration: "gen_test_1",
       expectedSiteUrl: "https://folio.example",
       expectedApiUrl: "https://folio.example",
       createInput: {
@@ -932,6 +950,7 @@ describe("picker: multi-card explicit versions, notes opt-in, and original-image
         sourceHostId: "host-1",
         workspaceId: "wks-pane",
         agentId: "agt-a",
+        storageGeneration: "gen_test_1",
       }),
     );
     queryData.set(candidatesKey, {
@@ -1256,7 +1275,10 @@ describe("failure recovery, mount loss, and same-operation retries", () => {
     });
     rpc.retryUploads.mockResolvedValueOnce({ state: "ready", operation: afterRetry });
     await press(result, "仅补传失败项");
-    expect(rpc.retryUploads).toHaveBeenCalledWith({ handoffId: "hnd_res_1" });
+    expect(rpc.retryUploads).toHaveBeenCalledWith({
+      handoffId: "hnd_res_1",
+      storageGeneration: "gen_test_1",
+    });
     expect(rpc.submit).toHaveBeenCalledTimes(1);
     const afterRetryView = renderPanel({ params });
     expect(afterRetryView.text).toContain("启动失败");
@@ -1378,6 +1400,7 @@ describe("ready original images stay adjustable and can be cancelled", () => {
         sourceHostId: "host-1",
         workspaceId: "wks-pane",
         agentId: "agt-a",
+        storageGeneration: "gen_test_1",
       }),
     );
     queryData.set(candidatesKey, {
@@ -1573,6 +1596,7 @@ describe("single panel input replacement for selection drafts and canvas launche
     await press(original, "选择画布");
     const key = JSON.stringify(handoffCandidatesQueryKey({
       hostId: "host-1", sourceHostId: "host-1", workspaceId: "wks-pane", agentId: "agt-b",
+      storageGeneration: "gen_test_1",
     }));
     queryData.set(key, { state: "ready", source: { workspaceId: "wks-pane", agentId: "agt-b" }, cards: [{
       cardId: "crd_selection", title: "原会话画稿", latestVersion: 1, openAnnotationCount: 0,
@@ -1851,7 +1875,10 @@ describe("operation recovery actions and timeline receipt", () => {
       }),
     });
     await press(result, "仅补传待发送项");
-    expect(rpc.retryUploads).toHaveBeenCalledWith({ handoffId: "hnd_pending" });
+    expect(rpc.retryUploads).toHaveBeenCalledWith({
+      handoffId: "hnd_pending",
+      storageGeneration: "gen_test_1",
+    });
   });
 
   it("distinguishes observed start, forbidden start, and timeline failure without meaningless retry", async () => {

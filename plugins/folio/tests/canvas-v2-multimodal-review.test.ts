@@ -121,6 +121,7 @@ describe("Canvas v2 backward compatibility & structured annotation schemas", () 
     expect(formatTimecode(3661.44)).toBe("01:01:01.4");
 
     const validInput = canvasAddAnnotationRpc.input.safeParse({
+      storageGeneration: "fixture:1",
       workspaceId: "wks_1",
       cardId: "crd_1234",
       version: 1,
@@ -140,6 +141,7 @@ describe("Canvas v2 backward compatibility & structured annotation schemas", () 
     // Rejects negative timecodeSec, empty decision optionId, and overly long tag
     expect(
       canvasAddAnnotationRpc.input.safeParse({
+        storageGeneration: "fixture:1",
         workspaceId: "wks_1",
         cardId: "crd_1234",
         version: 1,
@@ -151,6 +153,7 @@ describe("Canvas v2 backward compatibility & structured annotation schemas", () 
 
     expect(
       canvasAddAnnotationRpc.input.safeParse({
+        storageGeneration: "fixture:1",
         workspaceId: "wks_1",
         cardId: "crd_1234",
         version: 1,
@@ -162,6 +165,7 @@ describe("Canvas v2 backward compatibility & structured annotation schemas", () 
 
     expect(
       canvasAddAnnotationRpc.input.safeParse({
+        storageGeneration: "fixture:1",
         workspaceId: "wks_1",
         cardId: "crd_1234",
         version: 1,

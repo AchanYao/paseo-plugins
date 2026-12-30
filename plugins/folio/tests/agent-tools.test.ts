@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { type AgentToolContext, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { buildFolioTools, shouldAttachFolioTools, toolsForSession } from "../server/agent-tools.js";
 import { folioSettings, type FolioCreateMeta } from "../shared/contract.js";
+import { DEFAULT_FOLIO_CANVAS_SETTINGS } from "../shared/canvas-settings.js";
 
 const SITE = {
   state: "online" as const,
@@ -96,7 +97,7 @@ describe("Folio agent tool isolation", () => {
   });
 
   it("defaults enableAgentTools to true for saved version 1 settings", () => {
-    const parsed = folioSettings.schema.parse({ url: "https://folio.example", healthUrl: "", token: "saved" });
+    const parsed = folioSettings.schema.parse({ url: "https://folio.example", healthUrl: "", token: "saved", canvas: DEFAULT_FOLIO_CANVAS_SETTINGS });
     expect(parsed.enableAgentTools).toBe(true);
     expect(folioSettings.schema.parse({ ...parsed, enableAgentTools: false }).enableAgentTools).toBe(false);
   });

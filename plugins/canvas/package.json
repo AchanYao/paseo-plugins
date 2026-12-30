@@ -2,7 +2,7 @@
   "name": "paseo-plugin-canvas",
   "private": true,
   "version": "0.1.0",
-  "description": "Daemon-only transition slot for moving legacy Canvas settings to Folio.",
+  "description": "Retired same-slot placeholder for old Canvas installations; contributes nothing at runtime.",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -72,7 +72,7 @@ export interface ResolvedBaseDir {
   error?: string;
 }
 
-export function hostStoragePlatform(nodePlatform: NodeJS.Platform = process.platform): StoragePlatform {
+export function hostStoragePlatform(nodePlatform: NodeJS.Platform = process.platform): Exclude<StoragePlatform, "any"> {
   return nodePlatform === "win32" ? "win32" : "posix";
 }
 
@@ -98,7 +98,11 @@ export function resolveCanvasBaseDir(input: {
   if (!validation.isCustom) {
     return { baseDir: defaultBase, isCustom: false };
   }
-  return { baseDir: path.resolve(validation.normalized), isCustom: true };
+  const baseDir = path.resolve(validation.normalized);
+  if (baseDir === path.parse(baseDir).root) {
+    return { baseDir: defaultBase, isCustom: false, error: "请指定专用子目录，不能使用系统根目录。" };
+  }
+  return { baseDir, isCustom: true };
 }
 
 export function sanitizeWorkspaceKey(workspaceId: string): string {
@@ -183,8 +187,10 @@ async function atomicWriteFile(baseDir: string, targetPath: string, content: str
 
   const tempPath = `${targetPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
   let handle: fs.FileHandle | null = null;
+  let ownsTemp = false;
   try {
     handle = await fs.open(tempPath, "wx", 0o600);
+    ownsTemp = true;
     if (typeof content === "string") {
       await handle.writeFile(content, "utf8");
     } else {
@@ -198,7 +204,7 @@ async function atomicWriteFile(baseDir: string, targetPath: string, content: str
     if (handle) {
       await handle.close().catch(() => undefined);
     }
-    await fs.rm(tempPath, { force: true }).catch(() => undefined);
+    if (ownsTemp) await fs.rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
 }
@@ -229,7 +235,10 @@ function toSummary(meta: StoredCardMeta): CanvasCardSummary {
 export class CanvasStore implements CanvasSnapshotStore {
   private readonly locks = new Map<string, Promise<unknown>>();
 
-  constructor(private readonly getBaseDir: () => Promise<ResolvedBaseDir> | ResolvedBaseDir) {}
+  constructor(
+    private readonly getBaseDir: () => Promise<ResolvedBaseDir> | ResolvedBaseDir,
+    private readonly assertAdmitted: () => void = () => {},
+  ) {}
 
   private async withLock<T>(workspaceId: string, cardId: string, fn: () => Promise<T>): Promise<T> {
     const key = `${sanitizeWorkspaceKey(workspaceId)}:${cardId}`;
@@ -242,6 +251,7 @@ export class CanvasStore implements CanvasSnapshotStore {
     this.locks.set(key, tail);
     await previous;
     try {
+      this.assertAdmitted();
       return await fn();
     } finally {
       release();
@@ -253,6 +263,7 @@ export class CanvasStore implements CanvasSnapshotStore {
 
   private async requireValidBaseDir(): Promise<string> {
     const resolved = await this.getBaseDir();
+    this.assertAdmitted();
     if (resolved.error) {
       throw new Error(`画布存储目录配置无效：${resolved.error}`);
     }
@@ -326,14 +337,16 @@ export class CanvasStore implements CanvasSnapshotStore {
   ): Promise<string> {
     const vPath = this.versionPath(workspaceRoot, cardId, version);
     await assertNoSymlinkPath(baseDir, vPath);
-    return fs.readFile(vPath, "utf8");
+    const bytes = await this.readPrivateBytes(baseDir, vPath, MAX_HTML_BYTES);
+    if (!bytes.ok) throw new Error("无法读取所选画布版本。");
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.value.bytes);
   }
 
   private async readPrivateBytes(baseDir: string, filename: string, maxBytes: number): Promise<CanvasSnapshotReadResult<{ bytes: Uint8Array }>> {
     try {
-      await assertNoSymlinkPath(baseDir, filename);
+      await checkPrivateDirectory(path.dirname(filename), false);
       const bytes = await openVerifiedRegularFileInsideRoot({
-        rootReal: await fs.realpath(baseDir),
+        rootReal: baseDir,
         relativePath: path.relative(baseDir, filename),
         maxBytes,
         missingMessage: "Canvas file missing",
@@ -543,38 +556,13 @@ export class CanvasStore implements CanvasSnapshotStore {
       return null;
     }
 
-    const aPath = this.assetPath(wsRoot, cardId, asset.assetId, asset.mimeType);
-    let baseReal: string;
-    try {
-      const baseStat = await fs.lstat(baseDir);
-      if (baseStat.isSymbolicLink()) {
-        throw new Error("安全拦截：画布存储根目录不能是符号链接。");
-      }
-      baseReal = await fs.realpath(baseDir);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
-      throw error;
-    }
-    const relAssetPath = path.relative(path.resolve(baseDir), path.resolve(aPath));
-    if (!relAssetPath || relAssetPath.startsWith("..") || path.isAbsolute(relAssetPath)) {
-      throw new Error("安全拦截：画布资产路径超出存储根目录范围。");
-    }
-    try {
-      const bytes = await openVerifiedRegularFileInsideRoot({
-        rootReal: baseReal,
-        relativePath: relAssetPath,
-        maxBytes: MAX_ASSET_BYTES,
-        missingMessage: `__ASSET_MISSING__`,
-        tooLargeMessage: `画布资产 ${assetId} 体积超出上限。`,
-      });
-      return { bytes, asset };
-    } catch (error) {
-      if (error instanceof Error && error.message === "__ASSET_MISSING__") return null;
-      throw error;
-    }
+    const result = await this.readPrivateBytes(baseDir, this.assetPath(wsRoot, cardId, assetId, asset.mimeType), MAX_ASSET_BYTES);
+    if (result.ok) return { bytes: result.value.bytes, asset };
+    if (result.error.code === "missing") return null;
+    throw new Error("无法安全读取画布资产。");
   }
 
-  async getCard(workspaceId: string, cardId: string, version?: number): Promise<CanvasCardDetail | null> {
+  async getCard(workspaceId: string, cardId: string, version?: number, agentId?: string): Promise<CanvasCardDetail | null> {
     const baseDir = await this.requireValidBaseDir();
     const wsRoot = this.workspaceRootFrom(baseDir, workspaceId);
     assertCardId(cardId);
@@ -583,6 +571,7 @@ export class CanvasStore implements CanvasSnapshotStore {
     if (read.status === "corrupt") {
       throw new Error(`画布 ${cardId} 元数据已损坏，无法读取。`);
     }
+    if (agentId !== undefined && read.meta.agentId !== agentId) return null;
     return this.buildDetail(baseDir, wsRoot, read.meta, version);
   }
 
@@ -623,6 +612,7 @@ export class CanvasStore implements CanvasSnapshotStore {
   async patchCard(input: {
     workspaceId: string;
     cardId: string;
+    agentId?: string;
     edits?: readonly CanvasPatchEdit[];
     html?: string;
     summary?: string;
@@ -643,6 +633,7 @@ export class CanvasStore implements CanvasSnapshotStore {
       if (read.status === "missing") throw new Error(`未找到画布 ${input.cardId}。`);
       if (read.status === "corrupt") throw new Error(`画布 ${input.cardId} 元数据已损坏。`);
       const meta = read.meta;
+      if (input.agentId !== undefined && meta.agentId !== input.agentId) throw new Error(`未找到画布 ${input.cardId}。`);
 
       if (meta.versions.length >= MAX_VERSIONS_PER_CARD) {
         throw new Error(`画布 ${input.cardId} 版本数已达上限 (${MAX_VERSIONS_PER_CARD})。`);
@@ -863,6 +854,7 @@ export class CanvasStore implements CanvasSnapshotStore {
   async getAnnotations(input: {
     workspaceId: string;
     cardId: string;
+    agentId?: string;
     status?: "open" | "resolved" | "all";
   }): Promise<{ cardTitle: string; latestVersion: number; annotations: CanvasAnnotation[] }> {
     const baseDir = await this.requireValidBaseDir();
@@ -872,6 +864,7 @@ export class CanvasStore implements CanvasSnapshotStore {
     if (read.status === "missing") throw new Error(`未找到画布 ${input.cardId}。`);
     if (read.status === "corrupt") throw new Error(`画布 ${input.cardId} 元数据已损坏。`);
     const meta = read.meta;
+    if (input.agentId !== undefined && meta.agentId !== input.agentId) throw new Error(`未找到画布 ${input.cardId}。`);
 
     const filter = input.status ?? "open";
     const annotations =

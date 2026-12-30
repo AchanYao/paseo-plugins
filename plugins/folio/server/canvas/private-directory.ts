@@ -2,18 +2,20 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 /** Check every component before accessing a private directory; never create through an alias. */
-export async function checkPrivateDirectory(directory: string, create: boolean): Promise<string> {
+export async function checkPrivateDirectory(directory: string, create: boolean, allowMissing = false): Promise<string> {
   const absolute = path.resolve(directory);
   const { root } = path.parse(absolute);
+  const segments = absolute.slice(root.length).split(path.sep).filter(Boolean);
+  if (segments.some((segment) => segment.toLowerCase() === ".git")) throw new Error("画布私有数据不能位于 Git 检出目录。");
   let current = root;
-  for (const segment of absolute.slice(root.length).split(path.sep).filter(Boolean)) {
-    if (segment.toLowerCase() === ".git") throw new Error("画布私有数据不能位于 Git 检出目录。");
+  for (const segment of segments) {
     current = path.join(current, segment);
     let stat = await fs.lstat(current).catch((error: NodeJS.ErrnoException) => {
-      if (create && error.code === "ENOENT") return null;
+      if ((create || allowMissing) && error.code === "ENOENT") return null;
       throw error;
     });
     if (!stat) {
+      if (!create) return absolute;
       await fs.mkdir(current, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "EEXIST") throw error;
       });

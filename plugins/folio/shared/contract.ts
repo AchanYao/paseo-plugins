@@ -3,16 +3,18 @@ import { z } from "zod";
 import {
   folioSlashCommandSnapshotSchema,
   folioTemplateShortcutSchema,
-  type FolioTemplateShortcut,
 } from "./template-shortcuts.js";
 import { URL_SOURCES } from "./url.js";
-import { folioCanvasSettingsSchema, type FolioCanvasSettings } from "./canvas-takeover.js";
+import { DEFAULT_FOLIO_CANVAS_SETTINGS, folioCanvasSettingsSchema } from "./canvas-settings.js";
 
 export const folioSettings = defineSettings({
   id: "folio",
   scope: "host",
   version: 1,
-  schema: z.object({
+  // The host uses {} for both a missing document and explicit reset. A non-empty
+  // legacy document must be migrated offline, not silently pointed at the default root.
+  schema: z.preprocess((value) => value && Object.getPrototypeOf(value) === Object.prototype &&
+    Reflect.ownKeys(value as object).length === 0 ? { canvas: DEFAULT_FOLIO_CANVAS_SETTINGS } : value, z.object({
     // Empty means "no saved site", so host env and personal config can supply one.
     // Stay on version 1 so a saved document from before `token` existed still loads.
     url: z.string().default(""),
@@ -22,9 +24,15 @@ export const folioSettings = defineSettings({
     enableAgentTools: z.boolean().default(true),
     // Optional per-template shortcuts injected as dedicated agent tools and slash commands.
     templateShortcuts: z.array(folioTemplateShortcutSchema).default([]),
-    canvas: folioCanvasSettingsSchema.optional(),
-  }),
+    canvas: folioCanvasSettingsSchema,
+  })),
 });
+
+type FolioSettingsValues = z.output<typeof folioSettings.schema>;
+
+export function buildFolioSettingsSavePayload(values: FolioSettingsValues, changes: Partial<FolioSettingsValues>): FolioSettingsValues {
+  return folioSettings.schema.parse({ ...values, ...changes });
+}
 
 export const folioCapabilitiesSchema = z.object({
   reviewBriefs: z.number().optional(),
@@ -473,13 +481,6 @@ export const folioTaskCloseRpc = defineRpc({
 export type FolioTaskCloseResult = z.infer<typeof folioTaskCloseRpc.output>["result"];
 
 export type SaveFolioSettings = (
-  values: {
-    url: string;
-    healthUrl: string;
-    token: string;
-    enableAgentTools: boolean;
-    templateShortcuts: FolioTemplateShortcut[];
-    canvas?: FolioCanvasSettings;
-  },
+  values: FolioSettingsValues,
   revision: string,
 ) => Promise<boolean>;

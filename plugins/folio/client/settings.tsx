@@ -9,10 +9,12 @@ import {
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
-import { CanvasTakeoverSettings } from "./canvas-takeover.js";
+import { useEffect, useState } from "react";
+import { useCanvasState } from "./canvas/storage-generation.js";
+import { CanvasLocalSettingsSection } from "./canvas-settings.js";
 import { Pressable, Text, View } from "react-native";
 import {
+  buildFolioSettingsSavePayload,
   folioCreateMetaRpc,
   folioSettings,
   type FolioProject,
@@ -36,17 +38,11 @@ import {
   toggleShortcutEnabled,
   upsertShortcut,
 } from "./template-shortcuts-logic.js";
+import type { FolioSettingsFormValues } from "./canvas-settings-logic.js";
 
 const MANUAL_TEMPLATE_OPTION = "__manual__";
 
-type SettingsValues = {
-  url: string;
-  healthUrl: string;
-  token: string;
-  enableAgentTools: boolean;
-  templateShortcuts: FolioTemplateShortcut[];
-  canvas?: Parameters<SaveFolioSettings>[0]["canvas"];
-};
+type SettingsValues = FolioSettingsFormValues;
 
 function ShortcutEditorCard({
   draft,
@@ -277,6 +273,7 @@ function SettingsForm({
 
   const [draft, setDraft] = useState<SettingsValues>(values);
   const [tokenEpoch, setTokenEpoch] = useState(0);
+  const [cardEpoch, setCardEpoch] = useState(0);
   const [typedToken, setTypedToken] = useState<string | null>(null);
   const [editing, setEditing] = useState<FolioTemplateShortcut | null>(null);
   const [editingIsNew, setEditingIsNew] = useState(false);
@@ -286,6 +283,23 @@ function SettingsForm({
   const [shortcutError, setShortcutError] = useState("");
   const [notice, setNotice] = useState("");
   const [localError, setLocalError] = useState("");
+  const [baseline, setBaseline] = useState(values);
+  const settingsChanged = baseline.url !== values.url || baseline.healthUrl !== values.healthUrl ||
+    baseline.token !== values.token || baseline.enableAgentTools !== values.enableAgentTools || (
+      baseline.templateShortcuts !== values.templateShortcuts &&
+      JSON.stringify(baseline.templateShortcuts) !== JSON.stringify(values.templateShortcuts)
+    );
+  useEffect(() => {
+    if (!settingsChanged) return;
+    setBaseline(values);
+    setDraft(values);
+    setTypedToken(null);
+    setEditing(null);
+    setShortcutNotice("");
+    setShortcutError("");
+    setEditorError("");
+    setCardEpoch((epoch) => epoch + 1);
+  }, [settingsChanged, values]);
 
   const meta = metaQuery.data?.meta;
   const readyMeta = meta?.state === "ready" ? meta : null;
@@ -342,6 +356,7 @@ function SettingsForm({
   };
 
   const submit = async () => {
+    if (saving || settingsChanged) return;
     setNotice("");
     setLocalError("");
     const parsed = validateSettingsDraft({ url: draft.url, healthUrl: draft.healthUrl, token: typedToken ?? "" });
@@ -370,18 +385,26 @@ function SettingsForm({
       tokenEdited: typedToken !== null,
     });
     const saved = await save(
-      {
-        ...values,
+      buildFolioSettingsSavePayload(values, {
         url: parsed.url,
         healthUrl: parsed.healthUrl,
         token: decision.token,
         enableAgentTools: draft.enableAgentTools,
         templateShortcuts: checkedShortcuts.items,
-      },
+      }),
       revision,
     );
     if (!saved) return;
     setTypedToken(null);
+    setCardEpoch((epoch) => epoch + 1);
+    setDraft((current) => ({
+      ...current,
+      url: parsed.url,
+      healthUrl: parsed.healthUrl,
+      token: decision.token,
+      enableAgentTools: draft.enableAgentTools,
+      templateShortcuts: checkedShortcuts.items,
+    }));
     setShortcutNotice("");
     setShortcutError("");
     setNotice(decision.cleared ? SITE_TOKEN_CLEARED : "已保存。插件不会启动或停止 Folio，也不会把令牌写进日志。");
@@ -408,7 +431,7 @@ function SettingsForm({
         title="Folio"
         info="只保存站点地址、可选的健康检查地址和可选的访问令牌。令牌是 Folio admin 权限。Paseo 0.19.1 没有只写密钥存储，连上这个守护进程的客户端可以经设置读回。插件不启停 Folio，也不读数据目录或口令文件。"
       >
-        <SettingsCard>
+        <SettingsCard key={`folio-settings-${cardEpoch}`}>
           <SettingsInput
             label="Folio 地址"
             hint="留空则依次使用 FOLIO_PLUGIN_URL、FOLIO_BASE_URL 和本机 Folio 配置里的 baseUrl，最后才是 http://127.0.0.1:47321。只接受不含用户名、密码、查询参数或片段的 http:// 或 https:// 地址。"
@@ -701,6 +724,7 @@ function SettingsForm({
 
 export function FolioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(folioSettings);
+  const canvasState = useCanvasState();
   if (settings.status === "loading") {
     return (
       <SettingsSection title="Folio">
@@ -728,10 +752,18 @@ export function FolioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       </SettingsSection>
     );
   }
+  if (canvasState?.invalidSettings) {
+    return (
+      <SettingsSection title="Folio">
+        <SettingsCard>
+          <SettingsRow label="设置无法读取" error={canvasState.storageError ?? undefined} />
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
   return (
     <>
     <SettingsForm
-      key={settings.revision}
       values={settings.values}
       revision={settings.revision}
       save={settings.save}
@@ -740,8 +772,15 @@ export function FolioSettingsScreen({ theme, layout }: PluginSurfaceProps) {
       theme={theme}
       layout={layout}
     />
-    <CanvasTakeoverSettings theme={theme} canvas={settings.values.canvas} saving={settings.saving}
-      onSave={(canvas) => settings.save({ ...settings.values, canvas }, settings.revision)} />
+    <CanvasLocalSettingsSection
+      values={settings.values}
+      revision={settings.revision}
+      save={settings.save}
+      saveError={settings.saveError}
+      saving={settings.saving}
+      theme={theme}
+      layout={layout}
+    />
     {settings.values.templateShortcuts.some((item) => conflictsWithCanvasTool(item.toolName)) ? (
       <SettingsSection title="画布工具名冲突">
         <SettingsRow label="保留旧快捷映射" hint="与内置画布重名的 Agent 工具及其提示不再注入；已有斜杠命令仍可用。" />

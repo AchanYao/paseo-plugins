@@ -67,6 +67,7 @@ import {
 } from "./create-panel-state.js";
 import { handoffLaunchStore } from "./handoff-draft.js";
 import {
+  captureHandoffPreflightStorage,
   changeHandoffSelectionVersion,
   formatHandoffProblem,
   formatHandoffSourceShort,
@@ -76,6 +77,7 @@ import {
   handoffFooterCountLabel,
   handoffOperationCanStartNew,
   handoffPreflightQueryKey,
+  handoffPreflightStorageGeneration,
   handoffSelectionSignature,
   handoffStartIntentLabel,
   matchHandoffPreflight,
@@ -89,6 +91,7 @@ import {
   resolveHandoffSubmitState,
   sameHandoffSource,
   selectionFromLaunch,
+  shouldClearHandoffSelectionsOnCanvasChange,
   shouldClearPersistedHandoffSubmission,
   sortHandoffSelections,
   toggleHandoffNotes,
@@ -104,6 +107,7 @@ import {
   HandoffSection,
 } from "./handoff-section.js";
 import { FolioTaskCardView } from "./task-card.js";
+import { getCanvasStorageGate, useCanvasState } from "./canvas/storage-generation.js";
 
 function AttachCandidateChip({
   agentId,
@@ -231,6 +235,9 @@ export function FolioCreatePanel({
   const retryHandoffUploadsRpc = useRpc(canvasHandoffRetryUploadsRpc);
   const startHandoffRpc = useRpc(canvasHandoffStartRpc);
   const abandonHandoffRpc = useRpc(canvasHandoffAbandonRpc);
+  const canvasState = useCanvasState();
+  const handoffStorageGeneration =
+    canvasState?.state === "ready" ? canvasState.storageGeneration : "";
   const queryClient = useQueryClient();
   const workspace = useWorkspace(workspaceId);
   const workspacePath = workspace?.directory ?? "";
@@ -271,10 +278,11 @@ export function FolioCreatePanel({
   const initialSelectionDraft =
     initialSelectionTransition.mode === "apply-draft" ? initialSelectionTransition.draft : null;
   const initialLaunchCandidate = peekCanvasLaunch(canvasDraftId);
-  const initialCanvasLaunch = initialSelectionDraft || readPersistedHandoffSubmission(tab.state)
+  const initialLaunchForForm = initialSelectionDraft || readPersistedHandoffSubmission(tab.state)
     ? null : initialLaunchCandidate;
+  const initialCanvasLaunch = initialLaunchForForm?.storageGeneration === handoffStorageGeneration ? initialLaunchForForm : null;
   const initialPendingInput: PendingPanelInput | null =
-    initialLaunchCandidate && !initialCanvasLaunch
+    initialLaunchCandidate && initialLaunchCandidate.storageGeneration === handoffStorageGeneration && !initialLaunchForForm
       ? { kind: "canvas", launch: initialLaunchCandidate }
       : null;
 
@@ -308,13 +316,13 @@ export function FolioCreatePanel({
     () => (initialSelectionDraft ? initialSelectionDraft.source : null),
   );
   const [initialHandoffLaunch] = useState<CanvasHandoffLaunchDraft | null>(() =>
-    initialCanvasLaunch,
+    initialLaunchCandidate,
   );
   const [title, setTitle] = useState(() =>
     initialSelectionDraft
       ? initialSelectionDraft.title
-      : initialCanvasLaunch
-        ? initialCanvasLaunch.card.title
+      : initialLaunchForForm
+        ? initialLaunchForForm.card.title
         : "",
   );
   const [description, setDescription] = useState(() =>
@@ -383,6 +391,36 @@ export function FolioCreatePanel({
           }
         : null,
   );
+  const canvasGateRef = useRef({
+    ready: handoffStorageGeneration !== "",
+    storageGeneration: handoffStorageGeneration,
+    known: canvasState !== null,
+  });
+  useEffect(() => {
+    const next = {
+      ready: handoffStorageGeneration !== "",
+      storageGeneration: handoffStorageGeneration,
+      known: canvasState !== null,
+    };
+    const previous = canvasGateRef.current;
+    if (
+      previous.ready === next.ready &&
+      previous.storageGeneration === next.storageGeneration &&
+      previous.known === next.known
+    ) {
+      return;
+    }
+    canvasGateRef.current = next;
+    if (!shouldClearHandoffSelectionsOnCanvasChange(previous, next)) return;
+    setHandoffSelections([]);
+    setHandoffSourceFromLaunch(false);
+    setHandoffPickerOpen(false);
+    setHandoffPickerEdits({});
+    setPendingPanelInput((current) => (current?.kind === "canvas" ? null : current));
+    setHandoffStaleMessage("");
+    setHandoffPreflightGeneration((value) => value + 1);
+    setHandoffPickerGeneration((value) => value + 1);
+  }, [handoffStorageGeneration, canvasState]);
 
   const panelHasFormEdits = (): boolean =>
     Boolean(title.trim()) ||
@@ -463,6 +501,11 @@ export function FolioCreatePanel({
     launch: CanvasHandoffLaunchDraft,
     options?: { forceTitle?: boolean },
   ) => {
+    const gate = getCanvasStorageGate();
+    if (!gate.ready || gate.storageGeneration !== launch.storageGeneration) {
+      setPendingPanelInput(null);
+      return;
+    }
     if (activeDraftId || lockedSelection !== null) {
       if (activeDraftId) selectionDraftStore.consume(activeDraftId);
       setActiveDraftId(null);
@@ -500,6 +543,7 @@ export function FolioCreatePanel({
       if (revisionLaunch) {
         handledLaunchIdsRef.current.add(canvasDraftId);
         handoffLaunchStore.consume(canvasDraftId);
+        if (revisionLaunch.storageGeneration !== handoffStorageGeneration) revisionLaunch = null;
       }
     }
     const incomingDraft =
@@ -605,7 +649,11 @@ export function FolioCreatePanel({
   const hasHandoffAttachments = sortedHandoffSelections.length > 0;
 
   const handoffPreflightEnabled =
-    handoffSource !== null && hasHandoffAttachments && handoffOperation === null;
+    handoffSource !== null &&
+    hasHandoffAttachments &&
+    handoffOperation === null &&
+    handoffStorageGeneration !== "" &&
+    canvasGateRef.current.storageGeneration === handoffStorageGeneration;
   const handoffPreflightQuery = useQuery({
     queryKey: handoffPreflightQueryKey({
       hostId: host.id,
@@ -618,33 +666,41 @@ export function FolioCreatePanel({
       configRevision: folioConfigRevision,
       siteUrl: handoffSiteUrl,
       apiUrl: handoffApiUrl,
+      storageGeneration: handoffStorageGeneration,
     }),
-    queryFn: () => {
+    queryFn: async () => {
       if (!handoffSource) throw new Error("缺少来源对话。");
-      return loadHandoffPreflight({
+      const requestStorageGeneration = handoffStorageGeneration;
+      const result = await loadHandoffPreflight({
         workspaceId: handoffSource.workspaceId,
         agentId: handoffSource.agentId,
         preflightGeneration: handoffPreflightGeneration,
         selections: sortedHandoffSelections,
+        storageGeneration: requestStorageGeneration,
       });
+      return captureHandoffPreflightStorage(result, requestStorageGeneration);
     },
     enabled: handoffPreflightEnabled,
     retry: false,
   });
 
-  const handoffCandidatesEnabled = handoffPickerOpen && handoffSource !== null;
+  const handoffCandidatesEnabled =
+    handoffPickerOpen && handoffSource !== null && handoffStorageGeneration !== "" &&
+    canvasGateRef.current.storageGeneration === handoffStorageGeneration;
   const handoffCandidatesQuery = useQuery({
     queryKey: handoffCandidatesQueryKey({
       hostId: host.id,
       sourceHostId: handoffSource?.hostId ?? "",
       workspaceId: handoffSource?.workspaceId ?? workspaceId,
       agentId: handoffSource?.agentId ?? "",
+      storageGeneration: handoffStorageGeneration,
     }),
     queryFn: () => {
       if (!handoffSource) throw new Error("缺少来源对话。");
       return loadHandoffCandidates({
         workspaceId: handoffSource.workspaceId,
         agentId: handoffSource.agentId,
+        storageGeneration: handoffStorageGeneration,
       });
     },
     enabled: handoffCandidatesEnabled,
@@ -652,7 +708,11 @@ export function FolioCreatePanel({
   });
 
   const pickerPreflightEnabled =
-    handoffPickerOpen && handoffSource !== null && pickerSortedSelections.length > 0;
+    handoffPickerOpen &&
+    handoffSource !== null &&
+    pickerSortedSelections.length > 0 &&
+    handoffStorageGeneration !== "" &&
+    canvasGateRef.current.storageGeneration === handoffStorageGeneration;
   const pickerPreflightQuery = useQuery({
     queryKey: handoffPreflightQueryKey({
       hostId: host.id,
@@ -665,15 +725,19 @@ export function FolioCreatePanel({
       configRevision: folioConfigRevision,
       siteUrl: handoffSiteUrl,
       apiUrl: handoffApiUrl,
+      storageGeneration: handoffStorageGeneration,
     }),
-    queryFn: () => {
+    queryFn: async () => {
       if (!handoffSource) throw new Error("缺少来源对话。");
-      return loadHandoffPreflight({
+      const requestStorageGeneration = handoffStorageGeneration;
+      const result = await loadHandoffPreflight({
         workspaceId: handoffSource.workspaceId,
         agentId: handoffSource.agentId,
         preflightGeneration: handoffPickerGeneration,
         selections: pickerSortedSelections,
+        storageGeneration: requestStorageGeneration,
       });
+      return captureHandoffPreflightStorage(result, requestStorageGeneration);
     },
     enabled: pickerPreflightEnabled,
     retry: false,
@@ -691,6 +755,7 @@ export function FolioCreatePanel({
       data: handoffPreflightQuery.data,
       source: handoffSource,
       generation: handoffPreflightGeneration,
+      storageGeneration: handoffStorageGeneration,
     });
   }, [
     handoffPreflightEnabled,
@@ -698,6 +763,7 @@ export function FolioCreatePanel({
     handoffPreflightQuery.data,
     handoffSource,
     handoffPreflightGeneration,
+    handoffStorageGeneration,
   ]);
   const handoffPreflight = handoffPreflightMatch.state === "ready" ? handoffPreflightMatch.preflight : null;
   const handoffPreflightProblemState =
@@ -721,6 +787,7 @@ export function FolioCreatePanel({
       data: pickerPreflightQuery.data,
       source: handoffSource,
       generation: handoffPickerGeneration,
+      storageGeneration: handoffStorageGeneration,
     });
   }, [
     pickerPreflightEnabled,
@@ -728,6 +795,7 @@ export function FolioCreatePanel({
     pickerPreflightQuery.data,
     handoffSource,
     handoffPickerGeneration,
+    handoffStorageGeneration,
   ]);
   const pickerPreflight =
     pickerPreflightMatch.state === "ready" ? pickerPreflightMatch.preflight : null;
@@ -936,12 +1004,15 @@ export function FolioCreatePanel({
     sortedHandoffSelections.some(
       (item) => resolveHandoffCardBlock(item, handoffEvaluations[item.cardId]).blocked,
     );
+  const handoffPreflightStorage = handoffPreflightStorageGeneration(handoffPreflight);
   const handoffSubmitCheck = resolveHandoffSubmitState({
     source: handoffSource,
     selections: sortedHandoffSelections,
     preflight: handoffPreflight,
     preflightProblem: handoffPreflightProblem,
     expectedPreflightGeneration: handoffPreflightGeneration,
+    expectedStorageGeneration: handoffStorageGeneration,
+    preflightStorageGeneration: handoffPreflightStorage,
     title,
     attachEnabled: attachState.enabled,
     pendingLaunch: pendingPanelInput !== null,
@@ -1063,6 +1134,7 @@ export function FolioCreatePanel({
   };
 
   const applyHandoffPicker = () => {
+    if (!handoffStorageGeneration || getCanvasStorageGate().storageGeneration !== handoffStorageGeneration) return;
     const next = sortHandoffSelections(Object.values(handoffPickerEdits)).map((item) => {
       const count = pickerEvaluations[item.cardId]?.openNoteCount;
       return item.includeNotes && count === 0 ? { ...item, includeNotes: false } : item;
@@ -1300,8 +1372,15 @@ export function FolioCreatePanel({
 
   const retryHandoffUploads = () => {
     if (!handoffOperation) return;
+    if (!handoffStorageGeneration) {
+      setSubmitError("本地画布已停用或不可用，未发送补传请求；仍可核对原任务。");
+      return;
+    }
     const handoffId = handoffOperation.handoffId;
-    void runHandoffOperation("正在补传附件…", () => retryHandoffUploadsRpc({ handoffId }));
+    const storageGeneration = handoffStorageGeneration;
+    void runHandoffOperation("正在补传附件…", () =>
+      retryHandoffUploadsRpc({ handoffId, storageGeneration }),
+    );
   };
   const retryHandoffStart = () => {
     if (!handoffOperation) return;
@@ -1460,6 +1539,8 @@ export function FolioCreatePanel({
         preflight: handoffPreflight,
         preflightProblem: handoffPreflightProblem,
         expectedPreflightGeneration: handoffPreflightGeneration,
+        expectedStorageGeneration: handoffStorageGeneration,
+        preflightStorageGeneration: handoffPreflightStorageGeneration(handoffPreflight),
         title: parsed.values.title,
         attachEnabled: attachState.enabled,
         pendingLaunch: pendingPanelInput !== null,
@@ -1476,6 +1557,15 @@ export function FolioCreatePanel({
         setSubmitError("正在核对所选版本，请稍候。");
         return;
       }
+      const confirmedStorageGeneration = handoffPreflightStorageGeneration(handoffPreflight);
+      if (
+        !confirmedStorageGeneration ||
+        confirmedStorageGeneration !== handoffStorageGeneration ||
+        getCanvasStorageGate().storageGeneration !== confirmedStorageGeneration
+      ) {
+        setSubmitError("本地画布存储目录或状态已变更，请重新核对后再提交。");
+        return;
+      }
       const clientSubmissionId = newClientSubmissionId();
       handoffInFlightRef.current = true;
       persistHandoffSubmission({ clientSubmissionId });
@@ -1486,7 +1576,8 @@ export function FolioCreatePanel({
         const response = await submitHandoff({
           clientSubmissionId,
           source: { workspaceId: handoffSource.workspaceId, agentId: handoffSource.agentId },
-          preflightGeneration: handoffPreflightGeneration,
+          preflightGeneration: handoffPreflight.preflightGeneration,
+          storageGeneration: confirmedStorageGeneration,
           expectedSiteUrl: handoffSiteUrl,
           expectedApiUrl: handoffApiUrl,
           createInput: {
@@ -1517,8 +1608,19 @@ export function FolioCreatePanel({
           if (activeDraftId) selectionDraftStore.consume(activeDraftId);
           setActiveDraftId(null);
           void queryClient.invalidateQueries({ queryKey: ["folio", "board"] });
-        } else if (response && response.state === "snapshot_changed") {
+        } else if (
+          response &&
+          (response.state === "snapshot_changed" || response.state === "storage_changed")
+        ) {
           persistHandoffSubmission(null);
+          if (response.state === "storage_changed") {
+            setHandoffSelections([]);
+            setHandoffPickerOpen(false);
+            setHandoffPickerEdits({});
+            setPendingPanelInput((current) =>
+              current?.kind === "canvas" ? null : current,
+            );
+          }
           setHandoffStaleMessage(formatHandoffProblem(response));
           bumpHandoffPreflight();
         } else if (response && typeof response.state === "string" && response.state !== "pending_check") {

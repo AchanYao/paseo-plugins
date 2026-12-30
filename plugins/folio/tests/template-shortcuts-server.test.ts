@@ -323,14 +323,15 @@ describe("server contribute integration", () => {
       token: "tok",
       enableAgentTools: true,
       templateShortcuts: [SHORTCUT],
+      canvas: { enabled: true, enableAgentTools: true, allowFolioStageAgents: true, storageDir: "" },
     };
     const listeners = new Set<(state: unknown) => void>();
     const handlers = new Map<string, (...args: unknown[]) => unknown>();
     const hooks = new Map<string, (...args: unknown[]) => unknown>();
 
     const stop = contribute({
-      registerSettings: () => ({
-        read: async () => ({ status: "ready", revision: "1", values: settingsValues }),
+      registerSettings: ({ schema }: { schema: { parse(value: unknown): unknown } }) => ({
+        read: async () => ({ status: "ready", revision: "1", values: schema.parse(settingsValues) }),
         subscribe: (listener: (state: unknown) => void) => {
           listeners.add(listener);
           return () => listeners.delete(listener);

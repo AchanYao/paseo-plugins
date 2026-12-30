@@ -34,6 +34,7 @@ interface Binding {
   taskId: string;
   initialRunId: string;
   storageGeneration: string;
+  storageRoot: string;
   base: string;
   token: string;
   revision: number;
@@ -74,7 +75,7 @@ export class StageCanvasExports {
 
   get revision(): number { return this.bindingRevision; }
 
-  record(request: PluginSessionOpenRequest, hostId: string, storageGeneration: string, allowed: boolean) {
+  record(request: PluginSessionOpenRequest, hostId: string, storageGeneration: string, storageRoot: string, allowed: boolean) {
     if (request.purpose !== "interactive" || request.background) return;
     this.close(request.agentId);
     if (!allowed || !hostId || !request.workspaceId || request.workspaceId.startsWith("cwd_")) return;
@@ -87,7 +88,7 @@ export class StageCanvasExports {
     if (request.env.FOLIO_TASK_ID && taskId.data !== request.env.FOLIO_TASK_ID) return;
     const binding = {
       agentId: request.agentId, workspaceId: request.workspaceId, hostId, taskId: taskId.data,
-      initialRunId: runId.data, storageGeneration, base: base.url, token, revision: ++this.bindingRevision,
+      initialRunId: runId.data, storageGeneration, storageRoot, base: base.url, token, revision: ++this.bindingRevision,
       active: new AbortController(),
     };
     this.bindings.set(request.agentId, binding);
@@ -122,7 +123,9 @@ export class StageCanvasExports {
       !stageRunIdSchema.safeParse(input.expectedRunId).success) {
       return Promise.resolve(refused("缺少原会话的有效阶段绑定，未发送。"));
     }
-    const key = JSON.stringify([input.hostId, binding.storageGeneration, input.agentId, input.taskId, input.expectedRunId, input.cardId, input.version, input.assetId]);
+    // Admission expires with each storage generation. A lost receipt for the same
+    // physical source and round must still block a second POST after re-opening.
+    const key = JSON.stringify([input.hostId, binding.base, binding.storageRoot, input.agentId, input.taskId, input.expectedRunId, input.cardId, input.version, input.assetId]);
     const existing = this.operations.get(key);
     if (existing) return existing.result;
     if (this.operations.size >= MAX_OPERATIONS) {
@@ -189,7 +192,7 @@ export class StageCanvasExports {
       if (!stillCurrent() || !await input.checkOwner()) return refused("画布不属于当前绑定会话，未发送。");
       if (!stillCurrent()) return refused("阶段已失效或请求已取消，未发送。");
       const payload = await input.prepare();
-      if (!stillCurrent()) return refused("阶段绑定或授权已变，未发送。");
+      if (!stillCurrent() || !await input.checkOwner() || !stillCurrent()) return refused("阶段绑定或授权已变，未发送。");
       const digest = createHash("sha256").update(payload.bytes).digest("hex");
       const historical = runResponse.safeParse(await get(`/runs/${encodeURIComponent(input.expectedRunId)}`));
       if (!stillCurrent()) return refused("阶段绑定或授权已变，未发送。");

@@ -1,7 +1,7 @@
 {
   "id": "folio",
   "name": "Folio",
-  "description": "Review Folio tasks and keep interactive Canvas drafts locally, with explicit version handoff to Folio.",
+  "description": "Review Folio tasks and keep interactive Canvas drafts locally with ordinary local Canvas settings and explicit version handoff to Folio.",
   "requirements": {
     "paseo": ">=0.22.1"
   }

@@ -302,6 +302,8 @@ export function resolveHandoffSubmitState(input: {
   preflight: HandoffPreflightReady | null;
   preflightProblem: string;
   expectedPreflightGeneration: number;
+  expectedStorageGeneration: string;
+  preflightStorageGeneration: string;
   title: string;
   attachEnabled: boolean;
   pendingLaunch: boolean;
@@ -326,6 +328,13 @@ export function resolveHandoffSubmitState(input: {
   if (!input.title.trim()) return { ok: false, message: "请填写任务标题。" };
   if (input.preflightProblem) return { ok: false, message: input.preflightProblem };
   if (!input.preflight) return { ok: false, message: "正在核对所选版本，请稍候。" };
+  if (
+    !input.expectedStorageGeneration ||
+    !input.preflightStorageGeneration ||
+    input.expectedStorageGeneration !== input.preflightStorageGeneration
+  ) {
+    return { ok: false, message: "本地画布存储目录或状态已变更，请重新核对后再提交。" };
+  }
   if (
     input.preflight.preflightGeneration !== input.expectedPreflightGeneration ||
     input.preflight.source.workspaceId !== input.source.workspaceId ||
@@ -353,14 +362,41 @@ export type HandoffPreflightMatch =
   | { state: "ready"; preflight: HandoffPreflightReady }
   | { state: "problem"; problem: CanvasHandoffProblem };
 
+type CapturedHandoffPreflight = CanvasHandoffPreflight & {
+  clientStorageGeneration?: unknown;
+};
+
+/** Attach the local storage generation that was actually queried to a preflight result. */
+export function captureHandoffPreflightStorage(
+  data: CanvasHandoffPreflight,
+  storageGeneration: string,
+): CanvasHandoffPreflight {
+  return { ...data, clientStorageGeneration: storageGeneration } as CapturedHandoffPreflight;
+}
+
+/** Read the captured local storage generation from a confirmed preflight result. */
+export function handoffPreflightStorageGeneration(
+  preflight: HandoffPreflightReady | null,
+): string {
+  const value = (preflight as CapturedHandoffPreflight | null)?.clientStorageGeneration;
+  return typeof value === "string" ? value : "";
+}
+
 export function matchHandoffPreflight(input: {
   data: unknown;
   source: CanvasHandoffLaunchSource | null;
   generation: number;
+  storageGeneration?: string;
 }): HandoffPreflightMatch {
   if (!input.source) return { state: "idle" };
-  const data = input.data as CanvasHandoffPreflight | undefined;
+  const data = input.data as CapturedHandoffPreflight | undefined;
   if (!data) return { state: "loading" };
+  if (
+    input.storageGeneration !== undefined &&
+    data.clientStorageGeneration !== input.storageGeneration
+  ) {
+    return { state: "loading" };
+  }
   if (data.state !== "ready") {
     return { state: "problem", problem: data };
   }
@@ -372,6 +408,25 @@ export function matchHandoffPreflight(input: {
     return { state: "loading" };
   }
   return { state: "ready", preflight: data };
+}
+
+export type HandoffCanvasGate = {
+  ready: boolean;
+  storageGeneration: string;
+  known?: boolean;
+};
+
+/** Ready-to-unready or generation changes invalidate picked versions, notes, and pending confirmations. */
+export function shouldClearHandoffSelectionsOnCanvasChange(
+  previous: HandoffCanvasGate,
+  next: HandoffCanvasGate,
+): boolean {
+  if (previous.ready) {
+    if (!next.ready) return true;
+    return previous.storageGeneration !== next.storageGeneration;
+  }
+  // A loaded non-ready state replaces the initial "not loaded yet" state with a stale selection.
+  return previous.known === false && next.known === true && !next.ready;
 }
 
 export function formatHandoffProblem(problem: { state: string; message?: string }): string {
@@ -394,6 +449,8 @@ export function formatHandoffProblem(problem: { state: string; message?: string 
       return "Folio 站点或身份已变更，本次交接已停止。未自动改用新站点。";
     case "snapshot_changed":
       return "所选版本或未解决意见已变更，请重新核对后再提交。";
+    case "storage_changed":
+      return "本地画布存储目录或状态已变更，请重新选择并核对后再提交。";
     case "not_found":
       return "未找到该交接记录。";
     default:
@@ -744,6 +801,7 @@ export function handoffCandidatesQueryKey(input: {
   sourceHostId: string;
   workspaceId: string;
   agentId: string;
+  storageGeneration: string;
 }): readonly unknown[] {
   return [
     "folio",
@@ -752,6 +810,7 @@ export function handoffCandidatesQueryKey(input: {
     input.sourceHostId,
     input.workspaceId,
     input.agentId,
+    input.storageGeneration,
   ];
 }
 
@@ -774,6 +833,7 @@ export function handoffPreflightQueryKey(input: {
   configRevision?: string;
   siteUrl?: string;
   apiUrl?: string;
+  storageGeneration: string;
 }): readonly unknown[] {
   return [
     "folio",
@@ -788,5 +848,6 @@ export function handoffPreflightQueryKey(input: {
     input.configRevision ?? "",
     input.siteUrl ?? "",
     input.apiUrl ?? "",
+    input.storageGeneration,
   ];
 }
