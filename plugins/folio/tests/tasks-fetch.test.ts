@@ -97,7 +97,7 @@ describe("loadFolioBoard", () => {
   it("probes health without a token, then reads tasks and inbox with the bearer token", async () => {
     const { calls, result } = board({
       savedUrl: "http://127.0.0.1:47321",
-      env: { FOLIO_PLUGIN_TOKEN: `  ${TOKEN}  ` },
+      env: { FOLIO_PLUGIN_URL: "http://127.0.0.1:47321", FOLIO_PLUGIN_TOKEN: `  ${TOKEN}  ` },
       readFile: () => Promise.reject(new Error("should not read config")),
     });
     const loaded = await result;
@@ -146,7 +146,7 @@ describe("loadFolioBoard", () => {
     const { calls, result } = board({
       savedUrl: "http://127.0.0.1:47321",
       savedToken: saved.token,
-      env: { FOLIO_PLUGIN_TOKEN: TOKEN, FOLIO_TOKEN: "env-folio" },
+      env: { FOLIO_PLUGIN_URL: "http://127.0.0.1:47321", FOLIO_PLUGIN_TOKEN: TOKEN, FOLIO_TOKEN: "env-folio" },
       readFile: () => Promise.reject(new Error("should not read config")),
     });
     await expect(result).resolves.toMatchObject({ tasks: { state: "ready" } });

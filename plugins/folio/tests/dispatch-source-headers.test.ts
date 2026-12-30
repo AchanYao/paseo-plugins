@@ -102,12 +102,6 @@ function baseAccess(fetchImpl: FetchLike, overrides: Partial<AccessInput> = {}):
   };
 }
 
-function noopWakeService() {
-  return {
-    registerWatch: async () => ({ registered: false, note: "test" }),
-  };
-}
-
 function createServerCreateFn(fetchImpl: FetchLike, daemonPaseo: unknown) {
   return async (input: FolioCreateTaskInput, signal?: AbortSignal) => {
     const enriched = applyHostIdentity(input, await readHostIdentity(daemonPaseo));
@@ -115,7 +109,6 @@ function createServerCreateFn(fetchImpl: FetchLike, daemonPaseo: unknown) {
       {
         createTask: (taskInput, reqSignal) =>
           createFolioTask({ ...baseAccess(fetchImpl), input: taskInput, signal: reqSignal }),
-        wakeService: noopWakeService(),
       },
       enriched,
       { signal, paseo: null, trustedToolCaller: false },
@@ -415,7 +408,6 @@ describe("all 5 creation entry points propagate source headers end-to-end", () =
           {
             createTask: (taskInput, reqSignal) =>
               createFolioTask({ ...baseAccess(fetchImpl), input: taskInput, signal: reqSignal }),
-            wakeService: noopWakeService(),
           },
           input,
           { signal, paseo: null, trustedToolCaller: true },

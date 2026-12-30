@@ -30,7 +30,7 @@ export function selectToken(input: {
   return null;
 }
 
-export function matchingConfigToken(value: unknown, url: string, healthUrl: string): string | null {
+export function matchingConfigToken(value: unknown, _url: string, healthUrl: string): string | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   // Parsed JSON object. Arrays and null are already rejected.
   const record = value as Record<string, unknown>;
@@ -38,6 +38,7 @@ export function matchingConfigToken(value: unknown, url: string, healthUrl: stri
   if (!token || typeof record.baseUrl !== "string") return null;
   const base = normalizeFolioUrl(record.baseUrl, "baseUrl");
   if (!base.ok) return null;
-  if (base.url !== url && base.url !== healthUrl) return null;
+  // Always pair personal-config tokens with the actual API destination (`healthUrl`), never display-only `url`.
+  if (base.url !== healthUrl) return null;
   return token;
 }

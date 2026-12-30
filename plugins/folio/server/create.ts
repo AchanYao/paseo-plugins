@@ -20,6 +20,17 @@ import {
   MISSING_RUN_MESSAGE,
   validateAttachPrecheck,
 } from "./attach-session.js";
+import {
+  activateCreationWatchOnce,
+  buildCreationWatchIntent,
+  checkTokenCreationWatchPermission,
+  hasContradictoryTaskEvidence,
+  OLD_SITE_WAKE_NOTE,
+  resolveInitialCreationWatchOutcome,
+  type CreationWatchIntent,
+  type CreationWatchOutcome,
+  type VerifiedCreationWatchSource,
+} from "./creation-watch.js";
 import type { FetchLike } from "./probe.js";
 
 export const FOLIO_SOURCE_SERVER_HEADER = "x-folio-source-server-id";
@@ -78,7 +89,7 @@ export type AccessInput = {
 type CallResult =
   | { kind: "ok"; body: unknown }
   | { kind: "redirect" }
-  | { kind: "status"; status: number; code: string; message: string }
+  | { kind: "status"; status: number; code: string; message: string; body?: unknown }
   | { kind: "network" }
   | { kind: "timeout" }
   | { kind: "aborted" }
@@ -201,7 +212,7 @@ async function callJson(input: {
   }
   if (input.okStatuses.includes(response.status)) return { kind: "ok", body };
   const details = errorDetails(body);
-  return { kind: "status", status: response.status, code: details.code, message: details.message };
+  return { kind: "status", status: response.status, code: details.code, message: details.message, body };
 }
 
 function classifyFailure(call: Exclude<CallResult, { kind: "ok" }>, context: "meta" | "create"): { state: string; message: string } {
@@ -462,7 +473,12 @@ export async function loadFolioCreateMeta(input: AccessInput): Promise<{ site: F
   return { site: access.site, meta };
 }
 
-export async function createFolioTask(input: AccessInput & { input: FolioCreateTaskInput }): Promise<{ site: FolioStatus; result: FolioCreateTaskResult }> {
+export async function createFolioTask(
+  input: AccessInput & {
+    input: FolioCreateTaskInput;
+    creationWatch?: VerifiedCreationWatchSource;
+  },
+): Promise<{ site: FolioStatus; result: FolioCreateTaskResult }> {
   const title = input.input.title.trim();
   if (!title) return failUnavailable(input, problem("invalid_input", "标题不能为空。"));
   if (title.length > 160) return failUnavailable(input, problem("invalid_input", "标题不能超过 160 字。"));
@@ -546,6 +562,47 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
   if (input.input.templateId !== undefined) body.templateId = input.input.templateId.trim();
   if (attachBuilt) body.attachSession = attachBuilt.payload;
 
+  let attachedIntent: CreationWatchIntent | null = null;
+  let precheckWakeOutcome: CreationWatchOutcome | null = null;
+  if (input.creationWatch) {
+    const siteId = access.site.siteId?.trim() ?? "";
+    const supportsHandoff =
+      Boolean(siteId) &&
+      typeof access.site.capabilities?.sessionWatchHandoff === "number" &&
+      access.site.capabilities.sessionWatchHandoff >= 1;
+    if (!supportsHandoff) {
+      precheckWakeOutcome = {
+        wakeRegistered: false,
+        wakeStatus: "not_registered",
+        wakeNote: OLD_SITE_WAKE_NOTE,
+      };
+    } else {
+      const perm = await checkTokenCreationWatchPermission({
+        healthUrl: access.site.healthUrl,
+        token: access.token,
+        fetchImpl,
+        timeoutMs: Math.min(timeoutMs, 3_000),
+        signal: input.signal,
+        now: input.now,
+      });
+      if (perm.status === "allowed") {
+        attachedIntent = buildCreationWatchIntent({
+          siteId,
+          serverId: input.creationWatch.serverId,
+          paseoAgentId: input.creationWatch.paseoAgentId,
+          connectionId: input.creationWatch.connectionId,
+        });
+        body.creationWatchIntent = attachedIntent;
+      } else {
+        precheckWakeOutcome = {
+          wakeRegistered: false,
+          wakeStatus: "not_registered",
+          wakeNote: perm.note,
+        };
+      }
+    }
+  }
+
   const extraHeaders = buildDispatchSourceHeaders(input.input);
   const timing = requestSignal({ timeoutMs, external: input.signal });
   try {
@@ -562,6 +619,15 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
       canceled: timing.canceled,
     });
     if (call.kind !== "ok") {
+      if (call.kind === "status" && hasContradictoryTaskEvidence(call.body)) {
+        return {
+          site: access.site,
+          result: problem(
+            "unexpected",
+            "Folio 返回了包含任务信息的矛盾错误响应，插件未自动重试；请先到 Folio 核对任务是否已创建。",
+          ),
+        };
+      }
       if (attachBuilt && call.kind === "status" && call.status >= 400 && call.status < 600 && call.status !== 401 && call.status !== 403) {
         if (call.status >= 500 || call.status === 429 || isUnavailableAttachCode(call.code)) {
           if (isKnownAttachCode(call.code) || call.message) {
@@ -621,6 +687,40 @@ export async function createFolioTask(input: AccessInput & { input: FolioCreateT
       if (parsed.labelSync && !parsed.labelSync.synced) {
         result.labelSyncWarning = parsed.labelSync.error;
       }
+    }
+    if (input.creationWatch) {
+      let wakeOutcomeResult: CreationWatchOutcome;
+      if (precheckWakeOutcome) {
+        wakeOutcomeResult = precheckWakeOutcome;
+      } else if (attachedIntent) {
+        const initial = resolveInitialCreationWatchOutcome({
+          rawReceipt: jsonRecord(call.body)?.creationWatch,
+          expectedHandoffId: attachedIntent.handoffId,
+          expectedTaskId: parsed.task.id,
+        });
+        if (initial.action === "done") {
+          wakeOutcomeResult = initial.outcome;
+        } else {
+          wakeOutcomeResult = await activateCreationWatchOnce({
+            healthUrl: access.site.healthUrl,
+            token: access.token,
+            handoffId: initial.handoffId,
+            expectedTaskId: parsed.task.id,
+            fetchImpl,
+            timeoutMs: Math.min(timeoutMs, 8_000),
+            signal: input.signal,
+          });
+        }
+      } else {
+        wakeOutcomeResult = {
+          wakeRegistered: false,
+          wakeStatus: "not_registered",
+          wakeNote: "任务已创建，未登记提醒。",
+        };
+      }
+      result.wakeRegistered = wakeOutcomeResult.wakeRegistered;
+      result.wakeStatus = wakeOutcomeResult.wakeStatus;
+      result.wakeNote = wakeOutcomeResult.wakeNote;
     }
     return {
       site: access.site,

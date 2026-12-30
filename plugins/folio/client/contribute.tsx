@@ -35,7 +35,6 @@ import {
   folioReviewBriefPanelParamsSchema,
   folioTaskCardSchema,
   folioTemplateShortcutsSub,
-  folioWakeAttachRpc,
 } from "../shared/contract.js";
 import {
   FOLIO_TOOL_CARD_KIND,
@@ -66,10 +65,6 @@ export default function contribute(client: PluginClientContext) {
     { onClosed: () => syncCanvasState(null) },
   );
   void stopCanvasState.ready?.catch(() => syncCanvasState(null));
-  // Lightweight cold-start handshake so the plugin subprocess captures PaseoApi on client connect.
-  if (typeof client.rpc === "function") {
-    void client.rpc(folioWakeAttachRpc, {}).catch(() => {});
-  }
   const openSettings = () => client.openSettings("folio");
   client.addScreen({
     id: "folio",

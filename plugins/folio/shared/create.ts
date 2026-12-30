@@ -1,4 +1,4 @@
-import type { FolioAttachMode, FolioCreatedTask, FolioProject, FolioTaskCard } from "./contract.js";
+import type { FolioAttachMode, FolioCreatedTask, FolioProject, FolioTaskCard, FolioWakeStatus } from "./contract.js";
 
 export type StartOutcome = {
   label: "已启动" | "未启动" | "待入库";
@@ -36,12 +36,37 @@ export function resolveDefaultProject(projects: readonly FolioProject[]): Defaul
   return { ok: false, reason: "none", message: MISSING_DEFAULT_PROJECT_MESSAGE };
 }
 
-export function wakeOutcome(input: { wakeEnabled?: boolean; wakeNote?: string }): {
-  label: "已开启" | "未开启";
+export function wakeOutcome(input: {
+  wakeEnabled?: boolean;
+  wakeStatus?: FolioWakeStatus;
+  wakeNote?: string;
+}): {
+  label: "已登记" | "未登记" | "结果未知" | "已开启" | "未开启";
   detail: string;
-  tone: "success" | "muted";
+  tone: "success" | "warning" | "muted";
 } {
   const note = (input.wakeNote ?? "").trim();
+  if (input.wakeStatus === "registered") {
+    return {
+      label: "已登记",
+      detail: note || "已由 Folio 登记提醒：需要人工处理或到达终态后排队通知原对话。",
+      tone: "success",
+    };
+  }
+  if (input.wakeStatus === "unknown") {
+    return {
+      label: "结果未知",
+      detail: note || "提醒登记结果未确认，请稍后到 Folio 核对。",
+      tone: "warning",
+    };
+  }
+  if (input.wakeStatus === "not_registered") {
+    return {
+      label: "未登记",
+      detail: note || "未登记完成后自动提醒。",
+      tone: "muted",
+    };
+  }
   if (input.wakeEnabled) {
     return { label: "已开启", detail: note || "到达终态后排队唤醒原对话。", tone: "success" };
   }
@@ -128,6 +153,7 @@ export function taskCardData(input: {
   startError: string;
   folioUrl: string;
   wakeEnabled?: boolean;
+  wakeStatus?: FolioWakeStatus;
   wakeNote?: string;
 } & AttachFieldsInput): FolioTaskCard {
   const card: FolioTaskCard = {
@@ -140,6 +166,7 @@ export function taskCardData(input: {
     folioUrl: input.folioUrl,
   };
   if (input.wakeEnabled !== undefined) card.wakeEnabled = input.wakeEnabled;
+  if (input.wakeStatus !== undefined) card.wakeStatus = input.wakeStatus;
   if (input.wakeNote !== undefined) card.wakeNote = input.wakeNote;
   Object.assign(card, pickAttachFields(input));
   return card;

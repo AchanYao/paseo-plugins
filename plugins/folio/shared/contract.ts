@@ -39,6 +39,8 @@ export const folioCapabilitiesSchema = z.object({
   reviewBriefAttachments: z.number().optional(),
   adminAccept: z.boolean().optional(),
   fineGrainedTokens: z.number().optional(),
+  sessionWatches: z.number().optional(),
+  sessionWatchHandoff: z.number().optional(),
 });
 export type FolioCapabilities = z.infer<typeof folioCapabilitiesSchema>;
 
@@ -238,6 +240,9 @@ export const folioCreatedTaskSchema = z.object({
 });
 export type FolioCreatedTask = z.infer<typeof folioCreatedTaskSchema>;
 
+export const folioWakeStatusSchema = z.enum(["registered", "not_registered", "unknown"]);
+export type FolioWakeStatus = z.infer<typeof folioWakeStatusSchema>;
+
 export const folioCreateTaskResultSchema = z.discriminatedUnion("state", [
   z.object({
     state: z.literal("created"),
@@ -247,6 +252,7 @@ export const folioCreateTaskResultSchema = z.discriminatedUnion("state", [
     autoStart: z.boolean(),
     timelineWarning: z.string(),
     wakeRegistered: z.boolean().optional(),
+    wakeStatus: folioWakeStatusSchema.optional(),
     wakeNote: z.string().optional(),
     attachedStageId: z.string().optional(),
     attachedStageName: z.string().optional(),
@@ -310,6 +316,7 @@ export const folioTaskCardSchema = z.object({
   startDeferredForAttachments: z.boolean().optional(),
   folioUrl: z.string(),
   wakeEnabled: z.boolean().optional(),
+  wakeStatus: folioWakeStatusSchema.optional(),
   wakeNote: z.string().optional(),
   attachedStageId: z.string().optional(),
   attachedStageName: z.string().optional(),
@@ -345,12 +352,6 @@ export const folioReviewBriefPanelParamsSchema = z.object({
   sourceAgentId: z.string().trim().min(1).optional(),
 });
 export type FolioReviewBriefPanelParams = z.infer<typeof folioReviewBriefPanelParamsSchema>;
-
-export const folioWakeAttachRpc = defineRpc({
-  name: "folio.wake_attach",
-  input: z.object({}),
-  output: z.object({ ok: z.boolean() }),
-});
 
 export const FOLIO_TASK_COMMENT_KINDS = [
   "note",

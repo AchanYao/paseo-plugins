@@ -604,40 +604,68 @@ describe("metadata and createFolioTask with attachSession", () => {
 });
 
 describe("wakeOnComplete coordination and agent tools", () => {
-  it("skips wake watch for self-attach and preserves wake watch when parent attaches a subagent", async () => {
-    const watches: unknown[] = [];
-    const wakeService = {
-      registerWatch: async (entry: unknown) => {
-        watches.push(entry);
-        return { registered: true, status: "watching" as const, note: "到达终态后排队唤醒原对话。" };
+  it("skips creation watch for self-attach and preserves parent creation watch when parent attaches a subagent", async () => {
+    const receivedWatches: unknown[] = [];
+    const createTask = async (
+      input: { title: string; projectId?: string },
+      _signal?: AbortSignal,
+      creationWatch?: unknown,
+    ) => {
+      if (creationWatch) receivedWatches.push(creationWatch);
+      return {
+        site: SITE,
+        result: {
+          state: "created" as const,
+          task: { id: "tsk_w", title: input.title, projectId: input.projectId ?? "prj_main", projectName: "主项目" },
+          started: true,
+          startError: "",
+          autoStart: true,
+          timelineWarning: "",
+          ...(creationWatch
+            ? {
+                wakeRegistered: true,
+                wakeStatus: "registered" as const,
+                wakeNote: "已由 Folio 登记提醒：需要人工处理或到达终态后排队通知原对话。",
+              }
+            : {}),
+        },
+      };
+    };
+    const mockPaseo = {
+      hosts: { list: async () => ({ self: { serverId: "srv_parent", label: "Mac" } }) },
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () =>
+            id === "agt-parent"
+              ? { agent: { id: "agt-parent", archivedAt: null, background: false, labels: {} }, project: null }
+              : null,
+        }),
       },
     };
-    const createTask = async (input: { title: string; projectId?: string }) => ({
-      site: SITE,
-      result: {
-        state: "created" as const,
-        task: { id: "tsk_w", title: input.title, projectId: input.projectId ?? "prj_main", projectName: "主项目" },
-        started: true,
-        startError: "",
-        autoStart: true,
-        timelineWarning: "",
-      },
-    });
 
     const selfRes = await createTaskWithWake(
-      { createTask, wakeService },
+      { createTask },
       {
         title: "自关联",
         agentId: "agt-parent",
         wakeOnComplete: true,
         attachSession: { mode: "adopt" },
       },
+      {
+        paseo: mockPaseo,
+        trustedToolCaller: true,
+        trustedCaller: { agentId: "agt-parent", background: false },
+      },
     );
-    expect(watches).toHaveLength(0);
-    expect(selfRes.result).toMatchObject({ wakeRegistered: false, wakeNote: SELF_ATTACH_WAKE_NOTE });
+    expect(receivedWatches).toHaveLength(0);
+    expect(selfRes.result).toMatchObject({
+      wakeRegistered: false,
+      wakeStatus: "not_registered",
+      wakeNote: SELF_ATTACH_WAKE_NOTE,
+    });
 
     const subRes = await createTaskWithWake(
-      { createTask, wakeService },
+      { createTask },
       {
         title: "父关联子代理",
         agentId: "agt-parent",
@@ -645,9 +673,14 @@ describe("wakeOnComplete coordination and agent tools", () => {
         wakeOnComplete: true,
         attachSession: { agentId: "agt-child", mode: "deliver", summary: "done" },
       },
+      {
+        paseo: mockPaseo,
+        trustedToolCaller: true,
+        trustedCaller: { agentId: "agt-parent", background: false },
+      },
     );
-    expect(watches).toHaveLength(1);
-    expect(subRes.result).toMatchObject({ wakeRegistered: true });
+    expect(receivedWatches).toEqual([{ serverId: "srv_parent", paseoAgentId: "agt-parent" }]);
+    expect(subRes.result).toMatchObject({ wakeRegistered: true, wakeStatus: "registered" });
   });
 
   it("exposes stage metadata in folio_list_projects and attach fields in create/shortcut tools", async () => {

@@ -14,9 +14,9 @@ import {
   type FolioTemplateShortcut,
 } from "../shared/template-shortcuts.js";
 import { FOLIO_STAGE_LABELS, hasFolioStageLabel } from "../shared/wake.js";
+import type { TrustedToolCaller } from "./creation-watch.js";
 import { readHostIdentity } from "./host.js";
 import { appendTaskCard } from "./timeline.js";
-import type { PaseoWakeApiLike } from "./wake-service.js";
 
 export { FOLIO_STAGE_LABELS };
 
@@ -149,13 +149,14 @@ export type FolioToolDeps = {
   createTask: (
     input: FolioCreateTaskInput,
     signal?: AbortSignal,
-    paseo?: PaseoWakeApiLike | null,
+    paseo?: unknown,
+    trustedCaller?: TrustedToolCaller,
   ) => Promise<{ site: FolioStatus; result: FolioCreateTaskResult }>;
-  onPaseo?: (paseo: PaseoWakeApiLike | null | undefined) => void;
   appendTimelineCard?: (
     context: { paseo: unknown; agentId: string },
     item: Parameters<Parameters<typeof appendTaskCard>[0]>[0],
   ) => Promise<unknown>;
+  hostLookupTimeoutMs?: number;
 };
 
 const shortcutToolInput = z.object({
@@ -207,11 +208,13 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
     description: descriptionParts.join(" "),
     input: shortcutToolInput,
     async execute(input, context) {
-      deps.onPaseo?.(context.paseo);
       const autoStart = input.autoStart ?? shortcut.autoStart;
       const wakeOnComplete = input.wakeOnComplete ?? true;
       const projectId = input.projectId?.trim() || shortcut.defaultProjectId.trim() || undefined;
-      const host = await readHostIdentity(context.paseo);
+      const host = await readHostIdentity(context.paseo, {
+        timeoutMs: deps.hostLookupTimeoutMs,
+        signal: context.signal,
+      });
       const { site, result } = await deps.createTask(
         {
           title: input.title,
@@ -235,6 +238,12 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
         },
         context.signal,
         context.paseo,
+        {
+          agentId: context.agent.id,
+          background: context.agent.background,
+          ...(host.hostId ? { hostId: host.hostId } : {}),
+          hostLookupAttempted: true,
+        },
       );
       if (result.state !== "created") {
         const message =
@@ -244,6 +253,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
         return { text: message, isError: true, structuredContent: { state: result.state, message } };
       }
       const wakeEnabled = result.wakeRegistered;
+      const wakeStatus = result.wakeStatus;
       const wakeNote = result.wakeNote;
       const attachFields = pickAttachFields(result);
       const card = taskCardData({
@@ -253,6 +263,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
         startError: result.startError,
         folioUrl: site.url,
         ...(wakeEnabled !== undefined ? { wakeEnabled } : {}),
+        ...(wakeStatus !== undefined ? { wakeStatus } : {}),
         ...(wakeNote !== undefined ? { wakeNote } : {}),
         ...attachFields,
       });
@@ -270,8 +281,8 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
       );
       const outcome = startOutcome(card);
       const wakeInfo =
-        wakeEnabled !== undefined || wakeNote !== undefined
-          ? wakeOutcome({ wakeEnabled, wakeNote })
+        wakeEnabled !== undefined || wakeStatus !== undefined || wakeNote !== undefined
+          ? wakeOutcome({ wakeEnabled, wakeStatus, wakeNote })
           : null;
       const lines = [
         `已创建 Folio 任务 ${card.taskId}：${card.title}`,
@@ -301,6 +312,7 @@ export function buildShortcutTool(shortcut: FolioTemplateShortcut, deps: FolioTo
           timelineWarning,
           ...attachFields,
           ...(wakeEnabled !== undefined ? { wakeRegistered: wakeEnabled } : {}),
+          ...(wakeStatus !== undefined ? { wakeStatus } : {}),
           ...(wakeNote !== undefined ? { wakeNote } : {}),
           ...(wakeInfo ? { wakeLabel: wakeInfo.label } : {}),
         },
@@ -317,7 +329,6 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
       "查询已配置 Folio 站点的项目和流程模板，用来决定新建任务所属的项目与模板。只读，不创建任务。",
     input: z.object({}),
     async execute(_input, context) {
-      deps.onPaseo?.(context.paseo);
       const { site, meta } = await deps.loadMeta(context.signal);
       if (meta.state !== "ready") {
         return { text: meta.message, isError: true, structuredContent: { state: meta.state, message: meta.message } };
@@ -353,10 +364,12 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
       "在当前已配置的 Folio 站点创建任务。默认 autoStart 为 true，会立即尝试启动流程；用户明确说仅记待办或不要启动时传 autoStart=false。先用自然语言总结讨论，把简洁的说明与验收标准填入 description 和 acceptanceCriteria；不确定项目时先调用 folio_list_projects。",
     input: createTaskToolInput,
     async execute(input, context) {
-      deps.onPaseo?.(context.paseo);
       const autoStart = input.autoStart ?? true;
       const wakeOnComplete = input.wakeOnComplete ?? true;
-      const host = await readHostIdentity(context.paseo);
+      const host = await readHostIdentity(context.paseo, {
+        timeoutMs: deps.hostLookupTimeoutMs,
+        signal: context.signal,
+      });
       const { site, result } = await deps.createTask(
         {
           title: input.title,
@@ -378,11 +391,18 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
         },
         context.signal,
         context.paseo,
+        {
+          agentId: context.agent.id,
+          background: context.agent.background,
+          ...(host.hostId ? { hostId: host.hostId } : {}),
+          hostLookupAttempted: true,
+        },
       );
       if (result.state !== "created") {
         return { text: result.message, isError: true, structuredContent: { state: result.state, message: result.message } };
       }
       const wakeEnabled = result.wakeRegistered;
+      const wakeStatus = result.wakeStatus;
       const wakeNote = result.wakeNote;
       const attachFields = pickAttachFields(result);
       const card = taskCardData({
@@ -392,13 +412,14 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
         startError: result.startError,
         folioUrl: site.url,
         ...(wakeEnabled !== undefined ? { wakeEnabled } : {}),
+        ...(wakeStatus !== undefined ? { wakeStatus } : {}),
         ...(wakeNote !== undefined ? { wakeNote } : {}),
         ...attachFields,
       });
       const outcome = startOutcome(card);
       const wakeInfo =
-        wakeEnabled !== undefined || wakeNote !== undefined
-          ? wakeOutcome({ wakeEnabled, wakeNote })
+        wakeEnabled !== undefined || wakeStatus !== undefined || wakeNote !== undefined
+          ? wakeOutcome({ wakeEnabled, wakeStatus, wakeNote })
           : null;
       const lines = [
         `已创建 Folio 任务 ${card.taskId}：${card.title}`,
@@ -423,6 +444,7 @@ export function buildFolioTools(deps: FolioToolDeps): AgentToolDefinition[] {
           folioUrl: card.folioUrl,
           ...attachFields,
           ...(wakeEnabled !== undefined ? { wakeRegistered: wakeEnabled } : {}),
+          ...(wakeStatus !== undefined ? { wakeStatus } : {}),
           ...(wakeNote !== undefined ? { wakeNote } : {}),
           ...(wakeInfo ? { wakeLabel: wakeInfo.label } : {}),
         },

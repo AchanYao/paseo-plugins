@@ -79,9 +79,18 @@ export function FolioTaskCardView({
           ) : null}
         </>
       ) : null}
-      {data.wakeEnabled !== undefined || data.wakeNote ? (() => {
-        const wake = wakeOutcome({ wakeEnabled: data.wakeEnabled, wakeNote: data.wakeNote });
-        const wakeColor = wake.tone === "success" ? theme.colors.statusSuccess : theme.colors.foregroundMuted;
+      {data.wakeEnabled !== undefined || data.wakeStatus !== undefined || data.wakeNote ? (() => {
+        const wake = wakeOutcome({
+          wakeEnabled: data.wakeEnabled,
+          wakeStatus: data.wakeStatus,
+          wakeNote: data.wakeNote,
+        });
+        const wakeColor =
+          wake.tone === "success"
+            ? theme.colors.statusSuccess
+            : wake.tone === "warning"
+              ? theme.colors.statusWarning
+              : theme.colors.foregroundMuted;
         return (
           <Text style={{ color: wakeColor, fontSize: 12 }}>
             完成唤醒：{wake.label} · {wake.detail}

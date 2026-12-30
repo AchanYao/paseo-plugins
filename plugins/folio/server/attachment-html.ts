@@ -5,7 +5,7 @@ import {
   type FolioHtmlPreviewErrorCode,
 } from "../shared/review-brief.js";
 import { SAFE_ENTITY_ID_RE } from "../shared/timeline-cards.js";
-import { resolveFolioAccess } from "./access.js";
+import { resolveFolioAccess, TOKEN_SITE_MISMATCH } from "./access.js";
 import type { AccessInput } from "./create.js";
 import type { FetchLike } from "./probe.js";
 import { isStalePreviewRequest, previewSiteProblem, previewTokenBaseProblem, type PreviewScopeExpectation } from "./preview-access.js";
@@ -127,7 +127,11 @@ export async function fetchFolioAttachmentHtml(
   });
   if (!access.ok) {
     const code: FolioHtmlPreviewErrorCode =
-      access.problem.state === "missing_token" ? "unauthorized" : "offline";
+      access.problem.state === "missing_token"
+        ? "unauthorized"
+        : access.problem.message === TOKEN_SITE_MISMATCH
+          ? "site_changed"
+          : "offline";
     return fail(access.site, code, access.problem.message);
   }
 

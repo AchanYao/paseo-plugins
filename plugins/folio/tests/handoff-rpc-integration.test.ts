@@ -23,7 +23,7 @@ import { CanvasStore } from "../server/canvas/storage.js";
 import type { HandoffAccessSettings } from "../server/handoff-access.js";
 import { registerCanvasHandoff } from "../server/handoff-rpc.js";
 import type { FetchLike } from "../server/handoff-transport.js";
-import type { WakeService } from "../server/wake-service.js";
+import { UNVERIFIED_CALLER_WAKE_NOTE } from "../server/creation-watch.js";
 
 const HOST_ID = "host_fixture";
 const WORKSPACE_ID = "wks_fixture";
@@ -470,7 +470,6 @@ type Harness = HarnessDirs & {
   paseo: FakePaseo;
   site: FakeFolioSite;
   handlers: Map<string, RpcHandler>;
-  wakeCalls: Array<Parameters<WakeService["registerWatch"]>[0]>;
   getAccess(): HandoffAccessSettings;
   setAccess(next: HandoffAccessSettings): void;
   getStorageGeneration(): string;
@@ -528,17 +527,9 @@ async function makeHarness(options: {
     closeWorkspace: () => undefined,
     dispose: () => undefined,
   };
-  const wakeCalls: Array<Parameters<WakeService["registerWatch"]>[0]> = [];
-  const wakeService: Pick<WakeService, "registerWatch"> = {
-    registerWatch: async (input) => {
-      wakeCalls.push(input);
-      return { registered: true, note: "已登记完成提醒。" };
-    },
-  };
   const { server, handlers } = createFakeServer();
   registerCanvasHandoff(server, canvas, {
     readAccessSettings: async () => access,
-    wakeService,
   });
   return {
     ...dirs,
@@ -546,7 +537,6 @@ async function makeHarness(options: {
     paseo,
     site,
     handlers,
-    wakeCalls,
     getAccess: () => access,
     setAccess: (next) => {
       access = next;
@@ -797,8 +787,8 @@ describe("canvas handoff RPC integration", () => {
       willStart: true,
       startState: "started",
       wakeRequested: true,
-      wakeState: "registered",
-      wakeMessage: "已登记完成提醒。",
+      wakeState: "failed",
+      wakeMessage: UNVERIFIED_CALLER_WAKE_NOTE,
       timelineMessage: "已写入来源对话。",
     });
     expect(submitted.files).toEqual([
@@ -882,18 +872,6 @@ describe("canvas handoff RPC integration", () => {
       ),
     ).toBe(true);
 
-    expect(h.wakeCalls).toHaveLength(1);
-    expect(h.wakeCalls[0]).toMatchObject({
-      taskId: "tsk_1",
-      title: "Prototype v2 handoff",
-      projectName: "prj_1",
-      sourceAgentId: AGENT_ID,
-      hostId: HOST_ID,
-      workspaceId: WORKSPACE_ID,
-      siteUrl: SITE_URL,
-      healthUrl: SITE_URL,
-      wakeOnComplete: true,
-    });
     expect(h.paseo.appended).toHaveLength(1);
     expect(h.paseo.appended[0]).toMatchObject({
       agentId: AGENT_ID,
@@ -909,8 +887,9 @@ describe("canvas handoff RPC integration", () => {
           started: false,
           startDeferredForAttachments: true,
           startError: "",
-          wakeEnabled: true,
-          wakeNote: "已登记完成提醒。",
+          wakeEnabled: false,
+          wakeStatus: "not_registered",
+          wakeNote: UNVERIFIED_CALLER_WAKE_NOTE,
         },
       },
     });

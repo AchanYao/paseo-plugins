@@ -20,8 +20,8 @@ import { resolveCanvasHandoffAccess, type HandoffAccessSettings } from "./handof
 import { createHandoffExecutor, type HandoffActionResult, type HandoffReceipt } from "./handoff-executor.js";
 import { createHandoffJournalStore, type HandoffSource, validateOperationId } from "./handoff-journal.js";
 import { pinSiteIdentity, verifySiteIdentity, type HandoffPinnedSite } from "./handoff-transport.js";
+import { UNVERIFIED_CALLER_WAKE_NOTE } from "./creation-watch.js";
 import { appendTaskCard } from "./timeline.js";
-import type { WakeService } from "./wake-service.js";
 
 type Paseo = PluginHandlerContext["paseo"];
 type Scope = { paseo: Paseo; frozen?: FrozenCanvasSelection; expectedGeneration?: number; storageGeneration?: string };
@@ -131,7 +131,6 @@ function actionResult(result: HandoffActionResult) {
 
 export function registerCanvasHandoff(server: PluginServerContext, canvas: CanvasService, deps: {
   readAccessSettings(): Promise<HandoffAccessSettings | null>;
-  wakeService: Pick<WakeService, "registerWatch">;
 }) {
   const scope = new AsyncLocalStorage<Scope>();
   const confirmations = new Map<string, { key: string; site: HandoffPinnedSite; storageGeneration: string; expiresAt: number }>();
@@ -199,17 +198,18 @@ export function registerCanvasHandoff(server: PluginServerContext, canvas: Canva
       const title = scalar(source.title) ?? "画布交接";
       const folioUrl = site.displayUrl ?? site.apiUrl;
       const projectName = scalar(source.projectId) ?? "";
-      const wake = source.wakeRequested === true ? await deps.wakeService.registerWatch({
-        taskId, title, projectName, sourceAgentId: source.agentId, hostId: source.hostId, workspaceId: source.workspaceId,
-        siteUrl: folioUrl, healthUrl: site.apiUrl, wakeOnComplete: true, paseo: local.paseo,
-      }).catch(() => ({ registered: false, note: "完成提醒登记失败。" })) : { registered: false, note: "未请求完成提醒。" };
+      // Ordinary RPC handlers (`PluginHandlerContext`) carry no verified caller agent identity,
+      // so Canvas handoff never registers a creation watch on behalf of a submitted `source.agentId`.
+      const wake = source.wakeRequested === true
+        ? { registered: false, note: UNVERIFIED_CALLER_WAKE_NOTE }
+        : { registered: false, note: "未请求完成提醒。" };
       const willStart = info.startIntent.mode === "default" || info.startIntent.mode === "explicit";
       const timelineMessage = await appendTaskCard((item) => local.paseo.agents.ref(source.agentId).timeline.append(item), {
         taskId, title, projectName, folioUrl, started: false, autoStart: willStart,
         startError: "", ...(willStart ? { startDeferredForAttachments: true } : {}),
-        wakeEnabled: wake.registered, wakeNote: wake.note,
+        wakeEnabled: false, wakeStatus: "not_registered", wakeNote: wake.note,
       });
-      return { wakeRegistered: wake.registered, wakeMessage: wake.note.slice(0, 500), timelineMessage };
+      return { wakeRegistered: false, wakeMessage: wake.note.slice(0, 500), timelineMessage };
     },
   });
 

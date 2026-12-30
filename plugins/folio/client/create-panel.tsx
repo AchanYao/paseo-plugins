@@ -1695,6 +1695,7 @@ export function FolioCreatePanel({
           startError: response.result.startError,
           folioUrl: response.site.url,
           ...(response.result.wakeRegistered !== undefined ? { wakeEnabled: response.result.wakeRegistered } : {}),
+          ...(response.result.wakeStatus !== undefined ? { wakeStatus: response.result.wakeStatus } : {}),
           ...(response.result.wakeNote !== undefined ? { wakeNote: response.result.wakeNote } : {}),
           ...pickAttachFields(response.result),
         }),

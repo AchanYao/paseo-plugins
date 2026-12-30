@@ -1,6 +1,3 @@
-import fs from "node:fs/promises";
-import os from "node:os";
-import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyAgentArchiveAfterHook,
@@ -11,18 +8,8 @@ import {
 } from "../server/hook-filter.js";
 import type { FetchLike } from "../server/probe.js";
 import { createFolioSyncHub } from "../server/sync-hub.js";
-import { createWakeService } from "../server/wake-service.js";
-import { createWakeStore } from "../server/wake-store.js";
 import { createWorkspaceStatesHub, type WorkspaceStatesPaseoLike } from "../server/workspace-states.js";
 import type { FolioWorkspaceStatesEvent } from "../shared/workspace-states.js";
-
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "folio-hook-sync-"));
-  tempDirs.push(dir);
-  return dir;
-}
 
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -39,12 +26,8 @@ function absentFile(): () => Promise<string> {
   return () => Promise.reject(Object.assign(new Error("missing"), { code: "ENOENT" }));
 }
 
-afterEach(async () => {
+afterEach(() => {
   vi.useRealTimers();
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop()!;
-    await fs.rm(dir, { recursive: true, force: true });
-  }
 });
 
 describe("lifecycle hook filtering", () => {
@@ -129,10 +112,8 @@ describe("lifecycle hook filtering", () => {
   });
 });
 
-describe("shared syncHub integration across workspaceStatesHub and wakeService", () => {
-  it("shares a single active snapshot across board, workspaceStatesHub, and wakeService with zero duplicate list fetches", async () => {
-    const dir = await makeTempDir();
-    const store = createWakeStore({ dataDir: dir });
+describe("shared syncHub integration across board and workspaceStatesHub", () => {
+  it("shares a single active snapshot across board and workspaceStatesHub with zero duplicate list fetches", async () => {
     const calls: string[] = [];
 
     const fetchImpl: FetchLike = async (url) => {
@@ -208,24 +189,12 @@ describe("shared syncHub integration across workspaceStatesHub and wakeService",
       readFile: absentFile(),
     });
 
-    const wakeService = createWakeService({
-      store,
-      syncHub,
-      fetchImpl,
-      resolveAccess: async () => {
-        const access = await syncHub.getAccessForCurrentSite();
-        if (!access.ok) return { ok: false, message: access.problem.message };
-        return { ok: true, healthUrl: access.healthUrl, siteUrl: access.site.url, token: access.token };
-      },
-    });
-
     const wsEvents: FolioWorkspaceStatesEvent[] = [];
     const unsubBoard = syncHub.subscribeBoardState("sidebar", () => {});
     const unsubWs = wsHub.subscribe(paseo, (e) => wsEvents.push(e));
     await wsHub.flush();
-    await wakeService.pollOnce();
 
-    // Only ONE active list + ONE inbox + ONE /health request across sidebar + workspaceStatesHub + wake!
+    // Only ONE active list + ONE inbox + ONE /health request across sidebar + workspaceStatesHub!
     expect(calls.filter((u) => u.endsWith("/health"))).toHaveLength(1);
     expect(calls.filter((u) => u.includes("activeOnly=true"))).toHaveLength(1);
     expect(calls.filter((u) => u.endsWith("/api/agent/v1/inbox"))).toHaveLength(1);
@@ -249,7 +218,6 @@ describe("shared syncHub integration across workspaceStatesHub and wakeService",
     expect(syncHub.hasActiveConsumers()).toBe(false);
 
     wsHub.stop();
-    wakeService.stop();
     syncHub.stop();
   });
 
@@ -322,99 +290,6 @@ describe("shared syncHub integration across workspaceStatesHub and wakeService",
     unsub();
     wsHub.stop();
     realSyncHub.stop();
-  });
-
-  it("B3: detaches wakeService from syncHub when the last watching record expires", async () => {
-    let fakeNowMs = Date.parse("2026-12-26T00:00:00.000Z");
-    const fakeNow = () => new Date(fakeNowMs);
-    const dir = await makeTempDir();
-    const store = createWakeStore({ dataDir: dir });
-
-    let fetchCalls = 0;
-    const fetchImpl: FetchLike = async (url) => {
-      fetchCalls += 1;
-      if (url.endsWith("/health")) return health();
-      if (url.includes("/api/agent/v1/tasks?summary=true&activeOnly=true")) return json(200, { tasks: [] });
-      if (url.endsWith("/api/agent/v1/inbox")) return json(200, { items: [] });
-      return json(404, {});
-    };
-
-    const syncHub = createFolioSyncHub({
-      readSettings: async () => ({
-        status: "ready",
-        values: { url: "http://127.0.0.1:47321", healthUrl: "", token: "tok_wake" },
-      }),
-      env: {},
-      now: fakeNow,
-      fetchImpl,
-      readFile: absentFile(),
-      disableSse: true,
-    });
-
-    // Seed a watch that expires in 1 second.
-    await store.update((map) => {
-      map.tsk_expiring = {
-        taskId: "tsk_expiring",
-        title: "即将过期",
-        projectName: "p",
-        sourceAgentId: "agt_1",
-        hostId: "",
-        workspaceId: "",
-        siteOrigin: "http://127.0.0.1:47321",
-        siteUrl: "http://127.0.0.1:47321",
-        status: "watching",
-        createdAt: "2026-12-12T00:00:00.000Z",
-        updatedAt: "2026-12-12T00:00:00.000Z",
-        expiresAt: "2026-12-26T00:00:01.000Z",
-        deliveryAttempts: 0,
-        nextAttemptAt: null,
-        lastError: "",
-        terminalKind: null,
-        finalStatus: "",
-        finalWorkflowState: "",
-        endedStageName: "",
-        summary: "",
-        message: "",
-        deliveredAt: null,
-        deliveredVia: null,
-        activeAttentionKey: null,
-        lastNotifiedAttentionKey: null,
-        attentionEpisode: 0,
-        pendingAttention: null,
-      };
-      return { changed: true, result: undefined };
-    });
-
-    const wakeService = createWakeService({
-      store,
-      syncHub,
-      now: fakeNow,
-      fetchImpl,
-      resolveAccess: async () => ({
-        ok: true,
-        healthUrl: "http://127.0.0.1:47321",
-        siteUrl: "http://127.0.0.1:47321",
-        token: "tok_wake",
-      }),
-    });
-
-    await wakeService.start();
-    expect(wakeService.hasActiveTimer()).toBe(true);
-    expect(syncHub.hasActiveConsumers()).toBe(true);
-
-    // Wait for initial async snapshot-driven poll to finish before advancing injected clock.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    fakeNowMs += 2_000;
-    await wakeService.pollOnce();
-    expect(wakeService.hasActiveTimer()).toBe(false);
-    expect(syncHub.hasActiveConsumers()).toBe(false);
-
-    const callsAfterExpiry = fetchCalls;
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(fetchCalls).toBe(callsAfterExpiry);
-
-    wakeService.stop();
-    syncHub.stop();
   });
 
   it("Important: triggerAssociationCheck with unchanged associations skips HTTP even in degraded state", async () => {

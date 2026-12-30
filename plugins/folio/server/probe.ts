@@ -147,6 +147,14 @@ function readCapabilities(raw: unknown): FolioCapabilities | undefined {
     out.fineGrainedTokens = record.fineGrainedTokens;
     hasAny = true;
   }
+  if (typeof record.sessionWatches === "number" && Number.isFinite(record.sessionWatches)) {
+    out.sessionWatches = record.sessionWatches;
+    hasAny = true;
+  }
+  if (typeof record.sessionWatchHandoff === "number" && Number.isFinite(record.sessionWatchHandoff)) {
+    out.sessionWatchHandoff = record.sessionWatchHandoff;
+    hasAny = true;
+  }
   return hasAny ? out : undefined;
 }
 

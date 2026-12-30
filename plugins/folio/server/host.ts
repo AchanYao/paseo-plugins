@@ -1,19 +1,42 @@
 export type HostIdentity = { hostId?: string; hostLabel?: string };
 
+export const DEFAULT_HOST_IDENTITY_TIMEOUT_MS = 1_500;
+
 type HostDirectoryLike = { self?: { serverId?: unknown; label?: unknown } };
 type PaseoWithHosts = { hosts?: { list?: () => Promise<HostDirectoryLike | null | undefined> } };
 
-/** Reads the current host identity from the daemon; failures never block task creation. */
-export async function readHostIdentity(paseo: unknown): Promise<HostIdentity> {
+/** Reads the current host identity from the daemon with a bounded timeout; failures never block task creation. */
+export async function readHostIdentity(
+  paseo: unknown,
+  options?: { timeoutMs?: number; signal?: AbortSignal },
+): Promise<HostIdentity> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     const hosts = (paseo as PaseoWithHosts | null | undefined)?.hosts;
     if (!hosts || typeof hosts.list !== "function") return {};
-    const directory = await hosts.list();
+    if (options?.signal?.aborted) return {};
+    const timeoutMs = Math.max(20, options?.timeoutMs ?? DEFAULT_HOST_IDENTITY_TIMEOUT_MS);
+    const directory = await Promise.race([
+      Promise.resolve(hosts.list()),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+        if (options?.signal) {
+          onAbort = () => resolve(null);
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }),
+    ]);
     const hostId = typeof directory?.self?.serverId === "string" ? directory.self.serverId.trim() : "";
     const hostLabel = typeof directory?.self?.label === "string" ? directory.self.label.trim() : "";
     return { ...(hostId ? { hostId } : {}), ...(hostLabel ? { hostLabel } : {}) };
   } catch {
     return {};
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort && options?.signal) {
+      options.signal.removeEventListener("abort", onAbort);
+    }
   }
 }
 
